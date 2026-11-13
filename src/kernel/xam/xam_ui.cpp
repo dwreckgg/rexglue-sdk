@@ -556,10 +556,10 @@ u32 XamShowCommunitySessionsUI_entry(u32 r3, u32 r4) {
   return X_ERROR_FUNCTION_FAILED;
 }
 
-// r3-r10 are not used; they are declared so the call log shows them raw (retail online proof,
-// live_hooks.h): HostToGuestFunction reads them from the registers only.
-uint32_t XamShowMessageBoxUIEx_entry(u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9,
-                                     u32 r10) {
+// r3-r10 are not used; they are declared (unnamed) so the call log shows them raw (retail online
+// proof, live_hooks.h): HostToGuestFunction reads them from the registers only.
+uint32_t XamShowMessageBoxUIEx_entry(u32 /*r3*/, u32 /*r4*/, u32 /*r5*/, u32 /*r6*/, u32 /*r7*/,
+                                     u32 /*r8*/, u32 /*r9*/, u32 /*r10*/) {
   // TODO(tomc): implement properly
   static bool warned = false;
   if (!warned) {
@@ -574,15 +574,15 @@ uint32_t XamShowMessageBoxUIEx_entry(u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32
 }  // namespace rex
 
 REX_EXPORT(__imp__XamIsUIActive, rex::kernel::xam::XamIsUIActive_entry)
-REX_LIVE_EXPORT(__imp__XamShowMessageBoxUI, rex::kernel::xam::XamShowMessageBoxUI_entry, kNone)
-REX_LIVE_EXPORT(__imp__XamShowKeyboardUI, rex::kernel::xam::XamShowKeyboardUI_entry, kNone)
+REX_LIVE_EXPORT(__imp__XamShowMessageBoxUI, rex::kernel::xam::XamShowMessageBoxUI_entry, kUi)
+REX_LIVE_EXPORT(__imp__XamShowKeyboardUI, rex::kernel::xam::XamShowKeyboardUI_entry, kUi)
 REX_LIVE_EXPORT(__imp__XamShowDeviceSelectorUI, rex::kernel::xam::XamShowDeviceSelectorUI_entry,
-                kNone)
+                kUi)
 REX_LIVE_EXPORT(__imp__XamShowDirtyDiscErrorUI, rex::kernel::xam::XamShowDirtyDiscErrorUI_entry,
-                kNone)
+                kUi)
 REX_EXPORT(__imp__XamShowPartyUI, rex::kernel::xam::XamShowPartyUI_entry)
 REX_EXPORT(__imp__XamShowCommunitySessionsUI, rex::kernel::xam::XamShowCommunitySessionsUI_entry)
-REX_LIVE_EXPORT(__imp__XamShowMessageBoxUIEx, rex::kernel::xam::XamShowMessageBoxUIEx_entry, kNone)
+REX_LIVE_EXPORT(__imp__XamShowMessageBoxUIEx, rex::kernel::xam::XamShowMessageBoxUIEx_entry, kUi)
 
 REX_EXPORT_STUB(__imp__XamIsGuideDisabled);
 REX_EXPORT_STUB(__imp__XamIsMessageBoxActive);

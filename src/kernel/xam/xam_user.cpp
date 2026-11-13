@@ -722,7 +722,7 @@ REX_EXPORT(__imp__XamUserIsOnlineEnabled, rex::kernel::xam::XamUserIsOnlineEnabl
 REX_EXPORT(__imp__XamUserGetMembershipTier, rex::kernel::xam::XamUserGetMembershipTier_entry)
 REX_LIVE_EXPORT(__imp__XamUserAreUsersFriends, rex::kernel::xam::XamUserAreUsersFriends_entry,
                 kNone)
-REX_LIVE_EXPORT(__imp__XamShowSigninUI, rex::kernel::xam::XamShowSigninUI_entry, kNone)
+REX_LIVE_EXPORT(__imp__XamShowSigninUI, rex::kernel::xam::XamShowSigninUI_entry, kUi)
 REX_LIVE_EXPORT(__imp__XamUserCreateAchievementEnumerator,
                 rex::kernel::xam::XamUserCreateAchievementEnumerator_entry, kNone)
 REX_EXPORT(__imp__XamParseGamerTileKey, rex::kernel::xam::XamParseGamerTileKey_entry)

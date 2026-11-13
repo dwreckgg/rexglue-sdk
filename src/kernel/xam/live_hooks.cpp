@@ -48,7 +48,8 @@ std::string Args(std::span<const uint32_t> args, uint32_t pointers) {
 
 bool Active() {
   const LiveHooks& h = live_hooks();
-  return h.log || h.signin_state || h.xuid || h.name || h.privilege || h.xmsg || h.net;
+  return h.log || h.signin_state || h.xuid || h.name || h.privilege || h.xmsg || h.net || h.ui ||
+         h.address || h.after;
 }
 
 std::optional<uint32_t> Consult(Ask ask, std::string_view name, std::span<const uint32_t> args,
@@ -61,6 +62,10 @@ std::optional<uint32_t> Consult(Ask ask, std::string_view name, std::span<const 
       if (!h.net)
         return std::nullopt;
       return h.net(name, args);
+    case Ask::kUi:
+      if (!h.ui)
+        return std::nullopt;
+      return h.ui(name, args);
     case Ask::kSigninState:  // XamUserGetSigninState(user_index): the value is the result
       if (!h.signin_state || args.size() < 1)
         return std::nullopt;
@@ -144,6 +149,26 @@ std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buff
     }
   }
   return answer;
+}
+
+std::optional<LiveEndpoint> MapAddress(LiveRoute route, LiveEndpoint endpoint) {
+  const LiveHooks& h = live_hooks();
+  if (!h.address)
+    return std::nullopt;
+  const std::optional<LiveEndpoint> mapped = h.address(route, endpoint);
+  if (mapped)
+    t_answered = true;  // the export's line ends "standin"
+  return mapped;
+}
+
+void After(std::string_view name, std::span<const uint32_t> args, uint32_t result,
+           uint32_t return_address) {
+  const LiveHooks& h = live_hooks();
+  if (!h.after)
+    return;
+  std::string text = h.after(name, args, result, return_address);
+  if (!text.empty() && h.log)
+    SetDetail(std::move(text));
 }
 
 void Stub(std::string_view name, const PPCContext& ctx) {

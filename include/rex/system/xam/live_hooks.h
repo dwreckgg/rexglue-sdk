@@ -29,6 +29,19 @@
  * - net: consulted first by every NetDll_* export the title imports and by
  *   XNetLogonGetTitleID, with the export's name (without "__imp__") and its guest arguments; its
  *   value is the export's result (r3).
+ * - ui (Task 5): consulted first by the covered XamShow* exports (XamShowSigninUI,
+ *   XamShowMessageBoxUI, XamShowMessageBoxUIEx, XamShowKeyboardUI, XamShowDeviceSelectorUI,
+ *   XamShowDirtyDiscErrorUI), as net is: the export's name and guest arguments; its value is the
+ *   export's result, and the SDK's own body (its notifications, its dialog) does not run.
+ * - address (Task 5): consulted by bind and sendto with the address and port the guest gave, before
+ *   the host socket gets them, and by recvfrom with the sender the host socket saw, before the
+ *   guest is given it (an IPv4 address most significant octet first, a port in host order). A value
+ *   is used in their place; the call's line then ends "standin" and carries the other side of the
+ *   exchange as a second detail (bind and sendto: host=a.b.c.d:port; recvfrom: guest=a.b.c.d:port).
+ * - after (Task 5): told each call of an export covered by REX_LIVE_EXPORT once it is done (not a
+ *   void export, not a stub): the name, the guest arguments, the result (r3, or the hook's answer)
+ *   and the caller's return address (the link register at the import). A non-empty text it returns
+ *   is appended to the call's line as one more detail. It answers nothing.
  * A hook that returns std::nullopt leaves the SDK's own behaviour in place. Hooks run on
  * whichever guest thread made the call; the title fills the table once, before any guest code
  * runs, and only reads happen afterwards.
@@ -50,6 +63,15 @@
 
 namespace rex::kernel::xam {
 
+// An IPv4 endpoint as the address hook sees it: the address most significant octet first, the port
+// in host order.
+struct LiveEndpoint {
+  uint32_t address = 0;
+  uint16_t port = 0;
+};
+// Which socket export asks the address hook.
+enum class LiveRoute { kBind, kSendTo, kRecvFrom };
+
 struct LiveHooks {
   std::function<void(std::string_view line)> log;
   std::function<std::optional<uint32_t>(uint32_t user)> signin_state;
@@ -62,6 +84,13 @@ struct LiveHooks {
   std::function<std::optional<uint32_t>(std::string_view export_name,
                                         std::span<const uint32_t> args)>
       net;
+  std::function<std::optional<uint32_t>(std::string_view export_name,
+                                        std::span<const uint32_t> args)>
+      ui;
+  std::function<std::optional<LiveEndpoint>(LiveRoute route, LiveEndpoint endpoint)> address;
+  std::function<std::string(std::string_view export_name, std::span<const uint32_t> args,
+                            uint32_t result, uint32_t return_address)>
+      after;
 };
 
 // The one table (src/kernel/xam/live_hooks.cpp; the title reaches it through rexruntime's exports).
@@ -71,7 +100,7 @@ LiveHooks& live_hooks();
 namespace live {
 
 // Which hook an export consults before the SDK runs (besides log).
-enum class Ask { kNone, kNet, kSigninState, kXuid, kName, kPrivilege };
+enum class Ask { kNone, kNet, kSigninState, kXuid, kName, kPrivilege, kUi };
 
 // True when any member of the table is set. False: the export takes its plain path.
 bool Active();
@@ -106,6 +135,15 @@ inline void ErrDetail(uint32_t error) {
 // An application message (0xFB, 0xFC) answered by xmsg, or std::nullopt for the SDK's own dispatch.
 std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buffer,
                                    uint32_t length);
+
+// bind, sendto, recvfrom: the address hook's endpoint for `endpoint`, or std::nullopt (no hook, or
+// no answer). A value makes this thread's next line end "standin".
+std::optional<LiveEndpoint> MapAddress(LiveRoute route, LiveEndpoint endpoint);
+
+// The after hook's text for a finished call, appended to this thread's next line (nothing when the
+// hook is empty or returns "").
+void After(std::string_view name, std::span<const uint32_t> args, uint32_t result,
+           uint32_t return_address);
 
 // A stub export (REX_LIVE_EXPORT_STUB): logs its raw r3-r6 as "stub" when the log is on.
 void Stub(std::string_view name, const PPCContext& ctx);
@@ -153,11 +191,13 @@ void Call(std::string_view symbol, Ask ask, PPCContext& ctx, uint8_t* base) {
   for (size_t i = 0; i < kArgs; ++i) {
     args[i] = uint32_t(rex::ppc::ArgTranslator::GetIntegerArgumentValue(ctx, base, i));
   }
+  const uint32_t return_address = uint32_t(ctx.lr);  // read before the call: the body may move lr
   if (ask != Ask::kNone) {
     if (const std::optional<uint32_t> answer = Consult(ask, name, args, base)) {
       if constexpr (!std::is_void_v<R>) {
         ctx.r3.u64 = static_cast<uint64_t>(static_cast<R>(*answer));
       }
+      After(name, args, *answer, return_address);
       EmitResult(name, args, kPointers, *answer, true);
       return;
     }
@@ -167,6 +207,7 @@ void Call(std::string_view symbol, Ask ask, PPCContext& ctx, uint8_t* base) {
     rex::ppc::HostToGuestFunction<Func>(ctx, base);
   } else {
     rex::ppc::HostToGuestFunction<Func>(ctx, base);
+    After(name, args, ctx.r3.u32, return_address);
     EmitResult(name, args, kPointers, ctx.r3.u32, false);
   }
 }

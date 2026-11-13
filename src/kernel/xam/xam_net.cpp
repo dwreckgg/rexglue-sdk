@@ -680,6 +680,12 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
     return "addr=" + live::Dotted(native_name.sin_addr) +
            fmt::format(" port={}", uint16_t(native_name.sin_port));
   });
+  if (const auto host = live::MapAddress(
+          LiveRoute::kBind, {uint32_t(native_name.sin_addr), uint16_t(native_name.sin_port)})) {
+    native_name.sin_addr = host->address;
+    native_name.sin_port = host->port;
+    live::Detail([&] { return "host=" + live::Dotted(host->address) + fmt::format(":{}", host->port); });
+  }
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
     const uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(status);
@@ -885,6 +891,18 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   int ret =
       socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
 
+  std::optional<LiveEndpoint> guest_from;
+  if (ret != -1 && from_ptr) {
+    const LiveEndpoint seen{uint32_t(native_from.sin_addr), uint16_t(native_from.sin_port)};
+    guest_from = live::MapAddress(LiveRoute::kRecvFrom, seen);
+    live::Detail([&] { return "from=" + live::Dotted(seen.address) + fmt::format(":{}", seen.port); });
+    if (guest_from) {
+      native_from.sin_addr = guest_from->address;
+      native_from.sin_port = guest_from->port;
+      live::Detail(
+          [&] { return "guest=" + live::Dotted(guest_from->address) + fmt::format(":{}", guest_from->port); });
+    }
+  }
   if (from_ptr) {
     from_ptr->sin_family = native_from.sin_family;
     from_ptr->sin_port = native_from.sin_port;
@@ -893,12 +911,6 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   }
   if (fromlen_ptr) {
     *fromlen_ptr = native_fromlen;
-  }
-  if (ret != -1 && from_ptr) {
-    live::Detail([&] {
-      return "from=" + live::Dotted(native_from.sin_addr) +
-             fmt::format(":{}", uint16_t(native_from.sin_port));
-    });
   }
 
   if (ret == -1) {
@@ -941,6 +953,12 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
     return "to=" + live::Dotted(native_to.sin_addr) +
            fmt::format(":{}", uint16_t(native_to.sin_port));
   });
+  if (const auto host = live::MapAddress(
+          LiveRoute::kSendTo, {uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port)})) {
+    native_to.sin_addr = host->address;
+    native_to.sin_port = host->port;
+    live::Detail([&] { return "host=" + live::Dotted(host->address) + fmt::format(":{}", host->port); });
+  }
   return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
 }
 
