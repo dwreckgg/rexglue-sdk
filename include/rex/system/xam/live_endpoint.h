@@ -58,5 +58,14 @@ LiveEndpoint FromSockaddr(const SockaddrIn& in) {
   return e;
 }
 
+// The send path's local bind (retail proof round 3): while the address hook is set, a socket the
+// guest never bound is bound before the OS sees a send through it, so the OS never chooses its local
+// address. The SDK asks the address hook (route bind) with kAnyLocal and binds to the endpoint the
+// hook answers. True when a send the hook answered (kUse) goes through a socket not yet bound.
+inline constexpr LiveEndpoint kAnyLocal{0, 0};
+constexpr bool BindBeforeSend(bool send_answered, bool socket_bound) {
+  return send_answered && !socket_bound;
+}
+
 }  // namespace live
 }  // namespace rex::kernel::xam

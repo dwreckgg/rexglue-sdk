@@ -45,7 +45,13 @@
  *   and recvfrom take kDrop as kNoAnswer). An answered sendto hands the OS the endpoint through
  *   live::ToSockaddr (network byte order). While this member is set, recvfrom reads the sender
  *   through live::FromSockaddr and asks with that; with it empty, sendto and recvfrom take exactly
- *   the path they took before the table existed.
+ *   the path they took before the table existed. Round 3: an answered sendto through a socket that
+ *   is not yet bound (live::BindBeforeSend) first asks the hook (route kBind) with live::kAnyLocal
+ *   and binds the socket to the endpoint answered, its line gaining bound=a.b.c.d:port; with no
+ *   kUse answer, or a bind that fails, the send returns -1 (WSAEINVAL, or the bind's error) and
+ *   nothing is handed to the OS. A socket bound through a kUse answer (the bind export's, or that
+ *   one) has the OS's report of an undeliverable datagram as a reset (Windows SIO_UDP_CONNRESET)
+ *   switched off; the line gains connreset=off, or connreset=failed err=<n> (not fatal).
  * - after (Task 5): told each call of an export covered by REX_LIVE_EXPORT once it is done (not a
  *   void export, not a stub): the name, the guest arguments, the result (r3, or the hook's answer)
  *   and the caller's return address (the link register at the import). A non-empty text it returns

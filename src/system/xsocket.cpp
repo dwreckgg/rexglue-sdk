@@ -24,6 +24,10 @@
 #include <WinSock2.h>
 
 #include <WS2tcpip.h>
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET  // mstcpip.h defines it only for some _WIN32_WINNT values
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -254,6 +258,24 @@ int XSocket::RecvFromEndpoint(uint8_t* buf, uint32_t buf_len, uint32_t flags,
     *from_len = nfromlen;
   }
   return ret;
+}
+
+bool XSocket::DisableConnReset(uint32_t* error) {
+#if REX_PLATFORM_WIN32
+  BOOL report = FALSE;
+  DWORD returned = 0;
+  if (WSAIoctl(static_cast<SOCKET>(native_handle_), SIO_UDP_CONNRESET, &report, sizeof(report),
+               nullptr, 0, &returned, nullptr, nullptr) == SOCKET_ERROR) {
+    if (error) {
+      *error = static_cast<uint32_t>(WSAGetLastError());
+    }
+    return false;
+  }
+  return true;
+#else
+  (void)error;
+  return true;
+#endif
 }
 
 bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {

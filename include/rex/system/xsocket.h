@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstring>
 #include <queue>
 
@@ -96,6 +97,10 @@ class XSocket : public XObject {
 
   uint64_t native_handle() const { return native_handle_; }
   uint16_t bound_port() const { return bound_port_; }
+  // The DOA4 retail online proof (round 3): whether Bind succeeded on this socket. Written by Bind on
+  // whichever guest thread binds (the bind export, or the send path's own bind under the address
+  // hook) and read by the send path on its calling thread: an atomic, no lock.
+  bool bound() const { return bound_.load(); }
 
   X_STATUS Initialize(AddressFamily af, Type type, Protocol proto);
   X_STATUS Close();
@@ -123,6 +128,10 @@ class XSocket : public XObject {
                      const rex::kernel::xam::LiveEndpoint& to);
   int RecvFromEndpoint(uint8_t* buf, uint32_t buf_len, uint32_t flags,
                        rex::kernel::xam::LiveEndpoint* from, uint32_t* from_len);
+  // The retail proof (round 3): switches off the OS's report of an ICMP port-unreachable as a reset
+  // on the next receive of this UDP socket (Windows: SIO_UDP_CONNRESET; elsewhere nothing to do).
+  // False with the OS's error in *error when the switch fails. Used only on the address hook's path.
+  bool DisableConnReset(uint32_t* error);
 
   struct packet {
     // These values are in network byte order.
@@ -145,7 +154,7 @@ class XSocket : public XObject {
   Protocol proto_;      // Protocol (TCP/UDP/etc)
   bool secure_ = true;  // Secure socket (encryption enabled)
 
-  bool bound_ = false;  // Explicitly bound to an IP address?
+  std::atomic<bool> bound_{false};  // Explicitly bound to an IP address?
   uint16_t bound_port_ = 0;
 
   bool broadcast_socket_ = false;

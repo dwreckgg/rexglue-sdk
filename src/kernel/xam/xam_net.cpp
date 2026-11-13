@@ -666,6 +666,19 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
   return 0;
 }
 
+// The retail proof (round 3): a socket whose bind the address hook answered stops reporting a
+// datagram the OS could not deliver on loopback as a reset (WSAECONNRESET, 10054) on its next
+// receive, which a console never reports. The call's line gets "connreset=off", or
+// "connreset=failed err=<n>" when the switch fails; a failure is not fatal.
+static void ConnResetOff(XSocket& socket) {
+  uint32_t error = 0;
+  if (socket.DisableConnReset(&error)) {
+    live::Detail([] { return std::string("connreset=off"); });
+  } else {
+    live::Detail([error] { return "connreset=failed err=" + std::to_string(error); });
+  }
+}
+
 u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name, u32 namelen) {
   auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
   if (!socket) {
@@ -680,9 +693,9 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
     return "addr=" + live::Dotted(native_name.sin_addr) +
            fmt::format(" port={}", uint16_t(native_name.sin_port));
   });
-  if (const LiveAddress host = live::MapAddress(
-          LiveRoute::kBind, {uint32_t(native_name.sin_addr), uint16_t(native_name.sin_port)});
-      host.kind == LiveAddressKind::kUse) {
+  const LiveAddress host = live::MapAddress(
+      LiveRoute::kBind, {uint32_t(native_name.sin_addr), uint16_t(native_name.sin_port)});
+  if (host.kind == LiveAddressKind::kUse) {
     native_name.sin_addr = host.endpoint.address;
     native_name.sin_port = host.endpoint.port;
     live::Detail([&] {
@@ -695,6 +708,9 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
     XThread::SetLastError(error);
     live::ErrDetail(error);
     return -1;
+  }
+  if (host.kind == LiveAddressKind::kUse) {
+    ConnResetOff(*socket);  // the address hook's path only
   }
 
   return 0;
@@ -980,6 +996,34 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
     live::Detail([&] {
       return "host=" + live::Dotted(host.endpoint.address) + fmt::format(":{}", host.endpoint.port);
     });
+    if (live::BindBeforeSend(true, socket->bound())) {
+      // The retail proof (round 3): a socket the guest never bound is bound before the OS sees a
+      // send through it, to the endpoint the address hook answers for kAnyLocal, so the OS never
+      // chooses its local address. No answer, or a bind that fails: nothing is handed to the OS.
+      const LiveAddress local = live::MapAddress(LiveRoute::kBind, live::kAnyLocal);
+      if (local.kind != LiveAddressKind::kUse) {
+        XThread::SetLastError(0x2726);  // WSAEINVAL
+        live::ErrDetail(0x2726);
+        return -1;
+      }
+      N_XSOCKADDR_IN native_local;
+      native_local.sin_family = 2;  // AF_INET
+      native_local.sin_addr = local.endpoint.address;
+      native_local.sin_port = local.endpoint.port;
+      std::memset(native_local.x_sin_zero, 0, sizeof(native_local.x_sin_zero));
+      live::Detail([&] {
+        return "bound=" + live::Dotted(local.endpoint.address) +
+               fmt::format(":{}", local.endpoint.port);
+      });
+      const X_STATUS status = socket->Bind(&native_local, sizeof(native_local));
+      if (XFAILED(status)) {
+        const uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(status);
+        XThread::SetLastError(error);
+        live::ErrDetail(error);
+        return -1;
+      }
+      ConnResetOff(*socket);
+    }
     return socket->SendToEndpoint(buf_ptr, buf_len, flags, host.endpoint);
   }
   return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
