@@ -8,7 +8,6 @@
 #include <rex/system/xam/live_hooks.h>
 
 #include <algorithm>
-#include <atomic>
 #include <iterator>
 #include <string>
 
@@ -16,7 +15,6 @@
 
 #include <rex/memory.h>
 #include <rex/string/util.h>
-#include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
 
 namespace rex::kernel::xam {
@@ -29,15 +27,10 @@ LiveHooks& live_hooks() {
 namespace live {
 namespace {
 
-constexpr uint32_t kWouldBlock = 10035;  // WSAEWOULDBLOCK: a non-blocking recvfrom found nothing
-constexpr uint64_t kPollSummaryEvery = 600;
-
 // This thread's decoded values for its next line.
 thread_local std::string t_detail;
-// This thread's last covered call was an empty recvfrom poll.
-thread_local bool t_after_empty_poll = false;
-std::atomic<uint64_t> g_empty_polls{0};
-std::atomic<uint64_t> g_folded_errors{0};  // WSAGetLastError calls folded with an empty poll
+// An application message on this thread was answered by xmsg: the enclosing XMsg export's line ends "standin" (M4).
+thread_local bool t_answered = false;
 
 std::string Args(std::span<const uint32_t> args, uint32_t pointers) {
   std::string text;
@@ -105,51 +98,35 @@ std::optional<uint32_t> Consult(Ask ask, std::string_view name, std::span<const 
 }
 
 void SetDetail(std::string text) {
-  t_detail = std::move(text);
+  // A second value of one call (bind's address, then its error) follows the first after a space.
+  if (t_detail.empty()) {
+    t_detail = std::move(text);
+  } else {
+    t_detail += ' ';
+    t_detail += text;
+  }
 }
 
 void Emit(std::string_view name, std::span<const uint32_t> args, uint32_t pointers,
           std::string_view result, bool standin) {
   std::string detail = std::move(t_detail);
   t_detail.clear();
-  t_after_empty_poll = false;
+  const bool answered = standin || t_answered;
+  t_answered = false;
   const LiveHooks& h = live_hooks();
   if (!h.log)
     return;
   h.log(fmt::format("{}{}{}{} -> {} {}", name, Args(args, pointers), detail.empty() ? "" : " ",
-                    detail, result, standin ? "standin" : "sdk"));
+                    detail, result, answered ? "standin" : "sdk"));
 }
 
 void EmitResult(std::string_view name, std::span<const uint32_t> args, uint32_t pointers,
                 uint32_t result, bool standin) {
-  const LiveHooks& h = live_hooks();
-  if (!h.log)
-    return;  // no string is built without the log
-  if (!standin) {
-    // An empty poll: counted, and one summary line per 600 (the per-frame socket poll would fill
-    // the log).
-    if (name == "NetDll_recvfrom" && result == 0xFFFFFFFFu && rex::system::XThread::IsInThread() &&
-        rex::system::XThread::GetLastError() == kWouldBlock) {
-      t_detail.clear();
-      t_after_empty_poll = true;
-      const uint64_t polls = g_empty_polls.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (polls % kPollSummaryEvery == 0) {
-        // "NetDll_recvfrom (empty polls: 600 more, 1200 in all, last error 0x2733; folded
-        // NetDll_WSAGetLastError -> 0x2733: 1200 in all) -> 0xffffffff sdk"
-        h.log(fmt::format("NetDll_recvfrom (empty polls: {} more, {} in all, last error {:#x}; "
-                          "folded NetDll_WSAGetLastError -> {:#x}: {} in all) -> 0xffffffff sdk",
-                          kPollSummaryEvery, polls, kWouldBlock, kWouldBlock,
-                          g_folded_errors.load(std::memory_order_relaxed)));
-      }
-      return;
-    }
-    // The error read that follows an empty poll on the same thread belongs with it.
-    if (name == "NetDll_WSAGetLastError" && t_after_empty_poll && result == kWouldBlock) {
-      t_after_empty_poll = false;
-      g_folded_errors.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
+  if (!live_hooks().log) {
+    Emit(name, args, pointers, std::string_view(), standin);  // clears this thread's values; no string built
+    return;
   }
+  // Every call is one line; the title folds repeated lines (src/retail/rp_fold.h in the DOA4 port).
   Emit(name, args, pointers, fmt::format("{:#x}", result), standin);
 }
 
@@ -159,9 +136,12 @@ std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buff
   if (!h.xmsg)
     return std::nullopt;
   const std::optional<uint32_t> answer = h.xmsg(app, message, buffer, length);
-  if (answer && h.log) {
-    h.log(fmt::format("{:X}:{:08X} @{:08X} {:#x} -> {:#x} standin", app, message, buffer, length,
-                      *answer));
+  if (answer) {
+    t_answered = true;  // the enclosing XMsg export's line ends "standin" too
+    if (h.log) {
+      h.log(fmt::format("{:X}:{:08X} @{:08X} {:#x} -> {:#x} standin", app, message, buffer, length,
+                        *answer));
+    }
   }
   return answer;
 }

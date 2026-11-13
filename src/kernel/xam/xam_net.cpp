@@ -589,6 +589,7 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
 
     uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
     XThread::SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
 
@@ -600,6 +601,7 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
@@ -648,12 +650,15 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
   X_STATUS status = socket->IOControl(cmd, arg_ptr);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    const uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(status);
+    XThread::SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
 
@@ -666,6 +671,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
@@ -676,7 +682,9 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
   });
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    const uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(status);
+    XThread::SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
 
@@ -865,6 +873,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
@@ -897,6 +906,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
 #if REX_PLATFORM_WIN32
     uint32_t error_code = WSAGetLastError();
     XThread::SetLastError(error_code);
+    live::ErrDetail(error_code);
 #else
     XThread::SetLastError(0x0);
 #endif
@@ -922,6 +932,7 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 

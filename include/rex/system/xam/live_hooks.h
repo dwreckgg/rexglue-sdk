@@ -11,12 +11,13 @@
  *   (the title adds its own sequence number and frame). Arguments are the guest's 32-bit
  *   argument values in call order: a plain integer as 0x<hex>, a pointer as @<8 hex digits> (a
  *   guest address, never dereferenced for the log); a few exports add values they decode anyway
- *   (bind and sendto: the address and port; recvfrom: the sender). The result is 0x<hex> (r3 as
- *   the export returns it), "void" (written before the call, as a void export may not return)
- *   or "stub" (an export with no implementation: r3 is left as the guest had it). Empty
- *   recvfrom polls (-1 with the thread's last error 10035, WSAEWOULDBLOCK) and the
- *   WSAGetLastError call right after one on the same thread are not logged singly: every 600th
- *   such poll writes one summary line.
+ *   (bind and sendto: the address and port; recvfrom: the sender; a socket export that fails
+ *   with -1: err=<decimal>, the last error it sets, where the export holds that value itself).
+ *   The result is 0x<hex> (r3 as the export returns it), "void" (written before the call, as a
+ *   void export may not return) or "stub" (an export with no implementation: r3 is left as the
+ *   guest had it). The last word is "standin" when a hook answered, including an XMsg export
+ *   whose application message xmsg answered, else "sdk". Every call is one line; the title
+ *   folds repeated lines if it wants to.
  * - signin_state, xuid, name, privilege: consulted first by XamUserGetSigninState,
  *   XamUserGetXUID, XamUserGetName and XamUserCheckPrivilege. A value is written where the SDK
  *   writes its own (the return value; *xuid_ptr; the name buffer, truncated as the SDK
@@ -80,20 +81,26 @@ bool Active();
 std::optional<uint32_t> Consult(Ask ask, std::string_view name, std::span<const uint32_t> args,
                                 uint8_t* base);
 
-// One call's log line (or its fold into the recvfrom summary). `pointers` has bit i set when
-// argument i is a guest pointer. `result` is "0x..", "void" or "stub".
+// One call's log line. `pointers` has bit i set when argument i is a guest pointer. `result` is
+// "0x..", "void" or "stub". Each call clears this thread's detail and xmsg-answered flag.
 void Emit(std::string_view name, std::span<const uint32_t> args, uint32_t pointers,
           std::string_view result, bool standin);
 void EmitResult(std::string_view name, std::span<const uint32_t> args, uint32_t pointers,
                 uint32_t result, bool standin);
 
 // Values an export decodes anyway (bind's address and port...), appended to this thread's next
-// line. Built only when the log is on.
+// line (a second value follows the first after a space). Built only when the log is on.
 void SetDetail(std::string text);
 template <typename F>
 void Detail(F&& make) {
   if (live_hooks().log)
     SetDetail(make());
+}
+
+// A failing socket export's last error, as it sets it (a value it holds, never read back from the
+// guest): "err=<decimal>" on this thread's next line.
+inline void ErrDetail(uint32_t error) {
+  Detail([error] { return "err=" + std::to_string(error); });
 }
 
 // An application message (0xFB, 0xFC) answered by xmsg, or std::nullopt for the SDK's own dispatch.

@@ -556,7 +556,10 @@ u32 XamShowCommunitySessionsUI_entry(u32 r3, u32 r4) {
   return X_ERROR_FUNCTION_FAILED;
 }
 
-uint32_t XamShowMessageBoxUIEx_entry() {
+// r3-r10 are not used; they are declared so the call log shows them raw (retail online proof,
+// live_hooks.h): HostToGuestFunction reads them from the registers only.
+uint32_t XamShowMessageBoxUIEx_entry(u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9,
+                                     u32 r10) {
   // TODO(tomc): implement properly
   static bool warned = false;
   if (!warned) {

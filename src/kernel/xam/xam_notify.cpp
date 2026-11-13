@@ -14,6 +14,7 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xam/live_hooks.h>
 #include <rex/system/xnotifylistener.h>
 #include <rex/system/xtypes.h>
 
@@ -108,10 +109,11 @@ void XNotifyPositionUI_entry(u32 position) {
 }  // namespace kernel
 }  // namespace rex
 
-REX_EXPORT(__imp__XamNotifyCreateListener, rex::kernel::xam::XamNotifyCreateListener_entry)
+REX_LIVE_EXPORT(__imp__XamNotifyCreateListener, rex::kernel::xam::XamNotifyCreateListener_entry,
+                kNone)
 REX_EXPORT(__imp__XamNotifyCreateListenerInternal,
            rex::kernel::xam::XamNotifyCreateListenerInternal_entry)
-REX_EXPORT(__imp__XNotifyGetNext, rex::kernel::xam::XNotifyGetNext_entry)
+REX_LIVE_EXPORT(__imp__XNotifyGetNext, rex::kernel::xam::XNotifyGetNext_entry, kNone)
 REX_EXPORT(__imp__XNotifyDelayUI, rex::kernel::xam::XNotifyDelayUI_entry)
 REX_EXPORT(__imp__XNotifyPositionUI, rex::kernel::xam::XNotifyPositionUI_entry)
 
