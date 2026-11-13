@@ -12,7 +12,10 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <array>
 #include <cstring>
+
+#include <fmt/format.h>
 
 #include <rex/chrono/clock.h>
 #include <rex/kernel/xam/module.h>
@@ -27,6 +30,7 @@
 #include <rex/system/xevent.h>
 #include <rex/system/xsocket.h>
 #include <rex/system/xthread.h>
+#include <rex/system/xam/live_hooks.h>
 #include <rex/system/xtypes.h>
 
 #if REX_PLATFORM_WIN32
@@ -666,6 +670,10 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
   }
 
   N_XSOCKADDR_IN native_name(name);
+  live::Detail([&] {
+    return "addr=" + live::Dotted(native_name.sin_addr) +
+           fmt::format(" port={}", uint16_t(native_name.sin_port));
+  });
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
     XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
@@ -877,6 +885,12 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   if (fromlen_ptr) {
     *fromlen_ptr = native_fromlen;
   }
+  if (ret != -1 && from_ptr) {
+    live::Detail([&] {
+      return "from=" + live::Dotted(native_from.sin_addr) +
+             fmt::format(":{}", uint16_t(native_from.sin_port));
+    });
+  }
 
   if (ret == -1) {
 // TODO: Better way of getting the error code
@@ -912,6 +926,10 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
+  live::Detail([&] {
+    return "to=" + live::Dotted(native_to.sin_addr) +
+           fmt::format(":{}", uint16_t(native_to.sin_port));
+  });
   return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
 }
 
@@ -933,13 +951,13 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
 }  // namespace kernel
 }  // namespace rex
 
-REX_EXPORT(__imp__NetDll_XNetStartup, rex::kernel::xam::NetDll_XNetStartup_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetStartup, rex::kernel::xam::NetDll_XNetStartup_entry, kNet)
 REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
 REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
-REX_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry)
-REX_EXPORT(__imp__NetDll_WSAStartup, rex::kernel::xam::NetDll_WSAStartup_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_WSAStartup, rex::kernel::xam::NetDll_WSAStartup_entry, kNet)
 REX_EXPORT(__imp__NetDll_WSACleanup, rex::kernel::xam::NetDll_WSACleanup_entry)
-REX_EXPORT(__imp__NetDll_WSAGetLastError, rex::kernel::xam::NetDll_WSAGetLastError_entry)
+REX_LIVE_EXPORT(__imp__NetDll_WSAGetLastError, rex::kernel::xam::NetDll_WSAGetLastError_entry, kNet)
 REX_EXPORT(__imp__NetDll_WSARecvFrom, rex::kernel::xam::NetDll_WSARecvFrom_entry)
 REX_EXPORT(__imp__NetDll_WSASendTo, rex::kernel::xam::NetDll_WSASendTo_entry)
 REX_EXPORT(__imp__NetDll_WSAWaitForMultipleEvents,
@@ -948,13 +966,16 @@ REX_EXPORT(__imp__NetDll_WSACreateEvent, rex::kernel::xam::NetDll_WSACreateEvent
 REX_EXPORT(__imp__NetDll_WSACloseEvent, rex::kernel::xam::NetDll_WSACloseEvent_entry)
 REX_EXPORT(__imp__NetDll_WSAResetEvent, rex::kernel::xam::NetDll_WSAResetEvent_entry)
 REX_EXPORT(__imp__NetDll_WSASetEvent, rex::kernel::xam::NetDll_WSASetEvent_entry)
-REX_EXPORT(__imp__NetDll_XNetGetTitleXnAddr, rex::kernel::xam::NetDll_XNetGetTitleXnAddr_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetGetTitleXnAddr, rex::kernel::xam::NetDll_XNetGetTitleXnAddr_entry,
+                kNet)
 REX_EXPORT(__imp__NetDll_XNetGetDebugXnAddr, rex::kernel::xam::NetDll_XNetGetDebugXnAddr_entry)
 REX_EXPORT(__imp__NetDll_XNetXnAddrToMachineId,
            rex::kernel::xam::NetDll_XNetXnAddrToMachineId_entry)
 REX_EXPORT(__imp__NetDll_XNetInAddrToString, rex::kernel::xam::NetDll_XNetInAddrToString_entry)
-REX_EXPORT(__imp__NetDll_XNetXnAddrToInAddr, rex::kernel::xam::NetDll_XNetXnAddrToInAddr_entry)
-REX_EXPORT(__imp__NetDll_XNetInAddrToXnAddr, rex::kernel::xam::NetDll_XNetInAddrToXnAddr_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetXnAddrToInAddr, rex::kernel::xam::NetDll_XNetXnAddrToInAddr_entry,
+                kNet)
+REX_LIVE_EXPORT(__imp__NetDll_XNetInAddrToXnAddr, rex::kernel::xam::NetDll_XNetInAddrToXnAddr_entry,
+                kNet)
 REX_EXPORT(__imp__NetDll_XNetSetSystemLinkPort,
            rex::kernel::xam::NetDll_XNetSetSystemLinkPort_entry)
 REX_EXPORT(__imp__NetDll_XNetGetEthernetLinkStatus,
@@ -962,23 +983,23 @@ REX_EXPORT(__imp__NetDll_XNetGetEthernetLinkStatus,
 REX_EXPORT(__imp__NetDll_XNetDnsLookup, rex::kernel::xam::NetDll_XNetDnsLookup_entry)
 REX_EXPORT(__imp__NetDll_XNetDnsRelease, rex::kernel::xam::NetDll_XNetDnsRelease_entry)
 REX_EXPORT(__imp__NetDll_XNetQosServiceLookup, rex::kernel::xam::NetDll_XNetQosServiceLookup_entry)
-REX_EXPORT(__imp__NetDll_XNetQosRelease, rex::kernel::xam::NetDll_XNetQosRelease_entry)
-REX_EXPORT(__imp__NetDll_XNetQosListen, rex::kernel::xam::NetDll_XNetQosListen_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetQosRelease, rex::kernel::xam::NetDll_XNetQosRelease_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_XNetQosListen, rex::kernel::xam::NetDll_XNetQosListen_entry, kNet)
 REX_EXPORT(__imp__NetDll_inet_addr, rex::kernel::xam::NetDll_inet_addr_entry)
-REX_EXPORT(__imp__NetDll_socket, rex::kernel::xam::NetDll_socket_entry)
-REX_EXPORT(__imp__NetDll_closesocket, rex::kernel::xam::NetDll_closesocket_entry)
+REX_LIVE_EXPORT(__imp__NetDll_socket, rex::kernel::xam::NetDll_socket_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_closesocket, rex::kernel::xam::NetDll_closesocket_entry, kNet)
 REX_EXPORT(__imp__NetDll_shutdown, rex::kernel::xam::NetDll_shutdown_entry)
 REX_EXPORT(__imp__NetDll_setsockopt, rex::kernel::xam::NetDll_setsockopt_entry)
-REX_EXPORT(__imp__NetDll_ioctlsocket, rex::kernel::xam::NetDll_ioctlsocket_entry)
-REX_EXPORT(__imp__NetDll_bind, rex::kernel::xam::NetDll_bind_entry)
+REX_LIVE_EXPORT(__imp__NetDll_ioctlsocket, rex::kernel::xam::NetDll_ioctlsocket_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_bind, rex::kernel::xam::NetDll_bind_entry, kNet)
 REX_EXPORT(__imp__NetDll_connect, rex::kernel::xam::NetDll_connect_entry)
 REX_EXPORT(__imp__NetDll_listen, rex::kernel::xam::NetDll_listen_entry)
 REX_EXPORT(__imp__NetDll_accept, rex::kernel::xam::NetDll_accept_entry)
 REX_EXPORT(__imp__NetDll_select, rex::kernel::xam::NetDll_select_entry)
 REX_EXPORT(__imp__NetDll_recv, rex::kernel::xam::NetDll_recv_entry)
-REX_EXPORT(__imp__NetDll_recvfrom, rex::kernel::xam::NetDll_recvfrom_entry)
+REX_LIVE_EXPORT(__imp__NetDll_recvfrom, rex::kernel::xam::NetDll_recvfrom_entry, kNet)
 REX_EXPORT(__imp__NetDll_send, rex::kernel::xam::NetDll_send_entry)
-REX_EXPORT(__imp__NetDll_sendto, rex::kernel::xam::NetDll_sendto_entry)
+REX_LIVE_EXPORT(__imp__NetDll_sendto, rex::kernel::xam::NetDll_sendto_entry, kNet)
 REX_EXPORT(__imp__NetDll___WSAFDIsSet, rex::kernel::xam::NetDll___WSAFDIsSet_entry)
 REX_EXPORT(__imp__NetDll_WSASetLastError, rex::kernel::xam::NetDll_WSASetLastError_entry)
 
@@ -1036,7 +1057,31 @@ REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
 REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
 REX_EXPORT_STUB(__imp__NetDll_XNetQosGetListenStats);
-REX_EXPORT_STUB(__imp__NetDll_XNetQosLookup);
+// A real export since the retail online proof (live_hooks.h): it asks net first, with its 13
+// arguments (caller, cxna, apxna, apxnkid, apxnkey, cina, aina, adwServiceId, cProbes,
+// dwBitsPerSec, dwFlags, hEvent, ppxnqos; the last five from the guest stack, read only while a
+// hook is set). With no answer it does exactly what REX_EXPORT_STUB did: the same warning, r3
+// untouched.
+extern "C" REX_FUNC(__imp__NetDll_XNetQosLookup) {
+  namespace live = ::rex::kernel::xam::live;
+  if (live::Active()) {
+    constexpr uint32_t kPointers =
+        (1u << 2) | (1u << 3) | (1u << 4) | (1u << 6) | (1u << 7) | (1u << 12);
+    std::array<uint32_t, 13> args{};
+    for (size_t i = 0; i < args.size(); ++i) {
+      args[i] = uint32_t(rex::ppc::ArgTranslator::GetIntegerArgumentValue(ctx, base, i));
+    }
+    if (const auto answer = live::Consult(live::Ask::kNet, "NetDll_XNetQosLookup", args, base)) {
+      ctx.r3.u64 = *answer;
+      live::EmitResult("NetDll_XNetQosLookup", args, kPointers, *answer, true);
+      return;
+    }
+    live::Emit("NetDll_XNetQosLookup", args, kPointers, "stub", false);
+  }
+  REXKRNL_WARN("{} STUB", "__imp__NetDll_XNetQosLookup");
+}
+static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__NetDll_XNetQosLookup(
+    "__imp__NetDll_XNetQosLookup", &__imp__NetDll_XNetQosLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetRegisterKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);

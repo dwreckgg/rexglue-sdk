@@ -1,0 +1,218 @@
+/**
+ * @file        live_hooks.h
+ * @brief       Xbox Live hook table: a title logs, and later answers, its guest's Live calls
+ *
+ * Added for the DOA4 retail online proof (a throwaway proof; nothing here ships). Every member
+ * of the table may be empty, and an empty table is the plain SDK: each covered export checks the
+ * table once and, with nothing set, takes exactly the path it took before the table existed.
+ *
+ * - log: receives one line per guest call of a covered export,
+ *     "<export or app:message> <args> -> <result> <sdk|standin>"
+ *   (the title adds its own sequence number and frame). Arguments are the guest's 32-bit
+ *   argument values in call order: a plain integer as 0x<hex>, a pointer as @<8 hex digits> (a
+ *   guest address, never dereferenced for the log); a few exports add values they decode anyway
+ *   (bind and sendto: the address and port; recvfrom: the sender). The result is 0x<hex> (r3 as
+ *   the export returns it), "void" (written before the call, as a void export may not return)
+ *   or "stub" (an export with no implementation: r3 is left as the guest had it). Empty
+ *   recvfrom polls (-1 with the thread's last error 10035, WSAEWOULDBLOCK) and the
+ *   WSAGetLastError call right after one on the same thread are not logged singly: every 600th
+ *   such poll writes one summary line.
+ * - signin_state, xuid, name, privilege: consulted first by XamUserGetSigninState,
+ *   XamUserGetXUID, XamUserGetName and XamUserCheckPrivilege. A value is written where the SDK
+ *   writes its own (the return value; *xuid_ptr; the name buffer, truncated as the SDK
+ *   truncates; *out_value) and the export returns success. The profile itself
+ *   (UserProfile::xuid(), which names the save folder) is never changed.
+ * - xmsg: consulted first where applications 0xFB (XGI) and 0xFC (XLiveBase) dispatch a
+ *   message, so the synchronous and the asynchronous XMsg routes alike; its value is the
+ *   message's result.
+ * - net: consulted first by every NetDll_* export the title imports and by
+ *   XNetLogonGetTitleID, with the export's name (without "__imp__") and its guest arguments; its
+ *   value is the export's result (r3).
+ * A hook that returns std::nullopt leaves the SDK's own behaviour in place. Hooks run on
+ * whichever guest thread made the call; the title fills the table once, before any guest code
+ * runs, and only reads happen afterwards.
+ */
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
+#include <rex/hook.h>
+#include <rex/ppc/function.h>
+
+namespace rex::kernel::xam {
+
+struct LiveHooks {
+  std::function<void(std::string_view line)> log;
+  std::function<std::optional<uint32_t>(uint32_t user)> signin_state;
+  std::function<std::optional<uint64_t>(uint32_t user)> xuid;
+  std::function<std::optional<std::string>(uint32_t user)> name;
+  std::function<std::optional<uint32_t>(uint32_t user, uint32_t privilege)> privilege;
+  std::function<std::optional<uint32_t>(uint32_t app, uint32_t message, uint32_t buffer,
+                                        uint32_t length)>
+      xmsg;
+  std::function<std::optional<uint32_t>(std::string_view export_name,
+                                        std::span<const uint32_t> args)>
+      net;
+};
+
+// The one table (src/kernel/xam/live_hooks.cpp; the title reaches it through rexruntime's exports).
+LiveHooks& live_hooks();
+
+// ---- SDK side: what the covered exports call (live_hooks.cpp) ----
+namespace live {
+
+// Which hook an export consults before the SDK runs (besides log).
+enum class Ask { kNone, kNet, kSigninState, kXuid, kName, kPrivilege };
+
+// True when any member of the table is set. False: the export takes its plain path.
+bool Active();
+
+// The hook the export consults, with its guest arguments; a value when the hook answered (its side
+// effects, the guest writes listed above, already done).
+std::optional<uint32_t> Consult(Ask ask, std::string_view name, std::span<const uint32_t> args,
+                                uint8_t* base);
+
+// One call's log line (or its fold into the recvfrom summary). `pointers` has bit i set when
+// argument i is a guest pointer. `result` is "0x..", "void" or "stub".
+void Emit(std::string_view name, std::span<const uint32_t> args, uint32_t pointers,
+          std::string_view result, bool standin);
+void EmitResult(std::string_view name, std::span<const uint32_t> args, uint32_t pointers,
+                uint32_t result, bool standin);
+
+// Values an export decodes anyway (bind's address and port...), appended to this thread's next
+// line. Built only when the log is on.
+void SetDetail(std::string text);
+template <typename F>
+void Detail(F&& make) {
+  if (live_hooks().log)
+    SetDetail(make());
+}
+
+// An application message (0xFB, 0xFC) answered by xmsg, or std::nullopt for the SDK's own dispatch.
+std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buffer,
+                                   uint32_t length);
+
+// A stub export (REX_LIVE_EXPORT_STUB): logs its raw r3-r6 as "stub" when the log is on.
+void Stub(std::string_view name, const PPCContext& ctx);
+
+// A stub export that consults net first (raw r3-r6): a value when net answered.
+std::optional<uint32_t> NetStub(std::string_view name, const PPCContext& ctx);
+
+// An IPv4 address held most significant octet first (a sockaddr's sin_addr as the SDK reads it), as
+// a.b.c.d.
+inline std::string Dotted(uint32_t address) {
+  return std::to_string(address >> 24) + "." + std::to_string((address >> 16) & 0xFF) + "." +
+         std::to_string((address >> 8) & 0xFF) + "." + std::to_string(address & 0xFF);
+}
+
+constexpr std::string_view Bare(std::string_view symbol) {
+  return symbol.starts_with("__imp__") ? symbol.substr(7) : symbol;
+}
+
+template <typename T>
+constexpr bool kIsPointer = rex::is_mapped_ptr_v<T>;
+
+template <typename R, typename... A>
+constexpr uint32_t PointerMask(R (*)(A...)) {
+  uint32_t mask = 0;
+  uint32_t bit = 1;
+  ((mask |= (kIsPointer<A> ? bit : 0u), bit <<= 1), ...);
+  return mask;
+}
+
+template <typename R, typename... A>
+constexpr bool AnyFloat(R (*)(A...)) {
+  return (rex::ppc::is_precise_v<A> || ...);
+}
+
+// The hooked path of a covered export: Func is the SDK's own entry, run unchanged when no hook
+// answers.
+template <auto Func>
+void Call(std::string_view symbol, Ask ask, PPCContext& ctx, uint8_t* base) {
+  using R = decltype(std::apply(Func, rex::ppc::function_args(Func)));
+  constexpr size_t kArgs = rex::ppc::arg_count_t<Func>::value;
+  static_assert(kArgs <= 32 && !AnyFloat(Func), "integer and pointer arguments only");
+  constexpr uint32_t kPointers = PointerMask(Func);
+  const std::string_view name = Bare(symbol);
+  std::array<uint32_t, kArgs> args{};
+  for (size_t i = 0; i < kArgs; ++i) {
+    args[i] = uint32_t(rex::ppc::ArgTranslator::GetIntegerArgumentValue(ctx, base, i));
+  }
+  if (ask != Ask::kNone) {
+    if (const std::optional<uint32_t> answer = Consult(ask, name, args, base)) {
+      if constexpr (!std::is_void_v<R>) {
+        ctx.r3.u64 = static_cast<uint64_t>(static_cast<R>(*answer));
+      }
+      EmitResult(name, args, kPointers, *answer, true);
+      return;
+    }
+  }
+  if constexpr (std::is_void_v<R>) {
+    Emit(name, args, kPointers, "void", false);
+    rex::ppc::HostToGuestFunction<Func>(ctx, base);
+  } else {
+    rex::ppc::HostToGuestFunction<Func>(ctx, base);
+    EmitResult(name, args, kPointers, ctx.r3.u32, false);
+  }
+}
+
+}  // namespace live
+}  // namespace rex::kernel::xam
+
+// A covered export: as REX_EXPORT(name, function), plus the hook table. With every hook empty the
+// body is REX_HOOK's own (HostToGuestFunction<function>).
+#ifdef REXGLUE_ENABLE_PROFILING
+#define REX_LIVE_EXPORT(name, function, ask)                                                 \
+  extern "C" REX_FUNC(name) {                                                                \
+    ZoneNamedN(___tracy_hook_zone, #name, true);                                             \
+    if (!::rex::kernel::xam::live::Active()) {                                               \
+      rex::ppc::HostToGuestFunction<function>(ctx, base);                                    \
+      return;                                                                                \
+    }                                                                                        \
+    ::rex::kernel::xam::live::Call<function>(#name, ::rex::kernel::xam::live::Ask::ask, ctx, \
+                                             base);                                          \
+  }                                                                                          \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#else
+#define REX_LIVE_EXPORT(name, function, ask)                                                 \
+  extern "C" REX_FUNC(name) {                                                                \
+    if (!::rex::kernel::xam::live::Active()) {                                               \
+      rex::ppc::HostToGuestFunction<function>(ctx, base);                                    \
+      return;                                                                                \
+    }                                                                                        \
+    ::rex::kernel::xam::live::Call<function>(#name, ::rex::kernel::xam::live::Ask::ask, ctx, \
+                                             base);                                          \
+  }                                                                                          \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#endif
+
+// A stub export with its call logged: REX_EXPORT_STUB(name) plus one "stub" log line (raw r3-r6)
+// when the log is on. Nothing else changes: the same warning, r3 untouched.
+#define REX_LIVE_EXPORT_STUB(name)                                              \
+  extern "C" REX_FUNC(name) {                                                   \
+    (void)base;                                                                 \
+    ::rex::kernel::xam::live::Stub(::rex::kernel::xam::live::Bare(#name), ctx); \
+    REXKRNL_WARN("{} STUB", #name);                                             \
+  }                                                                             \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
+// A stub export that asks net first (raw r3-r6). With no answer it is REX_LIVE_EXPORT_STUB.
+#define REX_LIVE_EXPORT_NET_STUB(name)                                                       \
+  extern "C" REX_FUNC(name) {                                                                \
+    (void)base;                                                                              \
+    if (const auto answer =                                                                  \
+            ::rex::kernel::xam::live::NetStub(::rex::kernel::xam::live::Bare(#name), ctx)) { \
+      ctx.r3.u64 = *answer;                                                                  \
+      return;                                                                                \
+    }                                                                                        \
+    REXKRNL_WARN("{} STUB", #name);                                                          \
+  }                                                                                          \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);

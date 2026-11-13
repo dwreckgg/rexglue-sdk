@@ -12,6 +12,7 @@
 #include <rex/kernel/xam/apps/xgi_app.h>
 #include <rex/logging.h>
 #include <rex/thread.h>
+#include <rex/system/xam/live_hooks.h>
 
 namespace rex {
 namespace kernel {
@@ -27,6 +28,10 @@ XgiApp::XgiApp(KernelState* kernel_state) : App(kernel_state, 0xFB) {}
 
 X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                                       uint32_t buffer_length) {
+  // The title's xmsg hook answers first (live_hooks.h, retail online proof); no answer: as before.
+  if (const auto answer = live::AppMessage(app_id(), message, buffer_ptr, buffer_length)) {
+    return *answer;
+  }
   // NOTE: buffer_length may be zero or valid.
   auto buffer = memory_->TranslateVirtual(buffer_ptr);
   switch (message) {
