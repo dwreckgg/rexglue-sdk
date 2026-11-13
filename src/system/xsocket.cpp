@@ -232,6 +232,30 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
                 to ? (sockaddr*)&nto : nullptr, to_len);
 }
 
+int XSocket::SendToEndpoint(uint8_t* buf, uint32_t buf_len, uint32_t flags,
+                            const rex::kernel::xam::LiveEndpoint& to) {
+  sockaddr_in nto;
+  rex::kernel::xam::live::ToSockaddr(to, nto);
+  return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags, (sockaddr*)&nto,
+                sizeof(nto));
+}
+
+int XSocket::RecvFromEndpoint(uint8_t* buf, uint32_t buf_len, uint32_t flags,
+                              rex::kernel::xam::LiveEndpoint* from, uint32_t* from_len) {
+  sockaddr_in nfrom;
+  std::memset(&nfrom, 0, sizeof(nfrom));
+  socklen_t nfromlen = sizeof(sockaddr_in);
+  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+                     (sockaddr*)&nfrom, &nfromlen);
+  if (from) {
+    *from = rex::kernel::xam::live::FromSockaddr(nfrom);
+  }
+  if (from_len) {
+    *from_len = nfromlen;
+  }
+  return ret;
+}
+
 bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {
   packet* pkt = reinterpret_cast<packet*>(new uint8_t[sizeof(packet) + len]);
   pkt->src_ip = src_ip;

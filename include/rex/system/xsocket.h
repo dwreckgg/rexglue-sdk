@@ -14,6 +14,7 @@
 #include <queue>
 
 #include <rex/math.h>
+#include <rex/system/xam/live_endpoint.h>
 #include <rex/system/xobject.h>
 #include <rex/types.h>
 
@@ -114,6 +115,14 @@ class XSocket : public XObject {
   int RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
                uint32_t* from_len);
   int SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to, uint32_t to_len);
+
+  // The DOA4 retail online proof's address hook (rex/system/xam/live_hooks.h): a datagram to `to`
+  // and a datagram's sender, each through live::ToSockaddr / live::FromSockaddr (network byte
+  // order). Used only on the hook's path; SendTo and RecvFrom above are unchanged.
+  int SendToEndpoint(uint8_t* buf, uint32_t buf_len, uint32_t flags,
+                     const rex::kernel::xam::LiveEndpoint& to);
+  int RecvFromEndpoint(uint8_t* buf, uint32_t buf_len, uint32_t flags,
+                       rex::kernel::xam::LiveEndpoint* from, uint32_t* from_len);
 
   struct packet {
     // These values are in network byte order.

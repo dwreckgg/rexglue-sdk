@@ -31,6 +31,8 @@ namespace {
 thread_local std::string t_detail;
 // An application message on this thread was answered by xmsg: the enclosing XMsg export's line ends "standin" (M4).
 thread_local bool t_answered = false;
+// A sendto on this thread was dropped by the address hook: its line ends "dropped".
+thread_local bool t_dropped = false;
 
 std::string Args(std::span<const uint32_t> args, uint32_t pointers) {
   std::string text;
@@ -117,12 +119,14 @@ void Emit(std::string_view name, std::span<const uint32_t> args, uint32_t pointe
   std::string detail = std::move(t_detail);
   t_detail.clear();
   const bool answered = standin || t_answered;
+  const bool dropped = t_dropped;
   t_answered = false;
+  t_dropped = false;
   const LiveHooks& h = live_hooks();
   if (!h.log)
     return;
   h.log(fmt::format("{}{}{}{} -> {} {}", name, Args(args, pointers), detail.empty() ? "" : " ",
-                    detail, result, answered ? "standin" : "sdk"));
+                    detail, result, dropped ? "dropped" : answered ? "standin" : "sdk"));
 }
 
 void EmitResult(std::string_view name, std::span<const uint32_t> args, uint32_t pointers,
@@ -151,14 +155,22 @@ std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buff
   return answer;
 }
 
-std::optional<LiveEndpoint> MapAddress(LiveRoute route, LiveEndpoint endpoint) {
+LiveAddress MapAddress(LiveRoute route, LiveEndpoint endpoint) {
   const LiveHooks& h = live_hooks();
   if (!h.address)
-    return std::nullopt;
-  const std::optional<LiveEndpoint> mapped = h.address(route, endpoint);
-  if (mapped)
+    return {};
+  LiveAddress answer = h.address(route, endpoint);
+  if (answer.kind == LiveAddressKind::kDrop && route != LiveRoute::kSendTo)
+    answer = {};  // only a send can be dropped
+  if (answer.kind == LiveAddressKind::kUse)
     t_answered = true;  // the export's line ends "standin"
-  return mapped;
+  if (answer.kind == LiveAddressKind::kDrop)
+    t_dropped = true;  // the export's line ends "dropped"
+  return answer;
+}
+
+bool AddressAsked() {
+  return bool(live_hooks().address);
 }
 
 void After(std::string_view name, std::span<const uint32_t> args, uint32_t result,

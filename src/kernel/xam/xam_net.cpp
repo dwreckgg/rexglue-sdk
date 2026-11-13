@@ -680,11 +680,14 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
     return "addr=" + live::Dotted(native_name.sin_addr) +
            fmt::format(" port={}", uint16_t(native_name.sin_port));
   });
-  if (const auto host = live::MapAddress(
-          LiveRoute::kBind, {uint32_t(native_name.sin_addr), uint16_t(native_name.sin_port)})) {
-    native_name.sin_addr = host->address;
-    native_name.sin_port = host->port;
-    live::Detail([&] { return "host=" + live::Dotted(host->address) + fmt::format(":{}", host->port); });
+  if (const LiveAddress host = live::MapAddress(
+          LiveRoute::kBind, {uint32_t(native_name.sin_addr), uint16_t(native_name.sin_port)});
+      host.kind == LiveAddressKind::kUse) {
+    native_name.sin_addr = host.endpoint.address;
+    native_name.sin_port = host.endpoint.port;
+    live::Detail([&] {
+      return "host=" + live::Dotted(host.endpoint.address) + fmt::format(":{}", host.endpoint.port);
+    });
   }
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
@@ -888,19 +891,34 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
     native_from = *from_ptr;
   }
   uint32_t native_fromlen = fromlen_ptr ? fromlen_ptr.value() : 0;
-  int ret =
-      socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
-
-  std::optional<LiveEndpoint> guest_from;
-  if (ret != -1 && from_ptr) {
-    const LiveEndpoint seen{uint32_t(native_from.sin_addr), uint16_t(native_from.sin_port)};
-    guest_from = live::MapAddress(LiveRoute::kRecvFrom, seen);
-    live::Detail([&] { return "from=" + live::Dotted(seen.address) + fmt::format(":{}", seen.port); });
-    if (guest_from) {
-      native_from.sin_addr = guest_from->address;
-      native_from.sin_port = guest_from->port;
-      live::Detail(
-          [&] { return "guest=" + live::Dotted(guest_from->address) + fmt::format(":{}", guest_from->port); });
+  int ret;
+  if (live::AddressAsked()) {
+    // The address hook's path: the sender is read in the OS's byte order (FromSockaddr) and the hook
+    // is asked with it; the guest is shown the hook's endpoint, or the sender itself.
+    LiveEndpoint seen;
+    ret = socket->RecvFromEndpoint(buf_ptr, buf_len, flags, &seen,
+                                   fromlen_ptr ? &native_fromlen : nullptr);
+    if (ret != -1 && from_ptr) {
+      const LiveAddress guest_from = live::MapAddress(LiveRoute::kRecvFrom, seen);
+      const LiveEndpoint shown =
+          guest_from.kind == LiveAddressKind::kUse ? guest_from.endpoint : seen;
+      live::Detail([&] { return "from=" + live::Dotted(seen.address) + fmt::format(":{}", seen.port); });
+      if (guest_from.kind == LiveAddressKind::kUse) {
+        live::Detail([&] {
+          return "guest=" + live::Dotted(shown.address) + fmt::format(":{}", shown.port);
+        });
+      }
+      native_from.sin_family = 2;  // AF_INET, as RecvFrom copies it from the OS
+      native_from.sin_addr = shown.address;
+      native_from.sin_port = shown.port;
+    }
+  } else {
+    ret = socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
+    if (ret != -1 && from_ptr) {
+      live::Detail([&] {
+        return "from=" + live::Dotted(uint32_t(native_from.sin_addr)) +
+               fmt::format(":{}", uint16_t(native_from.sin_port));
+      });
     }
   }
   if (from_ptr) {
@@ -953,11 +971,16 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
     return "to=" + live::Dotted(native_to.sin_addr) +
            fmt::format(":{}", uint16_t(native_to.sin_port));
   });
-  if (const auto host = live::MapAddress(
-          LiveRoute::kSendTo, {uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port)})) {
-    native_to.sin_addr = host->address;
-    native_to.sin_port = host->port;
-    live::Detail([&] { return "host=" + live::Dotted(host->address) + fmt::format(":{}", host->port); });
+  const LiveAddress host = live::MapAddress(
+      LiveRoute::kSendTo, {uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port)});
+  if (host.kind == LiveAddressKind::kDrop) {
+    return buf_len;  // not handed to the OS: reported sent, as a lost datagram would be
+  }
+  if (host.kind == LiveAddressKind::kUse) {
+    live::Detail([&] {
+      return "host=" + live::Dotted(host.endpoint.address) + fmt::format(":{}", host.endpoint.port);
+    });
+    return socket->SendToEndpoint(buf_ptr, buf_len, flags, host.endpoint);
   }
   return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
 }

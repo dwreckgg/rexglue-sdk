@@ -15,8 +15,9 @@
  *   with -1: err=<decimal>, the last error it sets, where the export holds that value itself).
  *   The result is 0x<hex> (r3 as the export returns it), "void" (written before the call, as a
  *   void export may not return) or "stub" (an export with no implementation: r3 is left as the
- *   guest had it). The last word is "standin" when a hook answered, including an XMsg export
- *   whose application message xmsg answered, else "sdk". Every call is one line; the title
+ *   guest had it). The last word is "dropped" for a sendto the address hook dropped, else
+ *   "standin" when a hook answered, including an XMsg export whose application message xmsg
+ *   answered, else "sdk". Every call is one line; the title
  *   folds repeated lines if it wants to.
  * - signin_state, xuid, name, privilege: consulted first by XamUserGetSigninState,
  *   XamUserGetXUID, XamUserGetName and XamUserCheckPrivilege. A value is written where the SDK
@@ -35,9 +36,16 @@
  *   export's result, and the SDK's own body (its notifications, its dialog) does not run.
  * - address (Task 5): consulted by bind and sendto with the address and port the guest gave, before
  *   the host socket gets them, and by recvfrom with the sender the host socket saw, before the
- *   guest is given it (an IPv4 address most significant octet first, a port in host order). A value
- *   is used in their place; the call's line then ends "standin" and carries the other side of the
- *   exchange as a second detail (bind and sendto: host=a.b.c.d:port; recvfrom: guest=a.b.c.d:port).
+ *   guest is given it (a LiveEndpoint, live_endpoint.h). Its answer is one of three:
+ *   kNoAnswer: the SDK's own path, unchanged. kUse: its endpoint is used in their place; the
+ *   call's line then ends "standin" and carries the other side of the exchange as a second detail
+ *   (bind and sendto: host=a.b.c.d:port; recvfrom: guest=a.b.c.d:port). kDrop (sendto only): the
+ *   datagram is not handed to the OS at all; the export returns the length the guest gave, as a
+ *   network that loses a datagram would, and its line ends "dropped" instead of "standin" (bind
+ *   and recvfrom take kDrop as kNoAnswer). An answered sendto hands the OS the endpoint through
+ *   live::ToSockaddr (network byte order). While this member is set, recvfrom reads the sender
+ *   through live::FromSockaddr and asks with that; with it empty, sendto and recvfrom take exactly
+ *   the path they took before the table existed.
  * - after (Task 5): told each call of an export covered by REX_LIVE_EXPORT once it is done (not a
  *   void export, not a stub): the name, the guest arguments, the result (r3, or the hook's answer)
  *   and the caller's return address (the link register at the import). A non-empty text it returns
@@ -60,17 +68,18 @@
 
 #include <rex/hook.h>
 #include <rex/ppc/function.h>
+#include <rex/system/xam/live_endpoint.h>
 
 namespace rex::kernel::xam {
 
-// An IPv4 endpoint as the address hook sees it: the address most significant octet first, the port
-// in host order.
-struct LiveEndpoint {
-  uint32_t address = 0;
-  uint16_t port = 0;
-};
 // Which socket export asks the address hook.
 enum class LiveRoute { kBind, kSendTo, kRecvFrom };
+// The address hook's answer (see `address` above).
+enum class LiveAddressKind { kNoAnswer, kUse, kDrop };
+struct LiveAddress {
+  LiveAddressKind kind = LiveAddressKind::kNoAnswer;
+  LiveEndpoint endpoint;  // kUse only
+};
 
 struct LiveHooks {
   std::function<void(std::string_view line)> log;
@@ -87,7 +96,7 @@ struct LiveHooks {
   std::function<std::optional<uint32_t>(std::string_view export_name,
                                         std::span<const uint32_t> args)>
       ui;
-  std::function<std::optional<LiveEndpoint>(LiveRoute route, LiveEndpoint endpoint)> address;
+  std::function<LiveAddress(LiveRoute route, LiveEndpoint endpoint)> address;
   std::function<std::string(std::string_view export_name, std::span<const uint32_t> args,
                             uint32_t result, uint32_t return_address)>
       after;
@@ -136,9 +145,11 @@ inline void ErrDetail(uint32_t error) {
 std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buffer,
                                    uint32_t length);
 
-// bind, sendto, recvfrom: the address hook's endpoint for `endpoint`, or std::nullopt (no hook, or
-// no answer). A value makes this thread's next line end "standin".
-std::optional<LiveEndpoint> MapAddress(LiveRoute route, LiveEndpoint endpoint);
+// bind, sendto, recvfrom: the address hook's answer for `endpoint` (kNoAnswer when the member is
+// empty). kUse makes this thread's next line end "standin", kDrop makes it end "dropped".
+LiveAddress MapAddress(LiveRoute route, LiveEndpoint endpoint);
+// True when the address member is set (recvfrom then reads its sender through FromSockaddr).
+bool AddressAsked();
 
 // The after hook's text for a finished call, appended to this thread's next line (nothing when the
 // hook is empty or returns "").
