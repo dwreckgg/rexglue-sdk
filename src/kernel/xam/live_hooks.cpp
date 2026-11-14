@@ -51,7 +51,7 @@ std::string Args(std::span<const uint32_t> args, uint32_t pointers) {
 bool Active() {
   const LiveHooks& h = live_hooks();
   return h.log || h.signin_state || h.xuid || h.name || h.privilege || h.xmsg || h.net || h.ui ||
-         h.address || h.after;
+         h.address || h.after || h.xmsg_later || h.xmsg_cancel;
 }
 
 std::optional<uint32_t> Consult(Ask ask, std::string_view name, std::span<const uint32_t> args,
@@ -153,6 +153,32 @@ std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buff
     }
   }
   return answer;
+}
+
+std::optional<uint32_t> LaterMessage(uint32_t app, uint32_t message, uint32_t overlapped,
+                                     uint32_t buffer, uint32_t length) {
+  const LiveHooks& h = live_hooks();
+  if (!h.xmsg_later)
+    return std::nullopt;
+  const std::optional<uint32_t> answer = h.xmsg_later(app, message, overlapped, buffer, length);
+  if (answer) {
+    t_answered = true;  // the enclosing XMsg export's line ends "standin" too
+    if (h.log) {
+      h.log(fmt::format("{:X}:{:08X} @{:08X} {:#x} -> {:#x} standin", app, message, buffer, length,
+                        *answer));
+    }
+  }
+  return answer;
+}
+
+bool CancelLater(uint32_t overlapped) {
+  const LiveHooks& h = live_hooks();
+  if (!h.xmsg_cancel)
+    return false;
+  const bool taken = h.xmsg_cancel(overlapped);
+  if (taken)
+    t_answered = true;  // the export's line ends "standin"
+  return taken;
 }
 
 LiveAddress MapAddress(LiveRoute route, LiveEndpoint endpoint) {

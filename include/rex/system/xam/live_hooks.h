@@ -56,6 +56,21 @@
  *   void export, not a stub): the name, the guest arguments, the result (r3, or the hook's answer)
  *   and the caller's return address (the link register at the import). A non-empty text it returns
  *   is appended to the call's line as one more detail. It answers nothing.
+ * - xmsg_later (Task 5 round 4): consulted first by XMsgStartIORequest and XMsgStartIORequestEx
+ *   when the guest gave an overlapped, before the message is dispatched, with the application, the
+ *   message, the overlapped, the buffer and its length (guest addresses). No value: the SDK's own
+ *   path, unchanged (dispatch, then the overlapped completed at once). A value takes the request and
+ *   is logged at the call as "<app>:<message> @<buffer> <length> -> <value> standin", the export's
+ *   line ending "standin" too: X_ERROR_IO_PENDING (997) leaves it pending (the overlapped's result
+ *   997, the calling thread its context, its event reset, as a deferred completion marks it) for
+ *   the title to complete later with KernelState::CompleteOverlappedEx from a thread of its
+ *   choosing; any other value completes it now with that result, as a dispatched message's result
+ *   completes it. The export returns X_ERROR_IO_PENDING either way, as it does for any request
+ *   with an overlapped.
+ * - xmsg_cancel (Task 5 round 4): consulted first by XMsgCancelIORequest with the overlapped. True:
+ *   the title has dealt with it (a request it took with xmsg_later, now completed as cancelled);
+ *   the export returns 0 at once, its line ending "standin", and waits on nothing. False: the SDK's
+ *   own path, unchanged.
  * A hook that returns std::nullopt leaves the SDK's own behaviour in place. Hooks run on
  * whichever guest thread made the call; the title fills the table once, before any guest code
  * runs, and only reads happen afterwards.
@@ -106,6 +121,10 @@ struct LiveHooks {
   std::function<std::string(std::string_view export_name, std::span<const uint32_t> args,
                             uint32_t result, uint32_t return_address)>
       after;
+  std::function<std::optional<uint32_t>(uint32_t app, uint32_t message, uint32_t overlapped,
+                                        uint32_t buffer, uint32_t length)>
+      xmsg_later;
+  std::function<bool(uint32_t overlapped)> xmsg_cancel;
 };
 
 // The one table (src/kernel/xam/live_hooks.cpp; the title reaches it through rexruntime's exports).
@@ -150,6 +169,13 @@ inline void ErrDetail(uint32_t error) {
 // An application message (0xFB, 0xFC) answered by xmsg, or std::nullopt for the SDK's own dispatch.
 std::optional<uint32_t> AppMessage(uint32_t app, uint32_t message, uint32_t buffer,
                                    uint32_t length);
+
+// XMsgStartIORequest(Ex) with an overlapped: xmsg_later's value (logged as above), or std::nullopt
+// when the member is empty or does not take the request.
+std::optional<uint32_t> LaterMessage(uint32_t app, uint32_t message, uint32_t overlapped,
+                                     uint32_t buffer, uint32_t length);
+// XMsgCancelIORequest: xmsg_cancel's answer (false when the member is empty).
+bool CancelLater(uint32_t overlapped);
 
 // bind, sendto, recvfrom: the address hook's answer for `endpoint` (kNoAnswer when the member is
 // empty). kUse makes this thread's next line end "standin", kDrop makes it end "dropped".

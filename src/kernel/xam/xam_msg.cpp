@@ -55,6 +55,28 @@ struct XMSGSTARTIOREQUEST_UNKNOWNARG {
 X_HRESULT xeXMsgStartIORequestEx(uint32_t app, uint32_t message, uint32_t overlapped_ptr,
                                  uint32_t buffer_ptr, uint32_t buffer_length,
                                  XMSGSTARTIOREQUEST_UNKNOWNARG* unknown) {
+  // The Live hook table's xmsg_later (live_hooks.h; empty: this block does nothing): a request the
+  // title takes stays pending for the title to complete later, or is completed now with its value.
+  if (overlapped_ptr) {
+    if (const auto later =
+            live::LaterMessage(app, message, overlapped_ptr, buffer_ptr, buffer_length)) {
+      if (*later == X_ERROR_IO_PENDING) {
+        auto ptr = REX_KERNEL_MEMORY()->TranslateVirtual(overlapped_ptr);
+        XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+        XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
+        if (const X_HANDLE event_handle = XOverlappedGetEvent(ptr)) {
+          auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(event_handle);
+          if (object && object->type() == XObject::Type::Event) {
+            object.get<XEvent>()->Reset();
+          }
+        }
+      } else {
+        REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr, *later);
+      }
+      XThread::SetLastError(0);
+      return X_ERROR_IO_PENDING;
+    }
+  }
   auto result = REX_KERNEL_STATE()->app_manager()->DispatchMessageAsync(app, message, buffer_ptr,
                                                                         buffer_length);
   if (result == X_E_NOTFOUND) {
@@ -86,6 +108,10 @@ u32 XMsgStartIORequest_entry(u32 app, u32 message, ppc_ptr_t<XAM_OVERLAPPED> ove
 }
 
 u32 XMsgCancelIORequest_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, u32 wait) {
+  // The Live hook table's xmsg_cancel (live_hooks.h; empty: false, the path below unchanged).
+  if (live::CancelLater(overlapped_ptr.guest_address())) {
+    return 0;
+  }
   X_HANDLE event_handle = XOverlappedGetEvent(overlapped_ptr);
   if (event_handle && wait) {
     auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
