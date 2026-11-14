@@ -55,22 +55,28 @@ struct XMSGSTARTIOREQUEST_UNKNOWNARG {
 X_HRESULT xeXMsgStartIORequestEx(uint32_t app, uint32_t message, uint32_t overlapped_ptr,
                                  uint32_t buffer_ptr, uint32_t buffer_length,
                                  XMSGSTARTIOREQUEST_UNKNOWNARG* unknown) {
-  // The Live hook table's xmsg_later (live_hooks.h; empty: this block does nothing): a request the
-  // title takes stays pending for the title to complete later, or is completed now with its value.
-  if (overlapped_ptr) {
+  // The Live hook table's xmsg_later (live_hooks.h; empty: this block is skipped and the path below
+  // runs as before): a request the title takes stays pending for the title to complete later, or is
+  // completed now with its value. The overlapped is marked pending (result 997, the calling thread
+  // its context, its event reset, as a deferred completion marks it) BEFORE the hook is asked: the
+  // title may complete a request it took from another thread at any moment after the take, and a
+  // mark made after the hook returned would overwrite that completion and leave the guest waiting
+  // for ever (retail online proof, Task 7 round 3a, review F2). A request the hook does not take goes
+  // on to the path below, whose immediate completion writes the result, the context, the extended
+  // error and the length and sets the event, so the early mark leaves nothing behind on it.
+  if (overlapped_ptr && live_hooks().xmsg_later) {
+    auto ptr = REX_KERNEL_MEMORY()->TranslateVirtual(overlapped_ptr);
+    XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+    XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
+    if (const X_HANDLE event_handle = XOverlappedGetEvent(ptr)) {
+      auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(event_handle);
+      if (object && object->type() == XObject::Type::Event) {
+        object.get<XEvent>()->Reset();
+      }
+    }
     if (const auto later =
             live::LaterMessage(app, message, overlapped_ptr, buffer_ptr, buffer_length)) {
-      if (*later == X_ERROR_IO_PENDING) {
-        auto ptr = REX_KERNEL_MEMORY()->TranslateVirtual(overlapped_ptr);
-        XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
-        XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
-        if (const X_HANDLE event_handle = XOverlappedGetEvent(ptr)) {
-          auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(event_handle);
-          if (object && object->type() == XObject::Type::Event) {
-            object.get<XEvent>()->Reset();
-          }
-        }
-      } else {
+      if (*later != X_ERROR_IO_PENDING) {
         REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr, *later);
       }
       XThread::SetLastError(0);
