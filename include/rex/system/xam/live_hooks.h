@@ -58,15 +58,21 @@
  *   is appended to the call's line as one more detail. It answers nothing.
  * - xmsg_later (Task 5 round 4): consulted first by XMsgStartIORequest and XMsgStartIORequestEx
  *   when the guest gave an overlapped, before the message is dispatched, with the application, the
- *   message, the overlapped, the buffer and its length (guest addresses). No value: the SDK's own
- *   path, unchanged (dispatch, then the overlapped completed at once). A value takes the request and
- *   is logged at the call as "<app>:<message> @<buffer> <length> -> <value> standin", the export's
- *   line ending "standin" too: X_ERROR_IO_PENDING (997) leaves it pending (the overlapped's result
- *   997, the calling thread its context, its event reset, as a deferred completion marks it) for
- *   the title to complete later with KernelState::CompleteOverlappedEx from a thread of its
- *   choosing; any other value completes it now with that result, as a dispatched message's result
- *   completes it. The export returns X_ERROR_IO_PENDING either way, as it does for any request
- *   with an overlapped.
+ *   message, the overlapped, the buffer and its length (guest addresses). While this member is set,
+ *   the SDK marks the overlapped pending BEFORE it asks the hook (Task 7 round 3a, review F2: the
+ *   overlapped's result 997, the calling thread its context, its event reset, as a deferred
+ *   completion marks it), for every such request, the ones the hook declines too. No value: the
+ *   SDK's own dispatch, then the overlapped completed at once, which writes its result, extended
+ *   error and length and sets its event, so a declined request ends in the state it ended in
+ *   before the member existed; the only difference is the early mark and event reset made first
+ *   (round 3a review M-e). A value takes the request and is logged at the call as
+ *   "<app>:<message> @<buffer> <length> -> <value> standin", the export's line ending "standin"
+ *   too: X_ERROR_IO_PENDING (997) leaves it pending, as marked, for the title to complete later
+ *   with KernelState::CompleteOverlappedEx from a thread of its choosing (at any moment after the
+ *   hook took it, even before the hook returns: the mark is already made); any other value
+ *   completes it now with that result, as a dispatched message's result completes it. The export
+ *   returns X_ERROR_IO_PENDING either way, as it does for any request with an overlapped. With
+ *   the member empty nothing is marked early and the path is the plain SDK's.
  * - xmsg_cancel (Task 5 round 4): consulted first by XMsgCancelIORequest with the overlapped. True:
  *   the title has dealt with it (a request it took with xmsg_later, now completed as cancelled);
  *   the export returns 0 at once, its line ending "standin", and waits on nothing. False: the SDK's
