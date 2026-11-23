@@ -122,6 +122,17 @@ struct XMA_LOOP_DATA {
 };
 static_assert_size(XMA_LOOP_DATA, 12);
 
+// The guest's loop data (its 12-byte big-endian XMA_LOOP_DATA, read through be<> fields) into the
+// context's loop fields, as both XMAInitializeContext and XMASetLoopData store it (the reference's
+// assignments). Pure: touches only these five fields of the unpacked copy; the caller stores the copy.
+static void ApplyXmaLoopData(XMA_CONTEXT_DATA& context, const XMA_LOOP_DATA& loop_data) {
+  context.loop_start = loop_data.loop_start;
+  context.loop_end = loop_data.loop_end;
+  context.loop_count = loop_data.loop_count;
+  context.loop_subframe_end = loop_data.loop_subframe_end;
+  context.loop_subframe_skip = loop_data.loop_subframe_skip;
+}
+
 struct XMA_CONTEXT_INIT {
   rex::be<uint32_t> input_buffer_0_ptr;
   rex::be<uint32_t> input_buffer_0_packet_count;
@@ -194,11 +205,7 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
   context.is_stereo = context_init->channel_count >= 1;
   context.sample_rate = context_init->sample_rate;
 
-  context.loop_start = context_init->loop_data.loop_start;
-  context.loop_end = context_init->loop_data.loop_end;
-  context.loop_count = context_init->loop_data.loop_count;
-  context.loop_subframe_end = context_init->loop_data.loop_subframe_end;
-  context.loop_subframe_skip = context_init->loop_data.loop_subframe_skip;
+  ApplyXmaLoopData(context, context_init->loop_data);
 
   context.Store(context_ptr);
 
@@ -216,30 +223,29 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
   return 0;
 }
 
-u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_DATA> loop_data) {
+// The guest passes its XMA_LOOP_DATA (12 bytes, big-endian), as the reference's
+// pointer_t<XMA_LOOP_DATA>; it is stored as XMAInitializeContext stores its embedded copy.
+u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_LOOP_DATA> loop_data) {
   XMA_CONTEXT_DATA context(context_ptr);
 
-  context.loop_start = loop_data->loop_start;
-  context.loop_end = loop_data->loop_end;
-  context.loop_count = loop_data->loop_count;
-  context.loop_subframe_end = loop_data->loop_subframe_end;
-  context.loop_subframe_skip = loop_data->loop_subframe_skip;
+  ApplyXmaLoopData(context, *loop_data);
 
   context.Store(context_ptr);
 
   if (REXCVAR_GET(xma_trace)) {
-    // stored fields (what the store above made of the request), then the request itself, read as the
-    // guest's 12-byte big-endian XMA_LOOP_DATA (the store above is not fixed here: ledger LR19, Task 6)
-    const auto* req = reinterpret_cast<const XMA_LOOP_DATA*>(loop_data.host_address());
+    // stored fields (what the store above made of the request), then the request itself, then the stored
+    // subframe skip (the stored half of req_sfs), so every requested field has its stored twin on the line
+    const XMA_LOOP_DATA* req = loop_data.host_address();
     audio::XmaTraceAnnounce();
     REXKRNL_INFO(
         "[xma_trace] ctx={} set_loop loop_start={} loop_end={} loop_count={} subframe={} req_start={} "
-        "req_end={} req_count={} req_sfe={} req_sfs={}",
+        "req_end={} req_count={} req_sfe={} req_sfs={} subframe_skip={}",
         XmaTraceContextIndex(context_ptr.guest_address()), static_cast<uint32_t>(context.loop_start),
         static_cast<uint32_t>(context.loop_end), static_cast<uint32_t>(context.loop_count),
         static_cast<uint32_t>(context.loop_subframe_end), static_cast<uint32_t>(req->loop_start),
         static_cast<uint32_t>(req->loop_end), static_cast<uint32_t>(req->loop_count),
-        static_cast<uint32_t>(req->loop_subframe_end), static_cast<uint32_t>(req->loop_subframe_skip));
+        static_cast<uint32_t>(req->loop_subframe_end), static_cast<uint32_t>(req->loop_subframe_skip),
+        static_cast<uint32_t>(context.loop_subframe_skip));
   }
 
   return 0;
