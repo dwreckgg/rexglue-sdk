@@ -737,7 +737,8 @@ REX_EXPORT_STUB(__imp__XamUserAddRecentPlayer);
 REX_EXPORT_STUB(__imp__XamUserAllowedToPostToSocialNetwork);
 REX_EXPORT_STUB(__imp__XamUserCreateAvatarAssetEnumerator);
 REX_EXPORT_STUB(__imp__XamUserCreatePlayerEnumerator);
-REX_LIVE_EXPORT_STUB(__imp__XamUserCreateStatsEnumerator)
+// (title, type, pivot: 64-bit in r5, rows, specs count, specs, size pointer, handle pointer)
+REX_LIVE_EXPORT_NET_STUB_ARGS(__imp__XamUserCreateStatsEnumerator, 0x4)
 REX_EXPORT_STUB(__imp__XamUserCreateTitlesPlayedEnumerator);
 REX_EXPORT_STUB(__imp__XamUserFlushLogonQueue);
 REX_EXPORT_STUB(__imp__XamUserGetAge);

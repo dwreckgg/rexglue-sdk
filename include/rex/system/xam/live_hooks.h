@@ -200,6 +200,35 @@ void Stub(std::string_view name, const PPCContext& ctx);
 // A stub export that consults net first (raw r3-r6): a value when net answered.
 std::optional<uint32_t> NetStub(std::string_view name, const PPCContext& ctx);
 
+// A stub export with more than four arguments that consults net first (Task 13 of the DOA4 proof,
+// XamUserCreateStatsEnumerator): net gets r3 to r10, each its low 32 bits, then the high 32 bits
+// of each of those registers whose bit is set in `wide` (bit i: register r3+i), in register order:
+// a 64-bit argument's two halves. An answer is logged with those values and "standin". With no
+// net member, or no answer, it is exactly Stub (its raw r3-r6 "stub" line when the log is on).
+inline std::optional<uint32_t> NetStubArgs(std::string_view name, const PPCContext& ctx,
+                                           uint32_t wide) {
+  const LiveHooks& h = live_hooks();
+  if (h.net) {
+    const std::array<uint64_t, 8> regs{ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64,
+                                       ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64};
+    std::array<uint32_t, 16> args{};
+    size_t n = 0;
+    for (const uint64_t r : regs)
+      args[n++] = uint32_t(r);
+    for (size_t i = 0; i < regs.size(); ++i) {
+      if ((wide >> i) & 1u)
+        args[n++] = uint32_t(regs[i] >> 32);
+    }
+    const std::span<const uint32_t> given(args.data(), n);
+    if (const std::optional<uint32_t> answer = h.net(name, given)) {
+      EmitResult(name, given, 0, *answer, true);
+      return answer;
+    }
+  }
+  Stub(name, ctx);
+  return std::nullopt;
+}
+
 // An IPv4 address held most significant octet first (a sockaddr's sin_addr as the SDK reads it), as
 // a.b.c.d.
 inline std::string Dotted(uint32_t address) {
@@ -312,4 +341,18 @@ void Call(std::string_view symbol, Ask ask, PPCContext& ctx, uint8_t* base) {
     }                                                                                        \
     REXKRNL_WARN("{} STUB", #name);                                                          \
   }                                                                                          \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
+// A stub export that asks net first with r3-r10 and the high halves `wide` names (NetStubArgs).
+// With no answer it is REX_LIVE_EXPORT_STUB: the same "stub" line, the same warning, r3 untouched.
+#define REX_LIVE_EXPORT_NET_STUB_ARGS(name, wide)                                      \
+  extern "C" REX_FUNC(name) {                                                          \
+    (void)base;                                                                        \
+    if (const auto answer = ::rex::kernel::xam::live::NetStubArgs(                     \
+            ::rex::kernel::xam::live::Bare(#name), ctx, (wide))) {                     \
+      ctx.r3.u64 = *answer;                                                            \
+      return;                                                                          \
+    }                                                                                  \
+    REXKRNL_WARN("{} STUB", #name);                                                    \
+  }                                                                                    \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
