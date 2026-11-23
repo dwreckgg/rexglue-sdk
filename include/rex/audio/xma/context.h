@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 #include <rex/kernel.h>
@@ -168,6 +169,10 @@ struct kPacketInfo {
 
 static constexpr int kIdToSampleRate[4] = {24000, 32000, 44100, 48000};
 
+// cvar xma_trace (off by default): prints "[xma_trace] on" once per process. Called only from inside an
+// if (REXCVAR_GET(xma_trace)) block, first thing, so the first trace site that runs prints it.
+void XmaTraceAnnounce();
+
 class XmaContext {
  public:
   static const uint32_t kBytesPerPacket = 2048;
@@ -223,7 +228,7 @@ class XmaContext {
   }
 
  private:
-  static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
+  void SwapInputBuffer(XMA_CONTEXT_DATA* data);  // a member (not static) so the xma_trace line can name id()
   static int GetSampleRate(int id);
   static int16_t GetPacketNumber(size_t size, size_t bit_offset);
   static uint32_t GetCurrentInputBufferSize(XMA_CONTEXT_DATA* data);
@@ -280,6 +285,11 @@ class XmaContext {
   // Loop subframe precision state
   uint8_t loop_frame_output_limit_ = 0;
   bool loop_start_skip_pending_ = false;
+
+  // cvar xma_trace only (touched only when it is on, always under lock_): the once-a-second "out" line's
+  // clock (time of this context's last out line; zero = not seen yet) and the frames decoded since then.
+  std::chrono::steady_clock::time_point xma_trace_last_out_{};
+  uint32_t xma_trace_frames_ = 0;
 };
 
 }  // namespace rex::audio

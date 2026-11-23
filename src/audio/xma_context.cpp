@@ -10,8 +10,10 @@
 */
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
+#include <rex/audio/flags.h>
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
@@ -45,7 +47,22 @@ static std::atomic<unsigned> t6_xma_errors{0};
 extern "C" __declspec(dllexport) unsigned rex_audio_xma_errors() { return t6_xma_errors.load(std::memory_order_relaxed); }
 #endif
 
+// DOA4 retail proof, look-around U4 (the lobby music stops): per-context XMA trace lines, prefix "[xma_trace]".
+// Off by default; with it off no line is printed and nothing else changes.
+REXCVAR_DEFINE_BOOL(xma_trace, false, "Audio",
+                    "Log XMA context events (init, loop data, enable/disable/release, loop taken, input "
+                    "running out) and a once-a-second output line per context, prefix [xma_trace]");
+
 namespace rex::audio {
+
+void XmaTraceAnnounce() {
+  static std::atomic<bool> announced{false};
+  if (REXCVAR_GET(xma_trace)) {
+    if (!announced.exchange(true, std::memory_order_relaxed)) {
+      REXAPU_INFO("[xma_trace] on");
+    }
+  }
+}
 
 using stream::BitStream;
 
@@ -112,6 +129,20 @@ bool XmaContext::Work() {
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
+
+  if (REXCVAR_GET(xma_trace)) {
+    XmaTraceAnnounce();
+    const auto trace_now = std::chrono::steady_clock::now();
+    if (xma_trace_last_out_ == std::chrono::steady_clock::time_point{}) {
+      xma_trace_last_out_ = trace_now;  // first pass of this context: start its clock
+    } else if (trace_now - xma_trace_last_out_ >= std::chrono::seconds(1)) {
+      REXAPU_INFO("[xma_trace] ctx={} out frames={} read_offset={} loop_end={} loop_count={}", id(),
+                  xma_trace_frames_, static_cast<uint32_t>(data.input_buffer_read_offset),
+                  static_cast<uint32_t>(data.loop_end), static_cast<uint32_t>(data.loop_count));
+      xma_trace_last_out_ = trace_now;
+      xma_trace_frames_ = 0;
+    }
+  }
 
   if (!data.output_buffer_valid) {
     return true;
@@ -212,6 +243,12 @@ void XmaContext::Release() {
   set_is_allocated(false);
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
+
+  if (REXCVAR_GET(xma_trace)) {
+    // the next owner of this context starts a fresh out-line clock and count
+    xma_trace_last_out_ = std::chrono::steady_clock::time_point{};
+    xma_trace_frames_ = 0;
+  }
 }
 
 void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
@@ -221,6 +258,16 @@ void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
     data->input_buffer_1_valid = 0;
   }
   data->current_buffer ^= 1;
+  if (REXCVAR_GET(xma_trace)) {
+    if (!data->IsCurrentInputBufferValid()) {
+      // printed before the read offset is reset below: read_offset is where the buffer that ran out was left
+      XmaTraceAnnounce();
+      REXAPU_INFO("[xma_trace] ctx={} input invalid read_offset={} loop_start={} loop_end={} loop_count={}",
+                  id(), static_cast<uint32_t>(data->input_buffer_read_offset),
+                  static_cast<uint32_t>(data->loop_start), static_cast<uint32_t>(data->loop_end),
+                  static_cast<uint32_t>(data->loop_count));
+    }
+  }
   data->input_buffer_read_offset = kBitsPerPacketHeader;
 }
 
@@ -241,6 +288,12 @@ void XmaContext::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
 
   if (data->loop_count < 255) {
     data->loop_count--;
+  }
+
+  if (REXCVAR_GET(xma_trace)) {
+    XmaTraceAnnounce();
+    REXAPU_INFO("[xma_trace] ctx={} loop taken read_offset={}", id(),
+                static_cast<uint32_t>(data->input_buffer_read_offset));
   }
 }
 
@@ -656,6 +709,9 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
                  raw_frame_.data());
     current_frame_remaining_subframes_ = 4 << data->is_stereo;
+    if (REXCVAR_GET(xma_trace)) {
+      ++xma_trace_frames_;  // one frame decoded into this context's output (the out line's count)
+    }
 
     // Loop end: limit output to subframes 0..loop_subframe_end.
     if (is_loop_end_frame) {

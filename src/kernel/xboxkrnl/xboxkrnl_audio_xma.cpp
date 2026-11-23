@@ -16,6 +16,8 @@
 
 #include <rex/assert.h>
 #include <rex/audio/audio_system.h>
+#include <rex/audio/flags.h>
+#include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
@@ -76,11 +78,25 @@ u32 XMACreateContext_entry(mapped_u32 context_out_ptr) {
   return X_STATUS_SUCCESS;
 }
 
+// cvar xma_trace only: the hardware index of a context (= its XmaContext id), computed as
+// StoreXmaContextIndexedRegister below computes it for the kick/lock registers.
+static uint32_t XmaTraceContextIndex(uint32_t context_ptr) {
+  auto xma_decoder =
+      static_cast<audio::AudioSystem*>(REX_KERNEL_STATE()->emulator()->audio_system())
+          ->xma_decoder();
+  return (REX_KERNEL_MEMORY()->GetPhysicalAddress(context_ptr) - xma_decoder->context_array_ptr()) /
+         sizeof(XMA_CONTEXT_DATA);
+}
+
 u32 XMAReleaseContext_entry(mapped_void context_ptr) {
   auto xma_decoder =
       static_cast<audio::AudioSystem*>(REX_KERNEL_STATE()->emulator()->audio_system())
           ->xma_decoder();
   xma_decoder->ReleaseContext(context_ptr.guest_address());
+  if (REXCVAR_GET(xma_trace)) {
+    audio::XmaTraceAnnounce();
+    REXKRNL_INFO("[xma_trace] ctx={} release", XmaTraceContextIndex(context_ptr.guest_address()));
+  }
   return 0;
 }
 
@@ -188,6 +204,15 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
 
   StoreXmaContextIndexedRegister(REX_KERNEL_STATE(), 0x1A80, context_ptr.guest_address());
 
+  if (REXCVAR_GET(xma_trace)) {
+    audio::XmaTraceAnnounce();
+    REXKRNL_INFO("[xma_trace] ctx={} init loop_start={} loop_end={} loop_count={} subframe={}",
+                 XmaTraceContextIndex(context_ptr.guest_address()),
+                 static_cast<uint32_t>(context.loop_start), static_cast<uint32_t>(context.loop_end),
+                 static_cast<uint32_t>(context.loop_count),
+                 static_cast<uint32_t>(context.loop_subframe_end));
+  }
+
   return 0;
 }
 
@@ -201,6 +226,15 @@ u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_DATA> lo
   context.loop_subframe_skip = loop_data->loop_subframe_skip;
 
   context.Store(context_ptr);
+
+  if (REXCVAR_GET(xma_trace)) {
+    audio::XmaTraceAnnounce();
+    REXKRNL_INFO("[xma_trace] ctx={} set_loop loop_start={} loop_end={} loop_count={} subframe={}",
+                 XmaTraceContextIndex(context_ptr.guest_address()),
+                 static_cast<uint32_t>(context.loop_start), static_cast<uint32_t>(context.loop_end),
+                 static_cast<uint32_t>(context.loop_count),
+                 static_cast<uint32_t>(context.loop_subframe_end));
+  }
 
   return 0;
 }
@@ -324,6 +358,10 @@ u32 XMAGetPacketMetadata_entry(mapped_void context_ptr) {
 
 u32 XMAEnableContext_entry(mapped_void context_ptr) {
   StoreXmaContextIndexedRegister(REX_KERNEL_STATE(), 0x1940, context_ptr.guest_address());
+  if (REXCVAR_GET(xma_trace)) {
+    audio::XmaTraceAnnounce();
+    REXKRNL_INFO("[xma_trace] ctx={} enable", XmaTraceContextIndex(context_ptr.guest_address()));
+  }
   return 0;
 }
 
@@ -334,6 +372,10 @@ u32 XMADisableContext_entry(mapped_void context_ptr, u32 wait) {
            ->xma_decoder()
            ->BlockOnContext(context_ptr.guest_address(), !wait)) {
     result = X_E_FALSE;
+  }
+  if (REXCVAR_GET(xma_trace)) {
+    audio::XmaTraceAnnounce();
+    REXKRNL_INFO("[xma_trace] ctx={} disable", XmaTraceContextIndex(context_ptr.guest_address()));
   }
   return result;
 }
