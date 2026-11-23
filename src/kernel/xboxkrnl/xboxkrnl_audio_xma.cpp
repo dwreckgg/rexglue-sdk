@@ -228,12 +228,18 @@ u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_DATA> lo
   context.Store(context_ptr);
 
   if (REXCVAR_GET(xma_trace)) {
+    // stored fields (what the store above made of the request), then the request itself, read as the
+    // guest's 12-byte big-endian XMA_LOOP_DATA (the store above is not fixed here: ledger LR19, Task 6)
+    const auto* req = reinterpret_cast<const XMA_LOOP_DATA*>(loop_data.host_address());
     audio::XmaTraceAnnounce();
-    REXKRNL_INFO("[xma_trace] ctx={} set_loop loop_start={} loop_end={} loop_count={} subframe={}",
-                 XmaTraceContextIndex(context_ptr.guest_address()),
-                 static_cast<uint32_t>(context.loop_start), static_cast<uint32_t>(context.loop_end),
-                 static_cast<uint32_t>(context.loop_count),
-                 static_cast<uint32_t>(context.loop_subframe_end));
+    REXKRNL_INFO(
+        "[xma_trace] ctx={} set_loop loop_start={} loop_end={} loop_count={} subframe={} req_start={} "
+        "req_end={} req_count={} req_sfe={} req_sfs={}",
+        XmaTraceContextIndex(context_ptr.guest_address()), static_cast<uint32_t>(context.loop_start),
+        static_cast<uint32_t>(context.loop_end), static_cast<uint32_t>(context.loop_count),
+        static_cast<uint32_t>(context.loop_subframe_end), static_cast<uint32_t>(req->loop_start),
+        static_cast<uint32_t>(req->loop_end), static_cast<uint32_t>(req->loop_count),
+        static_cast<uint32_t>(req->loop_subframe_end), static_cast<uint32_t>(req->loop_subframe_skip));
   }
 
   return 0;
@@ -358,10 +364,6 @@ u32 XMAGetPacketMetadata_entry(mapped_void context_ptr) {
 
 u32 XMAEnableContext_entry(mapped_void context_ptr) {
   StoreXmaContextIndexedRegister(REX_KERNEL_STATE(), 0x1940, context_ptr.guest_address());
-  if (REXCVAR_GET(xma_trace)) {
-    audio::XmaTraceAnnounce();
-    REXKRNL_INFO("[xma_trace] ctx={} enable", XmaTraceContextIndex(context_ptr.guest_address()));
-  }
   return 0;
 }
 
@@ -372,10 +374,6 @@ u32 XMADisableContext_entry(mapped_void context_ptr, u32 wait) {
            ->xma_decoder()
            ->BlockOnContext(context_ptr.guest_address(), !wait)) {
     result = X_E_FALSE;
-  }
-  if (REXCVAR_GET(xma_trace)) {
-    audio::XmaTraceAnnounce();
-    REXKRNL_INFO("[xma_trace] ctx={} disable", XmaTraceContextIndex(context_ptr.guest_address()));
   }
   return result;
 }

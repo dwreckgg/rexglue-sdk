@@ -50,8 +50,9 @@ extern "C" __declspec(dllexport) unsigned rex_audio_xma_errors() { return t6_xma
 // DOA4 retail proof, look-around U4 (the lobby music stops): per-context XMA trace lines, prefix "[xma_trace]".
 // Off by default; with it off no line is printed and nothing else changes.
 REXCVAR_DEFINE_BOOL(xma_trace, false, "Audio",
-                    "Log XMA context events (init, loop data, enable/disable/release, loop taken, input "
-                    "running out) and a once-a-second output line per context, prefix [xma_trace]");
+                    "Log XMA context events (init, loop data, first enable, release, loop taken, input "
+                    "running out) and a once-a-second output line per context with its kick and lock "
+                    "counts, prefix [xma_trace]");
 
 namespace rex::audio {
 
@@ -136,11 +137,16 @@ bool XmaContext::Work() {
     if (xma_trace_last_out_ == std::chrono::steady_clock::time_point{}) {
       xma_trace_last_out_ = trace_now;  // first pass of this context: start its clock
     } else if (trace_now - xma_trace_last_out_ >= std::chrono::seconds(1)) {
-      REXAPU_INFO("[xma_trace] ctx={} out frames={} read_offset={} loop_end={} loop_count={}", id(),
-                  xma_trace_frames_, static_cast<uint32_t>(data.input_buffer_read_offset),
-                  static_cast<uint32_t>(data.loop_end), static_cast<uint32_t>(data.loop_count));
+      REXAPU_INFO(
+          "[xma_trace] ctx={} out frames={} kicks={} locks={} read_offset={} loop_end={} loop_count={} "
+          "err={}",
+          id(), xma_trace_frames_, xma_trace_kicks_, xma_trace_locks_,
+          static_cast<uint32_t>(data.input_buffer_read_offset), static_cast<uint32_t>(data.loop_end),
+          static_cast<uint32_t>(data.loop_count), static_cast<uint32_t>(data.error_status));
       xma_trace_last_out_ = trace_now;
       xma_trace_frames_ = 0;
+      xma_trace_kicks_ = 0;
+      xma_trace_locks_ = 0;
     }
   }
 
@@ -194,6 +200,14 @@ bool XmaContext::Work() {
 void XmaContext::Enable() {
   std::lock_guard<std::mutex> lock(lock_);
   set_is_enabled(true);
+  if (REXCVAR_GET(xma_trace)) {
+    ++xma_trace_kicks_;  // every kick, from XMAEnableContext or a direct kick register write
+    if (xma_trace_enable_pending_) {
+      xma_trace_enable_pending_ = false;  // one enable line per lifetime (after init/clear or release)
+      XmaTraceAnnounce();
+      REXAPU_INFO("[xma_trace] ctx={} enable", id());
+    }
+  }
 }
 
 bool XmaContext::Block(bool poll) {
@@ -215,6 +229,9 @@ void XmaContext::Clear() {
   XMA_CONTEXT_DATA data(context_ptr);
   ClearLocked(&data);
   data.Store(context_ptr);
+  if (REXCVAR_GET(xma_trace)) {
+    xma_trace_enable_pending_ = true;  // XMAInitializeContext ends here (clear register): next kick prints enable
+  }
 }
 
 void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
@@ -234,6 +251,9 @@ void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
 void XmaContext::Disable() {
   std::lock_guard<std::mutex> lock(lock_);
   set_is_enabled(false);
+  if (REXCVAR_GET(xma_trace)) {
+    ++xma_trace_locks_;  // every lock, from XMADisableContext or a direct lock register write
+  }
 }
 
 void XmaContext::Release() {
@@ -245,9 +265,12 @@ void XmaContext::Release() {
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 
   if (REXCVAR_GET(xma_trace)) {
-    // the next owner of this context starts a fresh out-line clock and count
+    // the next owner of this context starts a fresh out-line clock and counts, and prints its enable line
     xma_trace_last_out_ = std::chrono::steady_clock::time_point{};
     xma_trace_frames_ = 0;
+    xma_trace_kicks_ = 0;
+    xma_trace_locks_ = 0;
+    xma_trace_enable_pending_ = true;
   }
 }
 
@@ -262,10 +285,11 @@ void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
     if (!data->IsCurrentInputBufferValid()) {
       // printed before the read offset is reset below: read_offset is where the buffer that ran out was left
       XmaTraceAnnounce();
-      REXAPU_INFO("[xma_trace] ctx={} input invalid read_offset={} loop_start={} loop_end={} loop_count={}",
-                  id(), static_cast<uint32_t>(data->input_buffer_read_offset),
-                  static_cast<uint32_t>(data->loop_start), static_cast<uint32_t>(data->loop_end),
-                  static_cast<uint32_t>(data->loop_count));
+      REXAPU_INFO(
+          "[xma_trace] ctx={} input invalid read_offset={} loop_start={} loop_end={} loop_count={} err={}",
+          id(), static_cast<uint32_t>(data->input_buffer_read_offset),
+          static_cast<uint32_t>(data->loop_start), static_cast<uint32_t>(data->loop_end),
+          static_cast<uint32_t>(data->loop_count), static_cast<uint32_t>(data->error_status));
     }
   }
   data->input_buffer_read_offset = kBitsPerPacketHeader;

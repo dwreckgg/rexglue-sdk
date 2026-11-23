@@ -287,9 +287,14 @@ class XmaContext {
   bool loop_start_skip_pending_ = false;
 
   // cvar xma_trace only (touched only when it is on, always under lock_): the once-a-second "out" line's
-  // clock (time of this context's last out line; zero = not seen yet) and the frames decoded since then.
+  // clock (time of this context's last out line; zero = not seen yet), the frames decoded, kicks (Enable)
+  // and locks (Disable) since then, and whether the next kick prints the one "enable" line of this context's
+  // lifetime (set at start, by Clear, which XMAInitializeContext reaches, and by Release).
   std::chrono::steady_clock::time_point xma_trace_last_out_{};
   uint32_t xma_trace_frames_ = 0;
+  uint32_t xma_trace_kicks_ = 0;
+  uint32_t xma_trace_locks_ = 0;
+  bool xma_trace_enable_pending_ = true;
 };
 
 }  // namespace rex::audio
