@@ -488,9 +488,11 @@ extern "C" REX_DLL_EXPORT void rex_audio_lockstep(int on) {
     rex::audio::g_xma_lockstep = on != 0;
   }
   {
-    // The speed follower's production rate starts afresh with each lockstep (and is cleared when it ends).
-    std::lock_guard lock(rex::audio::g_rate_mutex);
-    rex::audio::Production().Reset();
+    // The speed follower's production rate starts afresh with each lockstep (and is cleared when it ends). try_lock:
+    // det::Stop calls this on the closing thread, and a holder suspended by TerminateTitle must not block it; a busy
+    // lock skips the reset (the window then keeps its old grants until new ones replace them).
+    std::unique_lock lock(rex::audio::g_rate_mutex, std::try_to_lock);
+    if (lock.owns_lock()) rex::audio::Production().Reset();
   }
   // Called by det::Stop on the closing thread after TerminateTitle: then no pass, no wake (issue #22).
   if (auto pass = rex::audio::AudioWakePass(); pass.owns_lock()) {
@@ -505,17 +507,19 @@ extern "C" REX_DLL_EXPORT int rex_audio_advance(uint32_t n, int timeout_ms) {
   // timeout_ms, 250 at most from the game), so it is never asleep on g_audio_cv when TerminateTitle kills it (issue #22).
   // With no pass the title is being terminated and this thread with it: the budget is still granted (never lost to a
   // refusal), but it neither wakes nor sleeps on g_audio_cv.
-  // The speed follower's production rate (R-G): every grant of n > 0 chunks with the host's steady clock, before
-  // g_audio_mutex and on the no-pass path too. It only reads n and the clock (nothing sent, the budget unchanged).
-  if (n > 0) {
-    const double now = rex::audio::SteadySeconds();
-    std::lock_guard lock(rex::audio::g_rate_mutex);
-    rex::audio::Production().OnGrant(n, now);
-  }
   auto pass = rex::audio::AudioWakePass();
   if (!pass.owns_lock()) {
     rex::audio::g_audio_budget += n;
     return 0;
+  }
+  // The speed follower's production rate (R-G): every grant of n > 0 chunks with the host's steady clock, under the
+  // pass (TerminateTitle waits for passes before it suspends anyone, so this thread never holds g_rate_mutex when it is
+  // suspended) and before g_audio_mutex. The no-pass path above records nothing: it runs only while the title is being
+  // terminated. It only reads n and the clock (nothing sent, the budget unchanged).
+  if (n > 0) {
+    const double now = rex::audio::SteadySeconds();
+    std::lock_guard rate_lock(rex::audio::g_rate_mutex);
+    rex::audio::Production().OnGrant(n, now);
   }
   std::unique_lock lock(rex::audio::g_audio_mutex);
   rex::audio::g_audio_budget += n;
@@ -542,7 +546,9 @@ extern "C" REX_DLL_EXPORT uint32_t rex_audio_registrations() {
 }
 
 // Netplay diagnostics: the game's sound production rate as the output speed follower sees it (1.0 = full speed; 1.0
-// until its window has filled). Read-only.
+// until its window has filled). Read-only. try_lock: the game also reads it on its close path (the session's total
+// line), so a busy lock answers 1.0 rather than wait.
 extern "C" REX_DLL_EXPORT float rex_audio_production_rate() {
-  return rex::audio::AudioProductionRate();
+  std::unique_lock lock(rex::audio::g_rate_mutex, std::try_to_lock);
+  return lock.owns_lock() ? rex::audio::Production().Rate() : 1.0f;
 }
