@@ -186,6 +186,34 @@ static void TestRateNeverNegative() {
   CHECK(Near(b.Rate(), 24.0 / 0.14 / 187.5, 1e-5));
 }
 
+// A grant of 0 chunks (a wait, rex_audio_advance(0, ...)) is ignored: it moves neither the window nor the
+// clock. 50 fps grants fill the window (rate 5/6); a zero grant half-way to the next one leaves Rate()
+// exactly as it was (NOT a 10 ms interval with 0 chunks in the window), and the next real grant reads the
+// same as in a run without the zero grant (NOT a 10 ms interval measured from the zero grant).
+static void TestRateZeroGrant() {
+  ProductionRate r(8), ref(8);
+  for (uint64_t u = 0; u < 24; ++u) {
+    r.OnGrant(Grant(u), double(u) / 50.0);
+    ref.OnGrant(Grant(u), double(u) / 50.0);
+  }
+  const float before = r.Rate();
+  CHECK(before < 0.9f);  // precondition: a measured rate (5/6), not the warm-up 1.0
+  r.OnGrant(0, 23.5 / 50.0);
+  CHECK(r.Rate() == before);
+  r.OnGrant(Grant(24), 24.0 / 50.0);
+  ref.OnGrant(Grant(24), 24.0 / 50.0);
+  CHECK(r.Rate() == ref.Rate());
+  // during the warm-up too: 8 real grants and zero grants between them stay 1.0 (7 intervals), NOT a full window
+  ProductionRate w(8);
+  bool all_one = true;
+  for (uint64_t u = 0; u < 8; ++u) {
+    w.OnGrant(Grant(u), double(u) / 50.0);
+    w.OnGrant(0, (double(u) + 0.5) / 50.0);
+    all_one = all_one && w.Rate() == 1.0f;
+  }
+  CHECK(all_one);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // SpeedFollower
 
@@ -737,6 +765,7 @@ int main() {
   TestRateGap();
   TestRateReset();
   TestRateNeverNegative();
+  TestRateZeroGrant();
   TestFollowRate();
   TestFollowDepthTerm();
   TestFollowFullQueue();

@@ -42,10 +42,12 @@ struct SpeedFollowParams {
 
 // Placeholders until the tuning task measures them; floor is fixed by the design.
 inline constexpr SpeedFollowParams kSpeedFollowDefaults = {0.5f, 0.005f, 0.05f, 0.002f, 0.002f, 0.5f, 32};
+static_assert(kSpeedFollowDefaults.rate_window > 0 && kSpeedFollowDefaults.rate_window % 8 == 0);
 
 // The game's sound production rate, from the grants the audio lockstep hands out at each frame boundary.
-// OnGrant is called once per grant with n > 0 chunks (a call with n == 0 is a wait and is not passed),
-// with the host's steady clock in seconds. Rate() is, over the last `window` intervals between grants,
+// OnGrant is called once per grant with n > 0 chunks (a call with n == 0 is a wait and is not passed; one
+// that arrives anyway is ignored: it moves neither the window nor the clock), with the host's steady
+// clock in seconds. Rate() is, over the last `window` intervals between grants,
 // the chunks of the grants that END those intervals over the sum of those intervals with the single
 // longest one replaced by the median of the window's intervals (the mean of the two middle values),
 // divided by 187.5 (R-I). Every grant's chunks are kept, and `window` is a multiple of 8 (whole
@@ -61,6 +63,7 @@ class ProductionRate {
   }
 
   void OnGrant(uint32_t chunks, double t_s) {
+    if (chunks == 0) return;
     if (have_last_) {
       const double dt = t_s - last_t_;
       dt_[head_] = dt > 0.0 ? dt : 0.0;
@@ -231,6 +234,8 @@ struct AudioSpeedStats {
   uint32_t queue_frames;
   uint32_t drivers;
 };
+// The game and the SDK DLL must agree on the layout.
+static_assert(sizeof(AudioSpeedStats) == 992);
 
 // depth_hist bin: the depth, the last bin holding 64 and above.
 inline uint32_t DepthHistBin(uint32_t depth) {

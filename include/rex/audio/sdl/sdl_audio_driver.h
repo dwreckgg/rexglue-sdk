@@ -11,12 +11,15 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <queue>
 #include <stack>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/output_gain.h>
+#include <rex/audio/output_speed.h>
 #include <rex/thread.h>
 
 #include <SDL3/SDL.h>
@@ -25,7 +28,8 @@ namespace rex::audio::sdl {
 
 class SDLAudioDriver : public AudioDriver {
  public:
-  SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore);
+  // queue_frames: the output queue's size (AudioSystem::queued_frames_), the speed follower's depth scale.
+  SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore, uint32_t queue_frames);
   ~SDLAudioDriver() override;
 
   bool Initialize();
@@ -44,6 +48,14 @@ class SDLAudioDriver : public AudioDriver {
   // Used by SDLCallback only (the audio device's thread).
   OutputGain output_gain_ = {};
   uint64_t limited_chunks_ = 0;
+  // The output speed follower (audio_follow_speed, output_speed.h). follower_ and fade_: SDLCallback only (the
+  // device thread). desired_ratio_: written by SDLCallback, read by SubmitFrame, which applies it to the stream
+  // after frames_mutex_ is released (R-A). applied_ratio_: SubmitFrame only (the guest audio thread).
+  uint32_t queue_frames_ = 0;
+  SpeedFollower follower_;
+  GapFade fade_ = {};
+  std::atomic<float> desired_ratio_{1.0f};
+  float applied_ratio_ = 1.0f;
 
   static const uint32_t frame_frequency_ = 48000;
   static const uint32_t frame_channels_ = 6;

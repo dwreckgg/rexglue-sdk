@@ -9,12 +9,14 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <rex/assert.h>
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/audio_system.h>
 #include <rex/audio/flags.h>
+#include <rex/audio/output_speed.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -63,6 +65,17 @@ std::atomic<uint32_t> g_audio_registrations{0};  // clients the guest registered
 std::mutex g_audio_mutex;
 std::condition_variable g_audio_cv;
 
+// The output speed follower's production rate (output_speed.h, R-G): fed by the grants rex_audio_advance receives, read
+// by the SDL driver's device callback. Its own mutex, never g_audio_mutex; a leaf (nothing is taken while it is held).
+std::mutex g_rate_mutex;
+ProductionRate& Production() {
+  static ProductionRate rate(kSpeedFollowDefaults.rate_window);
+  return rate;
+}
+double SteadySeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // Issue #22: TerminateTitle kills guest threads asleep, leaving their condition-variable wait blocks linked to freed
 // stacks, and the worker (a host thread) keeps waiting on and waking g_audio_cv after it. The one guest sleeper on
 // g_audio_cv, rex_audio_advance, holds a guest-wake pass across its bounded wait (250 ms at most), and TerminateTitle
@@ -78,6 +91,15 @@ std::shared_lock<std::shared_mutex> AudioWakePass() {
   return std::shared_lock<std::shared_mutex>(no_title);
 }
 }  // namespace
+
+bool AudioLockstepOn() {
+  return g_audio_lockstep.load(std::memory_order_relaxed);
+}
+
+float AudioProductionRate() {
+  std::lock_guard lock(g_rate_mutex);
+  return Production().Rate();
+}
 
 AudioSystem::AudioSystem(runtime::FunctionDispatcher* function_dispatcher)
     : memory_(function_dispatcher->memory()),
@@ -465,6 +487,11 @@ extern "C" REX_DLL_EXPORT void rex_audio_lockstep(int on) {
     rex::audio::g_audio_lockstep = on != 0;
     rex::audio::g_xma_lockstep = on != 0;
   }
+  {
+    // The speed follower's production rate starts afresh with each lockstep (and is cleared when it ends).
+    std::lock_guard lock(rex::audio::g_rate_mutex);
+    rex::audio::Production().Reset();
+  }
   // Called by det::Stop on the closing thread after TerminateTitle: then no pass, no wake (issue #22).
   if (auto pass = rex::audio::AudioWakePass(); pass.owns_lock()) {
     rex::audio::g_audio_cv.notify_all();
@@ -478,6 +505,13 @@ extern "C" REX_DLL_EXPORT int rex_audio_advance(uint32_t n, int timeout_ms) {
   // timeout_ms, 250 at most from the game), so it is never asleep on g_audio_cv when TerminateTitle kills it (issue #22).
   // With no pass the title is being terminated and this thread with it: the budget is still granted (never lost to a
   // refusal), but it neither wakes nor sleeps on g_audio_cv.
+  // The speed follower's production rate (R-G): every grant of n > 0 chunks with the host's steady clock, before
+  // g_audio_mutex and on the no-pass path too. It only reads n and the clock (nothing sent, the budget unchanged).
+  if (n > 0) {
+    const double now = rex::audio::SteadySeconds();
+    std::lock_guard lock(rex::audio::g_rate_mutex);
+    rex::audio::Production().OnGrant(n, now);
+  }
   auto pass = rex::audio::AudioWakePass();
   if (!pass.owns_lock()) {
     rex::audio::g_audio_budget += n;
@@ -505,4 +539,10 @@ extern "C" REX_DLL_EXPORT int rex_audio_worker_callback(uint64_t* index) {
 // callbacks start at the first boundary after the registration.
 extern "C" REX_DLL_EXPORT uint32_t rex_audio_registrations() {
   return rex::audio::g_audio_registrations.load(std::memory_order_acquire);
+}
+
+// Netplay diagnostics: the game's sound production rate as the output speed follower sees it (1.0 = full speed; 1.0
+// until its window has filled). Read-only.
+extern "C" REX_DLL_EXPORT float rex_audio_production_rate() {
+  return rex::audio::AudioProductionRate();
 }

@@ -12,12 +12,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <string>
 
+#include <fmt/format.h>
 #include <rex/assert.h>
+#include <rex/audio/audio_system.h>
 #include <rex/audio/conversion.h>
 #include <rex/audio/flags.h>
 #include <rex/audio/output_gain.h>
+#include <rex/audio/output_speed.h>
 #include <rex/audio/speaker_mode.h>
 #include <rex/audio/sdl/sdl_audio_driver.h>
 #include <rex/cvar.h>
@@ -34,10 +39,38 @@ REXCVAR_DEFINE_INT32(audio_volume, rex::audio::kVolumePercentDefault, "Audio",
                      "Master volume in percent (0-200). Above 100 a limiter keeps loud moments from "
                      "clipping.")
     .range(rex::audio::kVolumePercentMin, rex::audio::kVolumePercentMax);
+REXCVAR_DEFINE_BOOL(audio_follow_speed, true, "Audio",
+                    "Online: when a match runs below full speed the sound slows with it instead of crackling");
 
 namespace rex::audio {
 namespace {
 std::atomic<uint32_t> g_output_info{0};  // device_channels | stream_channels << 8
+
+// The output speed follower's counters (AudioSpeedStats, rex_audio_speed_stats): cumulative since start, written by
+// the device callback with relaxed atomics; a read may mix two chunks' values (diagnostics only).
+struct SpeedCounters {
+  std::atomic<uint64_t> pops{0};
+  std::atomic<uint64_t> silence{0};
+  std::atomic<uint64_t> follow_pops{0};
+  std::array<std::atomic<uint64_t>, 65> depth_hist{};
+  std::array<std::atomic<uint64_t>, 52> ratio_hist{};
+  std::atomic<double> rate_sum{0.0};
+  std::atomic<uint64_t> fades_out{0};
+  std::atomic<uint64_t> fades_in{0};
+  std::atomic<uint32_t> queue_frames{0};
+  std::atomic<uint32_t> drivers{0};
+};
+SpeedCounters g_speed;
+
+// A ratio within 1e-4 of 1 is exactly 1: a full-speed match never engages SDL's resampler and counts in bin 51.
+float SnapRatio(float r) {
+  return std::fabs(1.0f - r) < 1e-4f ? 1.0f : r;
+}
+
+// A ratio_hist bin as the lowest ratio it holds ("0.83"; bin 51 = "1.00").
+std::string RatioBinText(uint32_t bin) {
+  return bin >= 51 ? std::string("1.00") : fmt::format("{:.2f}", 0.5 + double(bin) / 100.0);
+}
 }  // namespace
 // Netplay diagnostics (rex_audio_out_stats): output chunks the device asked for while no guest frame was
 // queued (each became silence), and the queue depth after the last push or pop. Read-only telemetry.
@@ -57,8 +90,15 @@ OutputInfo GetOutputInfo() {
 
 namespace rex::audio::sdl {
 
-SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
-    : AudioDriver(memory), semaphore_(semaphore) {}
+SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore,
+                               uint32_t queue_frames)
+    : AudioDriver(memory),
+      semaphore_(semaphore),
+      queue_frames_(queue_frames),
+      follower_(kSpeedFollowDefaults, queue_frames) {
+  g_speed.queue_frames.store(queue_frames, std::memory_order_relaxed);
+  g_speed.drivers.fetch_add(1, std::memory_order_relaxed);
+}
 
 SDLAudioDriver::~SDLAudioDriver() {
   assert_true(frames_queued_.empty());
@@ -163,9 +203,36 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     g_out_queue_depth.store(uint32_t(frames_queued_.size()), std::memory_order_relaxed);
     PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
   }
+
+  // The speed follower's ratio (R-A): the device callback only computes it; it is applied here, after frames_mutex_ is
+  // released (SDL_SetAudioStreamFrequencyRatio takes the stream lock, which the device thread holds while it takes
+  // frames_mutex_). The callback sizes each request with the ratio read before it runs, so a change set inside the
+  // callback would leave that request short. Switch off: the callback stores 1.0, so the stream returns to 1.0 here.
+  const float want = SnapRatio(desired_ratio_.load(std::memory_order_relaxed));
+  if (want != applied_ratio_ && sdl_stream_ && SDL_SetAudioStreamFrequencyRatio(sdl_stream_, want)) {
+    applied_ratio_ = want;
+  }
 }
 
 void SDLAudioDriver::Shutdown() {
+  // The output speed follower's totals, BEFORE SDL_DestroyAudioStream: the close path can deadlock there and be killed.
+  {
+    uint64_t below_one = 0;
+    int lowest = -1;
+    for (uint32_t b = 0; b < 52; ++b) {
+      const uint64_t c = g_speed.ratio_hist[b].load(std::memory_order_relaxed);
+      if (b < 51) below_one += c;
+      if (c && lowest < 0) lowest = int(b);
+    }
+    REXAPU_INFO(
+        "Audio speed: pops {} silence {} follow pops {} ratio below 1 on {} pops, lowest bin {}, fades out {} in {}, "
+        "drivers {}",
+        g_speed.pops.load(std::memory_order_relaxed), g_speed.silence.load(std::memory_order_relaxed),
+        g_speed.follow_pops.load(std::memory_order_relaxed), below_one,
+        lowest < 0 ? std::string("none") : RatioBinText(uint32_t(lowest)),
+        g_speed.fades_out.load(std::memory_order_relaxed), g_speed.fades_in.load(std::memory_order_relaxed),
+        g_speed.drivers.load(std::memory_order_relaxed));
+  }
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
@@ -201,8 +268,35 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     REXAPU_ERROR("SDLAudioDriver::SDLCallback failed to allocate {} samples", sample_count);
     return;
   }
+  const uint32_t fade_channels = std::max<uint32_t>(driver->sdl_device_channels_, 1);
+  // One chunk's output speed counters (one pop, silence included): depth after the pop, the ratio stored, the fades.
+  const auto count_chunk = [driver](bool silence, uint32_t depth, uint64_t fades_out0, uint64_t fades_in0) {
+    g_speed.pops.fetch_add(1, std::memory_order_relaxed);
+    if (silence) g_speed.silence.fetch_add(1, std::memory_order_relaxed);
+    g_speed.depth_hist[DepthHistBin(depth)].fetch_add(1, std::memory_order_relaxed);
+    g_speed.ratio_hist[RatioHistBin(driver->desired_ratio_.load(std::memory_order_relaxed))].fetch_add(
+        1, std::memory_order_relaxed);
+    if (const uint64_t d = driver->fade_.fades_out() - fades_out0) {
+      g_speed.fades_out.fetch_add(d, std::memory_order_relaxed);
+    }
+    if (const uint64_t d = driver->fade_.fades_in() - fades_in0) {
+      g_speed.fades_in.fetch_add(d, std::memory_order_relaxed);
+    }
+  };
   while (additional_amount > 0) {
     static uint32_t sdl_callback_count = 0;
+    // The output speed follower (audio_follow_speed), read per chunk (no restart). Off: today's output exactly (no
+    // ratio change, no fades). The ratio follows only in the audio lockstep (online, records, replays; R-B); the
+    // fades work offline too.
+    const bool on = REXCVAR_GET(audio_follow_speed);
+    const bool follow = on && AudioLockstepOn();
+    if (!on) {
+      driver->fade_.Reset();
+      driver->follower_.Reset();
+      driver->desired_ratio_.store(1.0f, std::memory_order_relaxed);
+    }
+    const uint64_t fades_out0 = driver->fade_.fades_out();
+    const uint64_t fades_in0 = driver->fade_.fades_in();
     std::unique_lock<std::mutex> guard(driver->frames_mutex_);
     if (driver->frames_queued_.empty()) {
       if (sdl_callback_count < 10) {
@@ -210,7 +304,14 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
         sdl_callback_count++;
       }
       g_out_silence_fills.fetch_add(1, std::memory_order_relaxed);
-      std::memset(data, 0, len);
+      if (on) {
+        // A 2 ms ramp down from the last played frame at the start of a silence run (R-D). Silence never feeds the
+        // follower: the ratio holds through a gap (R-C).
+        driver->fade_.OnSilence(data, channel_samples_, fade_channels);
+      } else {
+        std::memset(data, 0, len);
+      }
+      count_chunk(true, 0, fades_out0, fades_in0);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
         break;
@@ -219,7 +320,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     } else {
       auto buffer = driver->frames_queued_.front();
       driver->frames_queued_.pop();
-      g_out_queue_depth.store(uint32_t(driver->frames_queued_.size()), std::memory_order_relaxed);
+      const uint32_t depth = uint32_t(driver->frames_queued_.size());
+      g_out_queue_depth.store(depth, std::memory_order_relaxed);
       if (REXCVAR_GET(audio_mute)) {
         std::memset(data, 0, len);
       } else {
@@ -244,6 +346,22 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
                       REXCVAR_GET(audio_volume));
         }
       }
+      if (on) {
+        // A 2 ms ramp up after a silence run (R-D); muted chunks go through the same calls.
+        driver->fade_.OnSound(data, channel_samples_, fade_channels);
+        if (follow) {
+          // AudioProductionRate takes the production-rate mutex, a leaf (lock order R-A: stream lock, frames_mutex_,
+          // production-rate mutex). The ratio is applied by SubmitFrame, never here.
+          const float rate = AudioProductionRate();
+          driver->desired_ratio_.store(SnapRatio(driver->follower_.OnPop(depth, rate)), std::memory_order_relaxed);
+          g_speed.follow_pops.fetch_add(1, std::memory_order_relaxed);
+          g_speed.rate_sum.fetch_add(double(rate), std::memory_order_relaxed);
+        } else {
+          driver->follower_.Reset();
+          driver->desired_ratio_.store(1.0f, std::memory_order_relaxed);
+        }
+      }
+      count_chunk(false, depth, fades_out0, fades_in0);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
         driver->frames_unused_.push(buffer);
@@ -266,4 +384,22 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
 extern "C" REX_DLL_EXPORT void rex_audio_out_stats(uint64_t* silence_fills, uint32_t* queue_depth) {
   *silence_fills = rex::audio::g_out_silence_fills.load(std::memory_order_relaxed);
   *queue_depth = rex::audio::g_out_queue_depth.load(std::memory_order_relaxed);
+}
+
+// Netplay diagnostics: the output speed follower's cumulative counters (AudioSpeedStats, output_speed.h). Relaxed
+// atomics written by the device thread: a read may mix two chunks' values (diagnostics only).
+extern "C" REX_DLL_EXPORT void rex_audio_speed_stats(rex::audio::AudioSpeedStats* out) {
+  if (!out) return;
+  const auto& g = rex::audio::g_speed;
+  constexpr auto r = std::memory_order_relaxed;
+  out->pops = g.pops.load(r);
+  out->silence = g.silence.load(r);
+  out->follow_pops = g.follow_pops.load(r);
+  for (size_t i = 0; i < g.depth_hist.size(); ++i) out->depth_hist[i] = g.depth_hist[i].load(r);
+  for (size_t i = 0; i < g.ratio_hist.size(); ++i) out->ratio_hist[i] = g.ratio_hist[i].load(r);
+  out->rate_sum = g.rate_sum.load(r);
+  out->fades_out = g.fades_out.load(r);
+  out->fades_in = g.fades_in.load(r);
+  out->queue_frames = g.queue_frames.load(r);
+  out->drivers = g.drivers.load(r);
 }

@@ -33,6 +33,14 @@ constexpr memory::fourcc_t kAudioSaveSignature = memory::make_fourcc("XAUD");
 class AudioDriver;
 class XmaDecoder;
 
+// The output speed follower's inputs (output_speed.h), for the SDL driver's device callback. Neither takes the
+// global critical region (the callback runs under SDL's stream lock, R-A).
+// True while the netplay audio lockstep is on (online sessions, records, replays): an atomic load.
+bool AudioLockstepOn();
+// The game's sound production rate (1.0 = full speed) from the lockstep's grants (rex_audio_advance), under the
+// production-rate mutex (a leaf: nothing else is taken while it is held). 1.0 until the window has filled.
+float AudioProductionRate();
+
 class AudioSystem : public system::IAudioSystem {
  public:
   virtual ~AudioSystem();
