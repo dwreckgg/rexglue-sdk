@@ -61,40 +61,10 @@ static uint32_t Grant(uint64_t u) {
 // ---------------------------------------------------------------------------------------------------
 // ProductionRate
 
-// The rate rule written from the brief's text, independently of output_speed.h: over the last `window`
-// intervals between grants, leave out the single longest one (the oldest of equal ones) and the grant
-// that ends it; the rest's chunks over the rest's time, over 187.5 chunks a second. A CONSISTENCY pin:
-// it shares the implementation's reading of the rule and its tie-break; the hand-derived cases below
-// (TestRateHandDerived, TestRateGap) are the correctness pins.
-static double RuleRate(const std::vector<double>& t, const std::vector<uint32_t>& c, uint32_t window) {
-  const size_t n = t.size();
-  if (n < size_t(window) + 1) return 1.0;
-  const size_t first = n - window;  // the intervals end at grants first..n-1
-  size_t longest = first;
-  double longest_dt = -1.0;
-  for (size_t i = first; i < n; ++i) {
-    const double d = t[i] - t[i - 1];
-    if (d > longest_dt) {
-      longest_dt = d;
-      longest = i;
-    }
-  }
-  double sum_t = 0.0, sum_c = 0.0;
-  for (size_t i = first; i < n; ++i) {
-    if (i == longest) continue;
-    sum_t += t[i] - t[i - 1];
-    sum_c += c[i];
-  }
-  return sum_c / sum_t / 187.5;
-}
-
-static void Feed(ProductionRate& r, std::vector<double>& t, std::vector<uint32_t>& c, uint64_t u,
-                 double ts) {
-  const uint32_t n = Grant(u);
-  r.OnGrant(n, ts);
-  t.push_back(ts);
-  c.push_back(n);
-}
+// Rate rule (R-I, Amendment 2): over the last `window` intervals (a multiple of 8), every grant's chunks
+// over the intervals' sum with the single longest interval replaced by the median of the window's
+// intervals (window even: the mean of the two middle values), over 187.5. Expected values below are
+// hand-derived and were re-computed by ou_runs/asf/t1/r1_values.py.
 
 static void TestGrantPattern() {
   const uint32_t want[8] = {3, 3, 3, 3, 3, 3, 3, 4};
@@ -117,73 +87,70 @@ static void TestRateWarmup() {
   CHECK(r.Rate() < 0.9f);  // the 9th grant fills the window: about 0.8, not 1.0
 }
 
-// The brief's 60 fps and 50 fps runs: 24 grants at t = u/60 (u/50), exact value from the rule.
-// The window of 8 intervals holds one whole 3,3,3,3,3,3,3,4 cycle (25 chunks); leaving one grant out
-// leaves 22 or 21 chunks over 7 intervals, so the value is 22/(7/60)/187.5 = 1.0057 or 21/(7/60)/187.5
-// = 0.96 at 60 fps (0.8381 or 0.8 at 50 fps), depending on which of the equal intervals rounding makes
-// longest. Neither lies within 1e-4 of 1.0 (or 1e-3 of 0.8333) as the brief's prose said; reported.
+// Steady 60 and 50 fps from every start phase: any 8 consecutive grants sum to 25 chunks, and the
+// longest of equal intervals is replaced by an equal median, so the rate is exactly 1.0 and 5/6.
 static void TestRateSteady() {
-  {
-    ProductionRate r(8);
-    std::vector<double> t;
-    std::vector<uint32_t> c;
-    for (uint64_t u = 0; u < 24; ++u) Feed(r, t, c, u, double(u) / 60.0);
-    const double want = RuleRate(t, c, 8);
-    CHECK(Near(want, 22.0 / (7.0 / 60.0) / 187.5, 1e-9) || Near(want, 21.0 / (7.0 / 60.0) / 187.5, 1e-9));
-    CHECK(Near(r.Rate(), want, 1e-5));
-    std::printf("INFO rate 60 fps window 8: %.6f\n", double(r.Rate()));
+  for (int fps : {60, 50}) {
+    const double want = fps == 60 ? 1.0 : 50.0 / 60.0;
+    bool all = true;
+    double worst = -1.0;  // the largest |Rate - want| over the 8 phases
+    for (uint64_t u0 = 0; u0 < 8; ++u0) {
+      ProductionRate r(8);
+      for (uint64_t u = u0; u < u0 + 24; ++u) r.OnGrant(Grant(u), double(u) / double(fps));
+      all = all && Near(r.Rate(), want, 1e-6);
+      worst = std::max(worst, std::fabs(double(r.Rate()) - want));
+    }
+    CHECK(all);  // NOT 0.96 / 1.0057 (one grant's chunks left out: the Amendment 1 rule)
+    std::printf("INFO rate %d fps window 8, largest |rate - %.6f| over 8 phases: %.2e\n", fps, want, worst);
   }
-  {
-    ProductionRate r(8);
-    std::vector<double> t;
-    std::vector<uint32_t> c;
-    for (uint64_t u = 0; u < 24; ++u) Feed(r, t, c, u, double(u) / 50.0);
-    const double want = RuleRate(t, c, 8);
-    CHECK(Near(want, 22.0 / (7.0 / 50.0) / 187.5, 1e-9) || Near(want, 21.0 / (7.0 / 50.0) / 187.5, 1e-9));
-    CHECK(Near(r.Rate(), want, 1e-5));
-    std::printf("INFO rate 50 fps window 8: %.6f\n", double(r.Rate()));
-  }
+  // The product window (32) reads the same.
+  ProductionRate r32(32);
+  for (uint64_t u = 3; u < 3 + 40; ++u) r32.OnGrant(Grant(u), double(u) / 60.0);
+  CHECK(Near(r32.Rate(), 1.0, 1e-6));
 }
 
-// Hand-derived, independent of tie-breaks: one interval made clearly longest by delaying one grant.
-// 9 grants at u/60; grant k is 4 ms late, so interval k is 1/60 + 0.004 and interval k+1 is 1/60 - 0.004.
-// The window is intervals 1..8 (chunks 3,3,3,3,3,3,4,3 = 25).
+// Hand-derived cases where the replacement shows.
 static void TestRateHandDerived() {
   {
-    // k = 7, the 4-chunk grant: 21 chunks over 7/60 - 0.004 s.
-    // NOT 25/(8/60)/187.5 = 1.0 (longest kept), NOT 25/(7/60-0.004)/187.5 = 1.183 (its grant kept),
-    // NOT 22/(7/60-0.004)/187.5 = 1.041 (the grant that STARTS it left out instead).
+    // 9 grants at u/60, grant 7 is 4 ms late: interval 7 = 1/60 + 0.004 (the longest), interval 8 =
+    // 1/60 - 0.004. The median is 1/60, so the time is 8/60 - 0.004 and all 25 chunks count: 1.0309.
+    // NOT 1.0 (longest kept), NOT 21/(7/60-0.004)/187.5 = 0.994 (Amendment 1: left out with its grant).
     ProductionRate r(8);
     for (uint64_t u = 0; u < 9; ++u) r.OnGrant(Grant(u), double(u) / 60.0 + (u == 7 ? 0.004 : 0.0));
-    CHECK(Near(r.Rate(), 21.0 / (7.0 / 60.0 - 0.004) / 187.5, 1e-5));
+    CHECK(Near(r.Rate(), 25.0 / (8.0 / 60.0 - 0.004) / 187.5, 1e-5));
   }
   {
-    // k = 3, a 3-chunk grant: 22 chunks over 7/60 - 0.004 s.
+    // Distinct intervals 10, 11, 15, 16, 18, 21, 22 and 100 ms (chunks 25): the 100 ms one is replaced by
+    // the median (16 + 18) / 2 = 17 ms: 25 / 0.130 / 187.5 = 1.02564. NOT 1.03359 (lower median 16 ms,
+    // = the median of the other seven), NOT 1.01781 (upper median 18 ms), NOT 0.62598 (longest kept).
+    const double d[8] = {0.010, 0.011, 0.015, 0.016, 0.018, 0.021, 0.022, 0.100};
     ProductionRate r(8);
-    for (uint64_t u = 0; u < 9; ++u) r.OnGrant(Grant(u), double(u) / 60.0 + (u == 3 ? 0.004 : 0.0));
-    CHECK(Near(r.Rate(), 22.0 / (7.0 / 60.0 - 0.004) / 187.5, 1e-5));
+    double t = 0.0;
+    r.OnGrant(Grant(0), t);
+    for (uint64_t u = 1; u <= 8; ++u) {
+      t += d[u - 1];
+      r.OnGrant(Grant(u), t);
+    }
+    CHECK(Near(r.Rate(), 25.0 / 0.130 / 187.5, 1e-5));
   }
 }
 
-// One 1.0 s interval inside a 60 fps run is left out; two are not both left out.
+// One 1.0 s interval inside a 60 fps run is replaced; two are not both replaced.
 static void TestRateGap() {
-  // 17 grants; from grant 13 on, everything is 1 s later. The window is intervals 9..16, the gap ends at
-  // grant 13 (3 chunks): 22 chunks over 7/60 s.
+  // 17 grants; from grant 13 on, everything is 1 s later. The window is intervals 9..16 (25 chunks); the
+  // gap interval is replaced by the median 1/60: exactly 1.0.
   ProductionRate gap(8);
   for (uint64_t u = 0; u < 17; ++u) gap.OnGrant(Grant(u), double(u) / 60.0 + (u >= 13 ? 1.0 : 0.0));
-  // The run without the gap: the same grants, interval 13 only 1 ms long (still the longest, left out).
-  ProductionRate plain(8);
-  for (uint64_t u = 0; u < 17; ++u) plain.OnGrant(Grant(u), double(u) / 60.0 + (u >= 13 ? 0.001 : 0.0));
-  CHECK(Near(gap.Rate(), plain.Rate(), 1e-5));
-  CHECK(Near(gap.Rate(), 22.0 / (7.0 / 60.0) / 187.5, 1e-5));  // NOT about 0.11: the gap left out
+  CHECK(Near(gap.Rate(), 1.0, 1e-6));  // NOT about 0.11: the gap does not register
 
-  // Two 1 s intervals (ending at grants 11 and 13): one left out, the other drags the rate down.
+  // Two 1 s intervals (ending at grants 11 and 13): one replaced, the other counts:
+  // 25 / (8/60 + 1) / 187.5 = 0.1176.
   ProductionRate two(8);
   for (uint64_t u = 0; u < 17; ++u) {
     two.OnGrant(Grant(u), double(u) / 60.0 + (u >= 11 ? 1.0 : 0.0) + (u >= 13 ? 1.0 : 0.0));
   }
-  CHECK(two.Rate() < 0.2f);  // about 0.1; NOT 1.0057 (both left out)
-  CHECK(two.Rate() > 0.0f);
+  CHECK(two.Rate() < 0.2f);  // NOT 1.0 (both replaced)
+  CHECK(Near(two.Rate(), 25.0 / (8.0 / 60.0 + 1.0) / 187.5, 1e-5));
 }
 
 static void TestRateReset() {
@@ -204,18 +171,19 @@ static void TestRateReset() {
 
 // A clock that steps backwards gives no negative interval and no negative rate.
 static void TestRateNeverNegative() {
-  ProductionRate r(4);
-  for (uint64_t u = 0; u < 8; ++u) r.OnGrant(Grant(u), 1.0 - double(u) * 0.01);
+  ProductionRate r(8);
+  for (uint64_t u = 0; u < 10; ++u) r.OnGrant(Grant(u), 1.0 - double(u) * 0.01);
   CHECK(r.Rate() >= 0.0f);
   CHECK(std::isfinite(r.Rate()));  // no time measured: 1.0, NOT 0/0
   CHECK(r.Rate() == 1.0f);
-  // One step back counts as a zero interval. Grants 0..5 (3 chunks each) at 0, 0.02, 0.04, 0.03, 0.05,
-  // 0.07; the window (4) is intervals 2..5 = 0.02, 0 (the step back), 0.02, 0.02; the oldest 0.02 is left
-  // out: 9 chunks over 0.04 s = 1.2. NOT 9 / 0.03 / 187.5 = 1.6 (the step back taken as -0.01).
-  ProductionRate b(4);
-  const double ts[6] = {0.0, 0.02, 0.04, 0.03, 0.05, 0.07};
-  for (int i = 0; i < 6; ++i) b.OnGrant(3, ts[i]);
-  CHECK(Near(b.Rate(), 9.0 / 0.04 / 187.5, 1e-5));
+  // One step back counts as a zero interval. 10 grants of 3 chunks at 0, .02, .04, .06, .08, .07, .09,
+  // .11, .13, .15; the window is intervals 2..9 = .02 x 3, 0 (the step back), .02 x 4; the longest .02
+  // is replaced by the median .02: 24 chunks over 0.14 s = 0.9143. NOT 24 / 0.13 / 187.5 = 0.9846 (the
+  // step back taken as -0.01).
+  ProductionRate b(8);
+  const double ts[10] = {0.0, 0.02, 0.04, 0.06, 0.08, 0.07, 0.09, 0.11, 0.13, 0.15};
+  for (int i = 0; i < 10; ++i) b.OnGrant(3, ts[i]);
+  CHECK(Near(b.Rate(), 24.0 / 0.14 / 187.5, 1e-5));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -226,52 +194,89 @@ static constexpr SpeedFollowParams kP = {0.5f, 0.1f, 1.0f, 0.25f, 0.25f, 0.5f, 8
 static void TestFollowRate() {
   SpeedFollower f(kP, 8);
   bool all = true;
-  for (int i = 0; i < 10; ++i) all = all && Near(f.OnPop(6, 0.9f), 0.9, 1e-6);
-  CHECK(all);  // depth 6 >= target 4: the depth term is 0; NOT 1.0 (rate ignored)
+  for (int i = 0; i < 10; ++i) all = all && Near(f.OnPop(4, 0.9f), 0.9, 1e-6);
+  CHECK(all);  // depth 4 = target: the depth term is 0; NOT 1.0 (rate ignored)
   CHECK(Near(f.ratio(), 0.9, 1e-6));
 }
 
 static void TestFollowDepthTerm() {
-  SpeedFollower f(kP, 8);
-  CHECK(Near(f.OnPop(2, 0.95f), 0.75, 1e-6));  // 0.95 - 0.1 * (4 - 2)
-  CHECK(Near(f.OnPop(0, 0.95f), 0.55, 1e-6));  // 0.95 - 0.1 * 4
-  // The target scales with the queue: queue 16, target 8, depth 6 -> shortfall 2.
+  {
+    // Above target pulls up (signed term): 0.7 + 0.1 * (6 - 4) = 0.9. NOT 0.7 (the Amendment 1
+    // shortfall-only term).
+    SpeedFollower f(kP, 8);
+    CHECK(Near(f.OnPop(6, 0.7f), 0.9, 1e-6));
+  }
+  {
+    SpeedFollower f(kP, 8);
+    CHECK(Near(f.OnPop(2, 0.95f), 0.75, 1e-6));  // 0.95 - 0.1 * (4 - 2)
+    CHECK(Near(f.OnPop(0, 0.95f), 0.55, 1e-6));  // 0.95 - 0.1 * 4
+  }
+  // The target scales with the queue: queue 16, target 8, depth 6 -> 0.95 - 0.1 * 2.
   SpeedFollower g(kP, 16);
-  CHECK(Near(g.OnPop(6, 0.95f), 0.75, 1e-6));  // NOT 0.95 (target taken as 4)
+  CHECK(Near(g.OnPop(6, 0.95f), 0.75, 1e-6));  // NOT 0.95 (target taken as 4: term +0.2, clamped)
+}
+
+// The queue was full before this pop (depth_after_pop + 1 >= queue_frames): wanted = 1.
+static void TestFollowFullQueue() {
+  {
+    SpeedFollower f(kP, 8);
+    f.OnPop(2, 0.95f);
+    CHECK(Near(f.OnPop(0, 0.95f), 0.55, 1e-6));        // precondition: at 0.55
+    CHECK(Near(f.OnPop(7, 0.6f), 0.80, 1e-6));         // wanted 1, up by slew_up 0.25
+    CHECK(f.OnPop(7, 0.6f) == 1.0f);                   // NOT 0.9 (0.6 + 0.1 * (7 - 4))
+  }
+  {
+    // Control: depth 6 is not full: wanted 0.6 + 0.1 * 2 = 0.8. The first pop equals the full-queue
+    // case's (0.80 both ways: the slew decides it); the second separates them.
+    SpeedFollower f(kP, 8);
+    f.OnPop(2, 0.95f);
+    f.OnPop(0, 0.95f);
+    CHECK(Near(f.OnPop(6, 0.6f), 0.8, 1e-6));
+    CHECK(Near(f.OnPop(6, 0.6f), 0.8, 1e-6));  // NOT 1.0
+  }
+  {
+    // Queue 16: depth 15 is full, depth 14 is not (kp 0.01 so the term cannot reach 1 by itself).
+    SpeedFollowParams p = kP;
+    p.kp = 0.01f;
+    SpeedFollower full(p, 16);
+    CHECK(full.OnPop(15, 0.6f) == 1.0f);
+    SpeedFollower not_full(p, 16);
+    CHECK(Near(not_full.OnPop(14, 0.6f), 0.75, 1e-6));  // wanted 0.66, down by 0.25; NOT 1.0
+  }
 }
 
 static void TestFollowSlew() {
   SpeedFollowParams p = kP;
   p.slew_down = 0.05f;
   SpeedFollower f(p, 8);
-  CHECK(Near(f.OnPop(6, 0.6f), 0.95, 1e-6));
-  CHECK(Near(f.OnPop(6, 0.6f), 0.90, 1e-6));
-  CHECK(Near(f.OnPop(6, 0.6f), 0.85, 1e-6));
+  CHECK(Near(f.OnPop(4, 0.6f), 0.95, 1e-6));
+  CHECK(Near(f.OnPop(4, 0.6f), 0.90, 1e-6));
+  CHECK(Near(f.OnPop(4, 0.6f), 0.85, 1e-6));
   // Rising uses slew_up, not slew_down.
   SpeedFollowParams q = kP;
   q.slew_up = 0.05f;
   SpeedFollower g(q, 8);
-  CHECK(Near(g.OnPop(6, 0.7f), 0.75, 1e-6));  // down by 0.25 (slew_down)
-  CHECK(Near(g.OnPop(6, 1.0f), 0.80, 1e-6));  // up by 0.05; NOT 1.0 (slew_down 0.25 would reach it)
-  CHECK(Near(g.OnPop(6, 1.0f), 0.85, 1e-6));
+  CHECK(Near(g.OnPop(4, 0.7f), 0.75, 1e-6));  // down by 0.25 (slew_down)
+  CHECK(Near(g.OnPop(4, 1.0f), 0.80, 1e-6));  // up by 0.05; NOT 1.0 (slew_down 0.25 would reach it)
+  CHECK(Near(g.OnPop(4, 1.0f), 0.85, 1e-6));
 }
 
 static void TestFollowFloor() {
   SpeedFollower f(kP, 8);
-  CHECK(Near(f.OnPop(6, 0.2f), 0.75, 1e-6));
-  CHECK(f.OnPop(6, 0.2f) == 0.5f);
-  CHECK(f.OnPop(6, 0.2f) == 0.5f);  // NOT 0.25 or 0.2: the floor
+  CHECK(Near(f.OnPop(4, 0.2f), 0.75, 1e-6));
+  CHECK(f.OnPop(4, 0.2f) == 0.5f);
+  CHECK(f.OnPop(4, 0.2f) == 0.5f);  // NOT 0.25 or 0.2: the floor
 }
 
 static void TestFollowCeiling() {
   SpeedFollower f(kP, 8);
   bool all = true;
-  for (int i = 0; i < 5; ++i) all = all && f.OnPop(6, 1.3f) == 1.0f;
+  for (int i = 0; i < 5; ++i) all = all && f.OnPop(4, 1.3f) == 1.0f;
   CHECK(all);  // never above 1
   // A rate that is not a number counts as full speed; it must not poison the ratio.
   SpeedFollower g(kP, 8);
-  CHECK(g.OnPop(6, std::nanf("")) == 1.0f);
-  CHECK(Near(g.OnPop(6, 0.9f), 0.9, 1e-6));
+  CHECK(g.OnPop(4, std::nanf("")) == 1.0f);
+  CHECK(Near(g.OnPop(4, 0.9f), 0.9, 1e-6));
 }
 
 static void TestFollowSmoothing() {
@@ -281,12 +286,13 @@ static void TestFollowSmoothing() {
   CHECK(f.smoothed_depth() == 8.0f);
   const float r1 = f.OnPop(0, 0.9f);
   CHECK(Near(f.smoothed_depth(), 6.0, 1e-6));
-  // The depth term reads the average (6 >= 4: no shortfall), NOT the raw 0 (0.9 - 0.4 -> 0.75 slewed).
-  CHECK(Near(r1, 0.9, 1e-6));
+  // The term reads the average: 0.9 + 0.1 * (6 - 4) = 1.1 -> 1.0. NOT the raw 0: 0.9 - 0.4 = 0.5,
+  // slewed to 0.75.
+  CHECK(r1 == 1.0f);
   const float r2 = f.OnPop(0, 0.9f);
   CHECK(Near(f.smoothed_depth(), 4.5, 1e-6));
-  CHECK(Near(r2, 0.9, 1e-6));
-  // Third pop: smoothed 3.375, shortfall 0.625 -> 0.9 - 0.0625 = 0.8375.
+  CHECK(Near(r2, 0.95, 1e-6));  // 0.9 + 0.1 * 0.5
+  // Third pop: smoothed 3.375 -> 0.9 - 0.0625 = 0.8375.
   CHECK(Near(f.OnPop(0, 0.9f), 0.8375, 1e-6));
 }
 
@@ -733,6 +739,7 @@ int main() {
   TestRateNeverNegative();
   TestFollowRate();
   TestFollowDepthTerm();
+  TestFollowFullQueue();
   TestFollowSlew();
   TestFollowFloor();
   TestFollowCeiling();

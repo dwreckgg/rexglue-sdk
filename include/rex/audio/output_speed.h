@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -24,9 +25,9 @@ constexpr uint32_t kOutputChunkFrames = 256;
 constexpr double kOutputChunksPerSecond = 48000.0 / 256.0;
 
 struct SpeedFollowParams {
-  // Of the queue size: the smoothed depth at or above which the depth term is 0.
+  // Of the queue size: the smoothed depth at which the depth term is 0.
   float target_fraction;
-  // Ratio drop per chunk of smoothed shortfall below the target.
+  // Ratio change per chunk of smoothed depth above (+) or below (-) the target.
   float kp;
   // Weight of each new depth sample in the moving average, in (0, 1].
   float smoothing;
@@ -35,7 +36,7 @@ struct SpeedFollowParams {
   float slew_up;
   // The lowest ratio (0.5: below 30 fps a gap is more honest than half-speed sound).
   float floor;
-  // Grant intervals in the production-rate window.
+  // Grant intervals in the production-rate window (a multiple of 8).
   uint32_t rate_window;
 };
 
@@ -45,14 +46,19 @@ inline constexpr SpeedFollowParams kSpeedFollowDefaults = {0.5f, 0.005f, 0.05f, 
 // The game's sound production rate, from the grants the audio lockstep hands out at each frame boundary.
 // OnGrant is called once per grant with n > 0 chunks (a call with n == 0 is a wait and is not passed),
 // with the host's steady clock in seconds. Rate() is, over the last `window` intervals between grants,
-// the chunks of the grants that END those intervals over the sum of those intervals, divided by 187.5,
-// after leaving out the single longest interval (the oldest of equal ones) and the grant that ends it, so
-// one stall does not register. It is 1.0 until window + 1 grants have been seen, never negative, and may
-// exceed 1 (the follower clamps). A clock step backwards counts as a zero interval. Not thread safe.
+// the chunks of the grants that END those intervals over the sum of those intervals with the single
+// longest one replaced by the median of the window's intervals (the mean of the two middle values),
+// divided by 187.5 (R-I). Every grant's chunks are kept, and `window` is a multiple of 8 (whole
+// 3,3,3,3,3,3,3,4 cycles), so a steady 60 fps reads exactly 1.0 and 50 fps 0.8333 from any phase, and one
+// stall does not register. It is 1.0 until window + 1 grants have been seen, never negative, and may
+// exceed 1 (the follower clamps). A clock step backwards counts as a zero interval. Not thread safe
+// (Rate() sorts into a member scratch buffer).
 class ProductionRate {
  public:
   explicit ProductionRate(uint32_t window)
-      : window_(window > 0 ? window : 1), dt_(window_, 0.0), chunks_(window_, 0) {}
+      : window_(window > 0 ? window : 8), dt_(window_, 0.0), chunks_(window_, 0), sorted_(window_, 0.0) {
+    assert(window > 0 && window % 8 == 0 && "ProductionRate: window must be a multiple of 8");
+  }
 
   void OnGrant(uint32_t chunks, double t_s) {
     if (have_last_) {
@@ -68,26 +74,19 @@ class ProductionRate {
 
   float Rate() const {
     if (count_ < window_) return 1.0f;
-    // When the window is full, head_ is the oldest interval; walk oldest first so that the strict
-    // comparison keeps the oldest of equal intervals.
-    size_t longest = head_;
-    double longest_dt = -1.0;
-    for (size_t k = 0; k < window_; ++k) {
-      const size_t i = (head_ + k) % window_;
-      if (dt_[i] > longest_dt) {
-        longest_dt = dt_[i];
-        longest = i;
-      }
-    }
     double sum_dt = 0.0;
     uint64_t sum_chunks = 0;
     for (size_t i = 0; i < window_; ++i) {
-      if (i == longest) continue;
       sum_dt += dt_[i];
       sum_chunks += chunks_[i];
+      sorted_[i] = dt_[i];
     }
-    if (!(sum_dt > 0.0)) return 1.0f;  // no time measured (a window of 1, or a clock that stood still)
-    return float(double(sum_chunks) / sum_dt / kOutputChunksPerSecond);
+    std::sort(sorted_.begin(), sorted_.end());
+    const size_t mid = window_ / 2;
+    const double median = window_ % 2 == 0 ? (sorted_[mid - 1] + sorted_[mid]) / 2.0 : sorted_[mid];
+    const double time = sum_dt - sorted_[window_ - 1] + median;  // the longest replaced by the median
+    if (!(time > 0.0)) return 1.0f;  // no time measured (a clock that stood still)
+    return float(double(sum_chunks) / time / kOutputChunksPerSecond);
   }
 
   void Reset() {
@@ -101,6 +100,7 @@ class ProductionRate {
   size_t window_;
   std::vector<double> dt_;
   std::vector<uint32_t> chunks_;
+  mutable std::vector<double> sorted_;
   size_t head_ = 0;
   size_t count_ = 0;
   bool have_last_ = false;
@@ -110,8 +110,10 @@ class ProductionRate {
 // The ratio the speaker plays at. OnPop is called once per chunk taken from the queue (not for a silence
 // chunk: the ratio holds through a gap), with the depth left after the pop and the production rate:
 //   smoothed += smoothing * (depth - smoothed)
-//   shortfall = max(0, target_fraction * queue_frames - smoothed)
-//   wanted    = clamp(production_rate - kp * shortfall, floor, 1)
+//   wanted    = clamp(production_rate + kp * (smoothed - target_fraction * queue_frames), floor, 1)
+//   (signed: a queue above the target pulls up, R-I)
+//   if depth + 1 >= queue_frames, wanted = 1 (the queue was full before this pop: the producer may be
+//   waiting, and then the measured rate is the speaker's own, R-I)
 // and the ratio moves toward wanted by at most slew_down / slew_up. Reset: ratio 1, smoothed =
 // queue_frames. Not thread safe (the device thread only).
 class SpeedFollower {
@@ -121,9 +123,10 @@ class SpeedFollower {
 
   float OnPop(uint32_t depth_after_pop, float production_rate) {
     smoothed_ += p_.smoothing * (float(depth_after_pop) - smoothed_);
-    const float shortfall = std::max(0.0f, p_.target_fraction * float(queue_frames_) - smoothed_);
     const float rate = std::isfinite(production_rate) ? production_rate : 1.0f;
-    const float wanted = std::min(std::max(rate - p_.kp * shortfall, p_.floor), 1.0f);
+    const float term = p_.kp * (smoothed_ - p_.target_fraction * float(queue_frames_));
+    float wanted = std::min(std::max(rate + term, p_.floor), 1.0f);
+    if (uint64_t(depth_after_pop) + 1 >= queue_frames_) wanted = 1.0f;
     if (wanted < ratio_) {
       ratio_ = std::max(wanted, ratio_ - p_.slew_down);
     } else {
