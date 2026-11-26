@@ -1310,16 +1310,22 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   current_thread_ = thread;
   current_thread_condition_ = &thread->handle_;
   {
+    // Publish the state and the suspend count under one lock hold. Resume()
+    // and Suspend() wait in WaitStarted() until state_ leaves kUninitialized;
+    // if suspend_count_ were set in a later lock hold, a Resume() landing in
+    // between would see a count of 0, do nothing, and leave this thread
+    // waiting forever, and a Suspend() there would lose its increment.
+    // Suspected cause of issue #26 (start-up freeze on CPUs with few cores).
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
+    if (create_suspended) {
+      thread->handle_.suspend_count_ = 1;
+    }
     thread->handle_.state_signal_.notify_all();
-  }
-
-  if (create_suspended) {
-    std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
-    thread->handle_.state_signal_.wait(lock,
-                                       [thread] { return thread->handle_.suspend_count_ == 0; });
+    if (create_suspended) {
+      thread->handle_.state_signal_.wait(lock,
+                                         [thread] { return thread->handle_.suspend_count_ == 0; });
+    }
   }
 
   start_routine();
