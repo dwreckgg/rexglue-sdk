@@ -2,9 +2,10 @@
 // the speed follower, the 2 ms gap fade, the stats bins, and the test-only simulator
 // (output_speed_sim.h). Built and run by run_output_speed_test.bat.
 //
-// CHECK counts toward the summary line. CHECK_TUNED pins the simulator against the plan's targets with
-// the placeholder constants (kSpeedFollowDefaults); it prints one line per pin and does not count until
-// the tuning task turns it into CHECK.
+// CHECK counts toward the summary line. CHECK_PIN is a CHECK for the simulator pins that also prints the
+// pin's values: "PIN <name>: <values>" when it holds, "FAIL <file>:<line>: <name>: <values>" when not.
+// (Task 1 wrapped these pins in an uncounted CHECK_TUNED; Task 3 Step 5 set kSpeedFollowDefaults from the
+// full-speed measurement and a simulator sweep, ledger A24, and made them count.)
 
 #include <rex/audio/output_speed.h>
 
@@ -29,21 +30,18 @@ static int g_checks = 0;
     }                                                             \
   } while (0)
 
-static int g_tuned = 0;
-static int g_tuned_pass = 0;
-// Prints "TUNED PASS <name>" or "TUNED FAIL <name>: <values>"; never counted in the summary line.
-#define CHECK_TUNED(cond, name, ...)                         \
-  do {                                                       \
-    ++g_tuned;                                               \
-    if (cond) {                                              \
-      ++g_tuned_pass;                                        \
-      std::printf("TUNED PASS %s\n", name);                  \
-    } else {                                                 \
-      char values_[512];                                     \
-      std::snprintf(values_, sizeof(values_), __VA_ARGS__);  \
-      std::printf("TUNED FAIL %s: %s\n", name, values_);     \
-    }                                                        \
-    std::fflush(stdout);                                     \
+#define CHECK_PIN(cond, name, ...)                                              \
+  do {                                                                          \
+    ++g_checks;                                                                 \
+    char values_[512];                                                          \
+    std::snprintf(values_, sizeof(values_), __VA_ARGS__);                       \
+    if (cond) {                                                                 \
+      std::printf("PIN %s: %s\n", name, values_);                               \
+    } else {                                                                    \
+      std::printf("FAIL %s:%d: %s: %s\n", __FILE__, __LINE__, name, values_);  \
+      ++g_failures;                                                             \
+    }                                                                           \
+    std::fflush(stdout);                                                        \
   } while (0)
 
 using namespace rex::audio;
@@ -132,6 +130,16 @@ static void TestRateHandDerived() {
       r.OnGrant(Grant(u), t);
     }
     CHECK(Near(r.Rate(), 25.0 / 0.130 / 187.5, 1e-5));
+  }
+  {
+    // The chunks counted are those of the grants that END the window's intervals (Task 1 review M4). 9
+    // grants at u/60, the last one irregular (10 chunks): the window is intervals 1..8, ended by grants
+    // 1..8 = 3,3,3,3,3,3,4,10 = 32 chunks, over 8/60 s (all intervals equal, so the replaced longest is
+    // the median): 32 / (8/60) / 187.5 = 1.28. NOT 1.0 (grants 0..7, which START the intervals: 25
+    // chunks), NOT 1.4 (all nine grants: 35 chunks).
+    ProductionRate r(8);
+    for (uint64_t u = 0; u < 9; ++u) r.OnGrant(u == 8 ? 10 : Grant(u), double(u) / 60.0);
+    CHECK(Near(r.Rate(), 32.0 / (8.0 / 60.0) / 187.5, 1e-5));
   }
 }
 
@@ -517,6 +525,8 @@ static void TestSimModel() {
     CHECK(r.ratio_min == 1.0f && r.ratio_max == 1.0f);
     CHECK(r.silence_after_warmup == 0);
     CHECK(Near(r.achieved_fps, 60.0, 0.05));
+    // Structural (Task 1 review M3): the ratio never changes here, so the stream is never short by
+    // construction. Its partner below is the one probe (j) aims at.
     CHECK(r.short_requests == 0);
     CHECK(r.pushed > 10000 && Conserved(r, s.queue_frames));
   }
@@ -558,6 +568,11 @@ static void TestSimModel() {
   {
     // Switch on, 50 fps: the ratio stays in [floor, 1], the stream is never short (the ratio changes
     // only at a push, R-A), and chunks are conserved.
+    // short_requests == 0 is structural in this model (Task 1 review M3): the simulator applies the ratio
+    // at a push, between callbacks, so a callback's request and its conversion always use one ratio. This
+    // case does NOT see probe (j) (the ratio applied inside the pop): at device 480 and a steady 50 fps no
+    // callback's pops raise the ratio past its leftover input, so it stays 0. The per-case pin in
+    // Invariants is the one probe (j) turns red (S5 dev1024 S2; ou_runs/asf/t3/mut).
     SimSetup s;
     s.fps = 50;
     const SimResult r = Simulate(kSpeedFollowDefaults, s);
@@ -569,7 +584,20 @@ static void TestSimModel() {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Simulator pins (CHECK_TUNED until the tuning task)
+// Simulator pins (counted since Task 3 Step 5)
+//
+// Measured inputs (ledger A24, three full-speed online pairs, switch off): 187.5 chunks a second (1875 pops
+// per 600 frames), so the base cases use a 256-frame device callback (one chunk per 5.333 ms; the pop
+// count cannot tell the callback size, so S5 also runs 480 and 1024); queue 8; depth at full speed p5 0-6,
+// p50 2-7 (the joiner 2-3); `rate now` per 600-frame window 1.000-1.012 over 66 readings (39 of them
+// 1.000), and 0.989 / 1.019 in two of the four session-end lines.
+// Noise model (calibrated by ou_runs/asf/tune/calib.cpp, window 32, readings every 600 frames, 6 sides x
+// 11 windows, 400 sets): "pacer" jitter, each frame boundary at its nominal time plus a uniform draw in
+// +-2 ms (no accumulation), gives a mean largest reading of 1.0131 and a mean smallest of 0.9989 per 66
+// readings (measured: 1.012 and 1.000), so it stands for the full-speed windows; it is also the Task 1
+// review's M8 jittered producer. A "walk" model (+-1.0 ms per interval, accumulating) reproduces the
+// 0.989-1.019 spread including the session-end lines; it is printed as INFO, not pinned (no constant set
+// of the sweep holds 0.995 under it beside S2 and S4; see the Task 3 Step 5 report).
 
 struct Pair {
   SimResult on;
@@ -580,13 +608,15 @@ static void PrintSim(const char* name, const char* side, const SimResult& r) {
   std::printf(
       "SIM %s %s: pops=%llu silence=%llu sil_warm=%llu sil_ev2s=%llu short=%llu blocked_ms=%.2f "
       "fps=%.4f rmin=%.4f rmin_warm=%.4f rmax=%.4f rmean_last=%.4f rmin_ev=%.4f max_step=%.5f "
-      "s0995=%.3f s098=%.3f depth=%u..%u\n",
+      "applied_step=%.5f s0995=%.3f s098=%.3f depth=%u..%u p5=%u p50=%u rate_warm=%.4f..%.4f\n",
       name, side, (unsigned long long)r.pops, (unsigned long long)r.silence,
       (unsigned long long)r.silence_after_warmup, (unsigned long long)r.silence_after_event_2s,
       (unsigned long long)r.short_requests, r.blocked_ms, r.achieved_fps, double(r.ratio_min),
       double(r.ratio_min_after_warmup), double(r.ratio_max), double(r.ratio_mean_last_s),
-      double(r.ratio_min_after_event), double(r.max_step), r.s_below_0995_after_event,
-      r.s_to_098_after_event, r.depth_min, r.depth_max);
+      double(r.ratio_min_after_event), double(r.max_step), double(r.max_applied_step),
+      r.s_below_0995_after_event, r.s_to_098_after_event, r.depth_min, r.depth_max,
+      SimDepthPercentile(r, 0.05), SimDepthPercentile(r, 0.5), double(r.rate_min_after_warmup),
+      double(r.rate_max_after_warmup));
 }
 
 static void Invariants(const char* name, const SimResult& r) {
@@ -594,12 +624,22 @@ static void Invariants(const char* name, const SimResult& r) {
   const float slew = std::max(p.slew_down, p.slew_up);
   char n[96];
   std::snprintf(n, sizeof(n), "%s ratio_max<=1", name);
-  CHECK_TUNED(r.ratio_max <= 1.0f, n, "ratio_max=%.6f", double(r.ratio_max));
+  CHECK_PIN(r.ratio_max <= 1.0f, n, "ratio_max=%.6f", double(r.ratio_max));
   std::snprintf(n, sizeof(n), "%s ratio>=floor", name);
-  CHECK_TUNED(r.ratio_min >= p.floor, n, "ratio_min=%.6f", double(r.ratio_min));
+  CHECK_PIN(r.ratio_min >= p.floor, n, "ratio_min=%.6f", double(r.ratio_min));
   // A float step can exceed the slew by the rounding of the subtraction: 1e-6 margin.
   std::snprintf(n, sizeof(n), "%s max_step<=slew", name);
-  CHECK_TUNED(r.max_step <= slew + 1e-6f, n, "max_step=%.7f slew=%.7f", double(r.max_step), double(slew));
+  CHECK_PIN(r.max_step <= slew + 1e-6f, n, "max_step=%.7f slew=%.7f", double(r.max_step), double(slew));
+  // The audible step (Task 1 review M2): the change of the applied ratio at one push, where several
+  // follower steps can land at once. Bound: R-H's whole allowed dip after a stall, 0.02 (0.35 semitone);
+  // a bound taken from the design's rule, not from a listening test.
+  std::snprintf(n, sizeof(n), "%s applied_step<=0.02", name);
+  CHECK_PIN(r.max_applied_step <= 0.02f, n, "applied_step=%.6f", double(r.max_applied_step));
+  // R-A: the ratio changes only at a push, so a callback's request and its conversion use one ratio and
+  // the stream is never short. Structural in this model; probe (j) (the ratio applied inside the pop)
+  // turns it red in S5 dev1024 S2, where several pops land in one callback while the ratio rises.
+  std::snprintf(n, sizeof(n), "%s short_requests==0", name);
+  CHECK_PIN(r.short_requests == 0, n, "short_requests=%llu", (unsigned long long)r.short_requests);
 }
 
 static Pair RunPair(const char* name, SimSetup s) {
@@ -623,17 +663,15 @@ static void PinS1(const char* name, SimSetup s, bool silence_pins) {
   const Pair p = RunPair(name, s);
   char n[96];
   std::snprintf(n, sizeof(n), "%s ratio_min_after_warmup>=0.98", name);
-  CHECK_TUNED(p.on.ratio_min_after_warmup >= 0.98f, n, "on=%.4f", double(p.on.ratio_min_after_warmup));
+  CHECK_PIN(p.on.ratio_min_after_warmup >= 0.98f, n, "on=%.4f", double(p.on.ratio_min_after_warmup));
   std::snprintf(n, sizeof(n), "%s blocked_on<=off+5.4", name);
-  CHECK_TUNED(p.on.blocked_ms <= p.off.blocked_ms + 5.4, n, "on=%.2f off=%.2f", p.on.blocked_ms,
-              p.off.blocked_ms);
+  CHECK_PIN(p.on.blocked_ms <= p.off.blocked_ms + 5.4, n, "on=%.2f off=%.2f", p.on.blocked_ms,
+            p.off.blocked_ms);
   if (silence_pins) {
     std::snprintf(n, sizeof(n), "%s silence_on==0", name);
-    CHECK_TUNED(p.on.silence_after_warmup == 0, n, "on=%llu",
-                (unsigned long long)p.on.silence_after_warmup);
+    CHECK_PIN(p.on.silence_after_warmup == 0, n, "on=%llu", (unsigned long long)p.on.silence_after_warmup);
     std::snprintf(n, sizeof(n), "%s silence_off>0", name);
-    CHECK_TUNED(p.off.silence_after_warmup > 0, n, "off=%llu",
-                (unsigned long long)p.off.silence_after_warmup);
+    CHECK_PIN(p.off.silence_after_warmup > 0, n, "off=%llu", (unsigned long long)p.off.silence_after_warmup);
   }
 }
 
@@ -643,29 +681,35 @@ static void PinS2(const char* name, SimSetup s, bool relaxed) {
   char n[96];
   if (!relaxed) {
     std::snprintf(n, sizeof(n), "%s silence_on==0", name);
-    CHECK_TUNED(p.on.silence_after_warmup == 0, n, "on=%llu",
-                (unsigned long long)p.on.silence_after_warmup);
+    CHECK_PIN(p.on.silence_after_warmup == 0, n, "on=%llu", (unsigned long long)p.on.silence_after_warmup);
   } else {
     std::snprintf(n, sizeof(n), "%s silence_on<=0.1*off", name);
-    CHECK_TUNED(double(p.on.silence_after_warmup) <= 0.1 * double(p.off.silence_after_warmup), n,
-                "on=%llu off=%llu", (unsigned long long)p.on.silence_after_warmup,
-                (unsigned long long)p.off.silence_after_warmup);
+    CHECK_PIN(double(p.on.silence_after_warmup) <= 0.1 * double(p.off.silence_after_warmup), n,
+              "on=%llu off=%llu", (unsigned long long)p.on.silence_after_warmup,
+              (unsigned long long)p.off.silence_after_warmup);
     std::snprintf(n, sizeof(n), "%s blocked_on<=off+16.7", name);
-    CHECK_TUNED(p.on.blocked_ms <= p.off.blocked_ms + 16.7, n, "on=%.2f off=%.2f", p.on.blocked_ms,
-                p.off.blocked_ms);
+    CHECK_PIN(p.on.blocked_ms <= p.off.blocked_ms + 16.7, n, "on=%.2f off=%.2f", p.on.blocked_ms,
+              p.off.blocked_ms);
   }
   std::snprintf(n, sizeof(n), "%s |ratio_mean_last_s-50/60|<=0.01", name);
-  CHECK_TUNED(std::fabs(double(p.on.ratio_mean_last_s) - 50.0 / 60.0) <= 0.01, n, "on=%.5f",
-              double(p.on.ratio_mean_last_s));
+  CHECK_PIN(std::fabs(double(p.on.ratio_mean_last_s) - 50.0 / 60.0) <= 0.01, n, "on=%.5f",
+            double(p.on.ratio_mean_last_s));
   std::snprintf(n, sizeof(n), "%s fps_on>=off-0.05", name);
-  CHECK_TUNED(p.on.achieved_fps >= p.off.achieved_fps - 0.05, n, "on=%.4f off=%.4f", p.on.achieved_fps,
-              p.off.achieved_fps);
+  CHECK_PIN(p.on.achieved_fps >= p.off.achieved_fps - 0.05, n, "on=%.4f off=%.4f", p.on.achieved_fps,
+            p.off.achieved_fps);
   std::snprintf(n, sizeof(n), "%s silence_off>1000", name);
-  CHECK_TUNED(p.off.silence > 1000, n, "off=%llu", (unsigned long long)p.off.silence);
+  CHECK_PIN(p.off.silence > 1000, n, "off=%llu", (unsigned long long)p.off.silence);
+}
+
+// The measured device: one 256-frame chunk per callback (187.5 a second); queue 8; 60 s; warm-up 5 s.
+static SimSetup MeasuredBase() {
+  SimSetup s;
+  s.device_frames = 256;
+  return s;
 }
 
 static void TestSimPins() {
-  SimSetup base;  // queue 8, device 480, 60 s, warm-up 5 s
+  const SimSetup base = MeasuredBase();
 
   // S1: full speed and just under it.
   SimSetup s1 = base;
@@ -673,6 +717,20 @@ static void TestSimPins() {
   PinS1("S1 60", s1, false);
   s1.fps = 59.9;
   PinS1("S1 59.9", s1, true);
+
+  // S1 with a jittered producer (Task 1 review M8): frame times +-2 ms (the pacer model), four seeds.
+  for (uint64_t seed = 1; seed <= 4; ++seed) {
+    SimSetup s = base;
+    s.jitter_ms = 2.0;
+    s.seed = seed;
+    char n[64];
+    s.fps = 60;
+    std::snprintf(n, sizeof(n), "S1 60 pacer2 seed%llu", (unsigned long long)seed);
+    PinS1(n, s, false);
+    s.fps = 59.9;
+    std::snprintf(n, sizeof(n), "S1 59.9 pacer2 seed%llu", (unsigned long long)seed);
+    PinS1(n, s, true);
+  }
 
   // S2: a sustained 50 fps.
   PinS2("S2", base, false);
@@ -682,10 +740,10 @@ static void TestSimPins() {
     SimSetup s = base;
     s.fps = 24;
     const Pair p = RunPair("S3", s);
-    CHECK_TUNED(p.on.ratio_min_after_warmup == kSpeedFollowDefaults.floor, "S3 ratio_min==floor",
-                "on=%.6f", double(p.on.ratio_min_after_warmup));
-    CHECK_TUNED(p.on.silence > 0 && p.on.silence < p.off.silence, "S3 0<silence_on<off",
-                "on=%llu off=%llu", (unsigned long long)p.on.silence, (unsigned long long)p.off.silence);
+    CHECK_PIN(p.on.ratio_min_after_warmup == kSpeedFollowDefaults.floor, "S3 ratio_min==floor", "on=%.6f",
+              double(p.on.ratio_min_after_warmup));
+    CHECK_PIN(p.on.silence > 0 && p.on.silence < p.off.silence, "S3 0<silence_on<off", "on=%llu off=%llu",
+              (unsigned long long)p.on.silence, (unsigned long long)p.off.silence);
   }
 
   // S4: 50 -> 60 at 30 s.
@@ -696,10 +754,10 @@ static void TestSimPins() {
     s.event_s = 30;
     s.fps_after = 60;
     const Pair p = RunPair("S4", s);
-    CHECK_TUNED(p.on.blocked_ms <= p.off.blocked_ms + 16.7, "S4 blocked_on<=off+16.7", "on=%.2f off=%.2f",
-                p.on.blocked_ms, p.off.blocked_ms);
-    CHECK_TUNED(p.on.s_to_098_after_event >= 0.0 && p.on.s_to_098_after_event <= 2.0,
-                "S4 ratio>=0.98 within 2 s", "s_to_098=%.3f", p.on.s_to_098_after_event);
+    CHECK_PIN(p.on.blocked_ms <= p.off.blocked_ms + 16.7, "S4 blocked_on<=off+16.7", "on=%.2f off=%.2f",
+              p.on.blocked_ms, p.off.blocked_ms);
+    CHECK_PIN(p.on.s_to_098_after_event >= 0.0 && p.on.s_to_098_after_event <= 2.0, "S4 ratio>=0.98 within 2 s",
+              "s_to_098=%.3f", p.on.s_to_098_after_event);
   }
 
   // S6: a 1 s stall at full speed.
@@ -710,13 +768,13 @@ static void TestSimPins() {
     s.event_s = 30;
     s.gap_s = 1;
     const Pair p = RunPair("S6", s);
-    CHECK_TUNED(p.on.ratio_min_after_event >= 0.98f, "S6 ratio_min_after_event>=0.98", "on=%.4f",
-                double(p.on.ratio_min_after_event));
-    CHECK_TUNED(p.on.s_below_0995_after_event >= 0.0 && p.on.s_below_0995_after_event <= 3.0,
-                "S6 s_below_0995<=3", "on=%.3f", p.on.s_below_0995_after_event);
-    CHECK_TUNED(p.on.silence_after_event_2s <= p.off.silence_after_event_2s, "S6 silence_ev2s_on<=off",
-                "on=%llu off=%llu", (unsigned long long)p.on.silence_after_event_2s,
-                (unsigned long long)p.off.silence_after_event_2s);
+    CHECK_PIN(p.on.ratio_min_after_event >= 0.98f, "S6 ratio_min_after_event>=0.98", "on=%.4f",
+              double(p.on.ratio_min_after_event));
+    CHECK_PIN(p.on.s_below_0995_after_event >= 0.0 && p.on.s_below_0995_after_event <= 3.0, "S6 s_below_0995<=3",
+              "on=%.3f", p.on.s_below_0995_after_event);
+    CHECK_PIN(p.on.silence_after_event_2s <= p.off.silence_after_event_2s, "S6 silence_ev2s_on<=off",
+              "on=%llu off=%llu", (unsigned long long)p.on.silence_after_event_2s,
+              (unsigned long long)p.off.silence_after_event_2s);
   }
 
   // S7: 60 -> 50 at 30 s.
@@ -727,19 +785,18 @@ static void TestSimPins() {
     s.event_s = 30;
     s.fps_after = 50;
     const Pair p = RunPair("S7", s);
-    CHECK_TUNED(double(p.on.silence_after_event_2s) <= 0.25 * double(p.off.silence_after_event_2s),
-                "S7 silence_ev2s_on<=0.25*off", "on=%llu off=%llu",
-                (unsigned long long)p.on.silence_after_event_2s,
-                (unsigned long long)p.off.silence_after_event_2s);
+    CHECK_PIN(double(p.on.silence_after_event_2s) <= 0.25 * double(p.off.silence_after_event_2s),
+              "S7 silence_ev2s_on<=0.25*off", "on=%llu off=%llu", (unsigned long long)p.on.silence_after_event_2s,
+              (unsigned long long)p.off.silence_after_event_2s);
   }
 
   // S5: other device periods and queue sizes.
-  {
+  for (uint32_t dev : {480u, 1024u}) {
     SimSetup s = base;
-    s.device_frames = 1024;
+    s.device_frames = dev;
     s.fps = 60;
-    PinS1("S5 dev1024 S1 60", s, false);
-    PinS2("S5 dev1024 S2", s, false);
+    PinS1(dev == 480 ? "S5 dev480 S1 60" : "S5 dev1024 S1 60", s, false);
+    PinS2(dev == 480 ? "S5 dev480 S2" : "S5 dev1024 S2", s, false);
   }
   {
     SimSetup s = base;
@@ -755,6 +812,48 @@ static void TestSimPins() {
     PinS1("S5 q4 S1 60", s, false);
     PinS2("S5 q4 S2", s, true);
   }
+}
+
+// The noise rule (Task 3 Step 5): with the switch on, rate noise of the measured size moves the ratio by
+// at most 0.005 at full speed. 60 fps, the pacer jitter (+-2 ms), four seeds, each from a full queue and
+// from the measured shallow full-speed depth (2 chunks, the joiner's p50); after the 5 s warm-up.
+static void TestSimNoise() {
+  for (uint64_t seed = 1; seed <= 4; ++seed) {
+    for (int32_t start : {-1, 2}) {
+      SimSetup s = MeasuredBase();
+      s.fps = 60;
+      s.seconds = 120;
+      s.jitter_ms = 2.0;
+      s.seed = seed;
+      s.start_depth = start;
+      char name[64];
+      std::snprintf(name, sizeof(name), "N pacer2 %s seed%llu", start < 0 ? "full" : "d2",
+                    (unsigned long long)seed);
+      const Pair p = RunPair(name, s);
+      char n[96];
+      // Precondition: the follower saw noise of the measured size (the window's rate left 1.0 both ways).
+      std::snprintf(n, sizeof(n), "%s rate noise present", name);
+      CHECK_PIN(p.on.rate_min_after_warmup < 0.9995f && p.on.rate_max_after_warmup > 1.005f, n,
+                "rate=%.5f..%.5f", double(p.on.rate_min_after_warmup), double(p.on.rate_max_after_warmup));
+      std::snprintf(n, sizeof(n), "%s ratio_min_after_warmup>=0.995", name);
+      CHECK_PIN(p.on.ratio_min_after_warmup >= 0.995f, n, "on=%.5f", double(p.on.ratio_min_after_warmup));
+    }
+  }
+  // Not pinned: the walk model, which reproduces the 0.989-1.019 spread including the session-end lines.
+  SimSetup w = MeasuredBase();
+  w.fps = 60;
+  w.seconds = 120;
+  w.jitter_ms = 1.0;
+  w.jitter_walk = true;
+  w.start_depth = 2;
+  const SimResult on = Simulate(kSpeedFollowDefaults, w);
+  w.follow = false;
+  const SimResult off = Simulate(kSpeedFollowDefaults, w);
+  std::printf("INFO noise walk1.0 d2 seed1 (not counted): on ratio_min_after_warmup=%.5f rate=%.5f..%.5f "
+              "blocked on=%.2f off=%.2f; off depth p5=%u p50=%u min=%u silence_warm=%llu\n",
+              double(on.ratio_min_after_warmup), double(on.rate_min_after_warmup),
+              double(on.rate_max_after_warmup), on.blocked_ms, off.blocked_ms, SimDepthPercentile(off, 0.05),
+              SimDepthPercentile(off, 0.5), off.depth_min, (unsigned long long)off.silence_after_warmup);
 }
 
 int main() {
@@ -783,7 +882,7 @@ int main() {
   TestStats();
   TestSimModel();
   TestSimPins();
-  std::printf("TUNED: %d of %d pins pass (not counted)\n", g_tuned_pass, g_tuned);
+  TestSimNoise();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

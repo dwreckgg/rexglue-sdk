@@ -2,8 +2,9 @@
 // output speed follower (rex/audio/output_speed.h). Used by output_speed_host_test.cpp.
 //
 // The model, in 48 kHz sample time:
-// - Start: the queue full (queue_frames chunks), the stream empty, the device's first callback and the
-//   game's first frame boundary both at t = 0 (at equal times the device goes first).
+// - Start: the queue full (queue_frames chunks; start_depth chunks when it is >= 0), the stream empty,
+//   the device's first callback and the game's first frame boundary both at t = 0 (at equal times the
+//   device goes first).
 // - Device: every device_frames of time it takes device_frames output frames; at ratio r that needs
 //   r * device_frames input frames. The stream keeps leftover input. Before converting, the callback
 //   pops whole 256-frame chunks while the stream holds less input than the request (SDL sizes the request
@@ -18,8 +19,17 @@
 //   boundary u it is granted (u+1)*800/256 - u*800/256 chunks and ProductionRate::OnGrant(n, t) is
 //   called; each chunk needs a free slot; while the queue is full the producer waits (blocked_ms) and the
 //   next boundary moves by the wait.
+// - Jitter (jitter_ms > 0): each boundary lands at its nominal time (the schedule above) plus a uniform
+//   draw in [-jitter_ms, +jitter_ms] (splitmix64 from `seed`); the offsets do not accumulate, so a late
+//   frame is followed by a short interval, as a frame pacer does. With jitter_walk the jittered time
+//   becomes the nominal one (the draws accumulate). A boundary never lands before the time it is
+//   scheduled at. jitter_ms = 0 is the unjittered schedule, bit for bit.
 // "After event" counts from the event's end (the step time, or the gap's end); for kNone, from t = 0.
-// The ratio statistics are taken at each real pop, from the ratio the follower returned there.
+// The ratio statistics are taken at each real pop, from the ratio the follower returned there (the
+// follower's own ratio: the applied ratio takes a subset of these values, later, so a lower bound on the
+// follower's ratio bounds the applied one too). max_step is the follower's largest step between pops;
+// max_applied_step is the largest change of the ratio the stream converts with, at one push (the audible
+// step: several pops can pass between two pushes).
 
 #pragma once
 
@@ -45,6 +55,14 @@ struct SimSetup {
   double fps_after = 0;
   double gap_s = 0;
   bool follow = true;
+  // Producer timing jitter (see the model above): 0 = none. jitter_walk: the draw moves the nominal
+  // schedule too (each interval is drawn, the offsets accumulate: the local production rate wanders
+  // while the long-run rate stays fps).
+  double jitter_ms = 0;
+  bool jitter_walk = false;
+  uint64_t seed = 1;
+  // Chunks in the queue at the start; -1 = full (queue_frames).
+  int32_t start_depth = -1;
 };
 
 struct SimResult {
@@ -63,7 +81,28 @@ struct SimResult {
   // Chunks the producer pushed, and the queue depth at the end (for the conservation check).
   uint64_t pushed;
   uint32_t depth_end;
+  // Added for Task 3 Step 5:
+  // The largest change of the applied (stream) ratio at one push: the audible step.
+  float max_applied_step;
+  // Depth after each pop (real and silence) from the warm-up on, bin min(depth, 64).
+  uint64_t depth_hist[65];
+  // The production rate the follower was given, lowest and highest from the warm-up on (follow only;
+  // 0 when the follower never ran after the warm-up).
+  float rate_min_after_warmup, rate_max_after_warmup;
 };
+
+// The depth at or below which `fraction` of the counted pops lie (depth_hist); 0 if none counted.
+inline uint32_t SimDepthPercentile(const SimResult& r, double fraction) {
+  uint64_t total = 0;
+  for (uint64_t c : r.depth_hist) total += c;
+  if (total == 0) return 0;
+  uint64_t seen = 0;
+  for (uint32_t d = 0; d < 65; ++d) {
+    seen += r.depth_hist[d];
+    if (double(seen) >= fraction * double(total)) return d;
+  }
+  return 64;
+}
 
 inline SimResult Simulate(const SpeedFollowParams& params, const SimSetup& s) {
   constexpr double kHz = 48000.0;
@@ -84,8 +123,9 @@ inline SimResult Simulate(const SpeedFollowParams& params, const SimSetup& s) {
   r.ratio_min_after_event = 1.0f;
   r.ratio_max = 0.0f;
   r.depth_min = std::numeric_limits<uint32_t>::max();
+  r.rate_min_after_warmup = std::numeric_limits<float>::max();
 
-  uint32_t queue = q_size;
+  uint32_t queue = s.start_depth < 0 ? q_size : std::min<uint32_t>(uint32_t(s.start_depth), q_size);
   double stream_in = 0.0;      // input frames the stream holds
   float stream_ratio = 1.0f;   // the ratio the stream converts with
   float pending_ratio = 1.0f;  // the follower's latest ratio, applied at the next push
@@ -131,14 +171,37 @@ inline SimResult Simulate(const SpeedFollowParams& params, const SimSetup& s) {
       ++queue;
       --remaining;
       ++r.pushed;
-      stream_ratio = pending_ratio;  // R-A: the ratio is applied on the submit path
+      // R-A: the ratio is applied on the submit path.
+      r.max_applied_step = std::max(r.max_applied_step, std::fabs(pending_ratio - stream_ratio));
+      stream_ratio = pending_ratio;
     }
   };
 
-  auto next_boundary = [&](double from, double wait) {
-    const double fps_now = (s.event == SimEvent::kStep && from >= ev_start) ? s.fps_after : s.fps;
-    double next = from + kHz / fps_now + wait;
+  // splitmix64: a uniform draw in [-1, 1) for the producer jitter.
+  uint64_t rng = s.seed;
+  auto draw = [&]() {
+    uint64_t z = (rng += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return double(z >> 11) * (2.0 / 9007199254740992.0) - 1.0;
+  };
+  const double jitter = s.jitter_ms * 48.0;  // in 48 kHz samples
+  double t_nom = 0.0;                        // the current boundary's nominal (unjittered) time
+
+  // The boundary after the current one (nominal time t_nom), given the producer's wait at the current
+  // one; `now` is the time the call is made at (the next boundary is never before it).
+  auto next_boundary = [&](double wait, double now) {
+    const double fps_now = (s.event == SimEvent::kStep && t_nom >= ev_start) ? s.fps_after : s.fps;
+    double next = t_nom + kHz / fps_now + wait;
     if (s.event == SimEvent::kGap && next >= ev_start && next < ev_end) next = ev_end;
+    t_nom = next;
+    if (jitter > 0.0) {
+      next += jitter * draw();
+      if (s.event == SimEvent::kGap && next >= ev_start && next < ev_end) next = ev_end;
+      next = std::max(next, now);
+      if (s.jitter_walk) t_nom = next;
+    }
     return next;
   };
 
@@ -155,14 +218,20 @@ inline SimResult Simulate(const SpeedFollowParams& params, const SimSetup& s) {
         --queue;
         float out = 1.0f;
         if (s.follow) {
-          out = follower.OnPop(queue, rate.Rate());
+          const float produced = rate.Rate();
+          out = follower.OnPop(queue, produced);
           pending_ratio = out;
+          if (t >= warm) {
+            r.rate_min_after_warmup = std::min(r.rate_min_after_warmup, produced);
+            r.rate_max_after_warmup = std::max(r.rate_max_after_warmup, produced);
+          }
         }
         record(t, out);
       }
       if (t >= warm) {
         r.depth_min = std::min(r.depth_min, queue);
         r.depth_max = std::max(r.depth_max, queue);
+        ++r.depth_hist[std::min<uint32_t>(queue, 64)];
       }
     }
     const double need_after = double(stream_ratio) * period;
@@ -186,7 +255,7 @@ inline SimResult Simulate(const SpeedFollowParams& params, const SimSetup& s) {
         if (remaining == 0) {
           const double wait = t - block_start;
           blocked += wait;
-          t_frame = next_boundary(block_start, wait);
+          t_frame = next_boundary(wait, t);
         }
       }
     } else {
@@ -199,7 +268,7 @@ inline SimResult Simulate(const SpeedFollowParams& params, const SimSetup& s) {
       if (remaining > 0) {
         block_start = t;
       } else {
-        t_frame = next_boundary(t, 0.0);
+        t_frame = next_boundary(0.0, t);
       }
     }
   }
@@ -211,6 +280,7 @@ inline SimResult Simulate(const SpeedFollowParams& params, const SimSetup& s) {
   r.s_below_0995_after_event = below_0995 ? -1.0 : (rec_0995 - ev_end) / kHz;
   r.s_to_098_after_event = below_098 ? -1.0 : (rec_098 - ev_end) / kHz;
   if (r.depth_min == std::numeric_limits<uint32_t>::max()) r.depth_min = 0;
+  if (r.rate_min_after_warmup == std::numeric_limits<float>::max()) r.rate_min_after_warmup = 0.0f;
   r.depth_end = queue;
   return r;
 }

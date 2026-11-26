@@ -40,8 +40,11 @@ struct SpeedFollowParams {
   uint32_t rate_window;
 };
 
-// Placeholders until the tuning task measures them; floor is fixed by the design.
-inline constexpr SpeedFollowParams kSpeedFollowDefaults = {0.5f, 0.005f, 0.05f, 0.002f, 0.002f, 0.5f, 32};
+// From the full-speed measurement (187.5 chunks a second, queue 8, full-speed rate noise) and a simulator
+// sweep over the host test's pins (Task 3 Step 5, ledger A24): target 2.75 of 8 chunks, 0.012 per chunk of
+// depth error, a slow depth average (0.03), slew 0.002 down / 0.012 up per pop, a 24-grant (0.4 s) rate
+// window. floor is fixed by the design.
+inline constexpr SpeedFollowParams kSpeedFollowDefaults = {0.34375f, 0.012f, 0.03f, 0.002f, 0.012f, 0.5f, 24};
 static_assert(kSpeedFollowDefaults.rate_window > 0 && kSpeedFollowDefaults.rate_window % 8 == 0);
 
 // The game's sound production rate, from the grants the audio lockstep hands out at each frame boundary.
