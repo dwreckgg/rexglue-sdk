@@ -35,6 +35,25 @@ class SharedMemory {
   void SetSystemPageBlocksValidWithGpuDataWritten();
   void InvalidateAllPages();
 
+  // TEMP DIAGNOSTIC (N2 probe): CPU writes that land inside the frame-end
+  // valid-flag refresh (which now holds the global lock, so both counters
+  // should stay 0). Counted since the last TakeRefreshProbe: window_hits =
+  // invalidation callbacks that saw the refresh window open, lost = stored
+  // pages left valid in the new active buffer although cleared in the
+  // GPU-written flags, stretches = refreshes that waited
+  // gpu_refresh_stretch_ms between their copy and the exchange, lock_us_max =
+  // the longest time one refresh held the global lock (from right after its
+  // Acquire to its end, the stretch's measured duration subtracted; the
+  // Acquire's own wait is not in it), in microseconds.
+  struct RefreshProbe {
+    uint64_t window_hits;
+    uint64_t lost;
+    uint64_t stretches;
+    double lock_us_max;
+  };
+  // Returns the counters and zeroes them.
+  RefreshProbe TakeRefreshProbe();
+
   typedef void (*GlobalWatchCallback)(const std::unique_lock<std::recursive_mutex>& global_lock,
                                       void* context, uint32_t address_first, uint32_t address_last,
                                       bool invalidated_by_gpu);
@@ -76,9 +95,27 @@ class SharedMemory {
 
   // Checks if the range has been updated, uploads new data if needed and
   // ensures the host GPU memory backing the range are resident. Returns true if
-  // the range has been fully updated and is usable.
-  bool RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count);
-  bool RequestRange(uint32_t start, uint32_t length);
+  // the range has been fully updated and is usable. uploaded_pages (optional):
+  // the number of pages handed to UploadRanges by this call (0 when every page
+  // was valid already, and on every early return).
+  bool RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count,
+                     uint32_t* uploaded_pages = nullptr);
+  bool RequestRange(uint32_t start, uint32_t length, uint32_t* uploaded_pages = nullptr);
+
+  // Submit snapshot (submit_snapshot.h, gpu_submit_snapshot): the GPU thread's
+  // frame boundary, at each swap packet (CommandProcessor::
+  // OnSubmitSnapshotFrameBoundary). swap_ordinal = the packet's VdSwap ordinal
+  // (0: none); on = gpu_submit_snapshot read now (the latch for the frame).
+  // Holds the global lock through the whole call (the pages kept from the last
+  // frame that are not GPU-written are invalidated through
+  // MemoryInvalidationCallback, the GPU-written bans read
+  // system_page_flags_valid_and_gpu_written_); returns before the lock when
+  // `on` is off and the latch is off already. GPU thread only.
+  void SubmitSnapshotFrameBoundary(uint32_t swap_ordinal, bool on);
+  // Submit snapshot at a cache clear (after ClearCache, GPU thread):
+  // invalidates every page of a learned range (a superset of the pages kept
+  // this frame) that is not GPU-written, then State::Reset.
+  void ResetSubmitSnapshot();
 
   // Marks the range and, if not exact_range, potentially its surroundings
   // (to up to the first GPU-written page, as an access violation exception
@@ -95,6 +132,32 @@ class SharedMemory {
   // the pages they touch, the CPU data is properly loaded to the unmodified
   // regions in those pages.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
+
+  // Uploads in one batch, and marks valid, the pages draws read two frames
+  // (swaps) ago that are invalid at this point, rather than draw by draw: the
+  // game's per-frame data (dynamic meshes, double-buffered) is written ahead
+  // of the frame drawing it, and fetched draw by draw it cost a copy and a
+  // barrier pair each. Two frames ago, not the last one: a double buffer's
+  // half the last frame read is already being rewritten for the frame after
+  // next. Pages holding GPU-written data are valid, so never uploaded. Which
+  // pages are invalid depends on clear_memory_page_state:
+  // - On (the default): the frame-end refresh that runs right before this
+  //   (SetSystemPageBlocksValidWithGpuDataWritten) resets the pages the GPU
+  //   did not write to invalid, in the blocks it copies. So this re-uploads
+  //   every page of the set that the refresh reset, whether the CPU wrote it
+  //   again or not, and marks it valid again. From this upload until the draw
+  //   that reads the page, a CPU write to it is caught only by the write
+  //   watch; without the prefetch, the draw would re-read the page from CPU
+  //   memory.
+  // - Off: only the pages the write watch invalidated, the ones the CPU has
+  //   written again since; a write after this upload is caught by the watch,
+  //   as on demand.
+  // Call at the end of a frame, in an open submission, before the next
+  // frame's first command. Returns the number of pages uploaded. Ported from
+  // lmaogoodcodenotreally/rexglue-sdk@59e13bba (gpu_upload_prefetch, off by
+  // default here).
+  bool UploadPrefetchEnabled() const;
+  uint32_t PrefetchFrameUploads();
 
  protected:
   SharedMemory(memory::Memory& memory);
@@ -140,6 +203,16 @@ class SharedMemory {
   // overall bounds of pages to be uploaded.
   virtual bool UploadRanges(
       const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) = 0;
+
+  // Submit snapshot: dest holds guest bytes [start_bytes, start_bytes +
+  // size_bytes) just copied from guest memory (`live`, the memcpy's source)
+  // into an upload buffer; overwrites the bytes of learned ranges with the
+  // current frame's VdSwap copy (a no-op unless the frame is latched on and has
+  // a copy). dest is only written (an upload mapping is write-combined or
+  // uncached); the copy is compared with live. Call in UploadRanges right after
+  // each memcpy, without the global lock held. GPU thread only.
+  void SpliceSubmitSnapshot(uint32_t start_bytes, uint32_t size_bytes, uint8_t* dest,
+                            const uint8_t* live);
 
   const std::vector<std::pair<uint32_t, uint32_t>>& trace_download_ranges() {
     return trace_download_ranges_;
@@ -194,12 +267,58 @@ class SharedMemory {
   std::vector<uint64_t> valid_buffer_b_;
   std::atomic<uint64_t*> active_valid_flags_{nullptr};
   std::atomic<uint64_t*> staging_valid_flags_{nullptr};
+  // Pages requested (read by the GPU) this frame, the frame before, and the
+  // one before that. Requests, not uploads: pages the prefetch uploaded but
+  // nothing read must drop out. Used by the GPU command thread only.
+  std::vector<uint64_t> upload_history_[3];
+  std::vector<std::pair<uint32_t, uint32_t>> prefetch_ranges_;  // pages
+  void NoteRequested(uint32_t start, uint32_t length);          // bytes
+  // Submit snapshot (GPU thread): the frames latched on since start (the stats
+  // line every 3600 of them), and the prefetch's ranges minus learned pages.
+  uint64_t submit_snapshot_frames_on_ = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> submit_snapshot_scratch_;  // pages
+  // Call with the global lock held: any page of [start, start + length) holds
+  // GPU-written data (system_page_flags_valid_and_gpu_written_).
+  bool AnyPageGpuWritten(uint32_t start, uint32_t length) const;
+  // Invalidates (as a CPU write, exact) only the pages of [start, start +
+  // length) whose GPU-written bit is clear; a GPU-written page keeps its data
+  // (review M2: invalidating would lose the GPU's data on every frame) and is
+  // counted (State::NoteKeptGpuWritten). The bit is per page, so a partial GPU
+  // write leaves the rest of a skipped page holding the copy until the guest's
+  // next write trips its watch (review N1); the range is banned only on a
+  // latched-on boundary, not on the one that latches off and not in
+  // ResetSubmitSnapshot. Takes the global lock (recursive; both callers hold it).
+  void InvalidateSubmitSnapshotPages(uint32_t start, uint32_t length);
+  static void SubmitSnapshotInvalidateThunk(void* context, uint32_t start_bytes,
+                                            uint32_t length_bytes);
+  static bool SubmitSnapshotGpuWrittenThunk(void* context, uint32_t address, uint32_t size);
   // Subset of valid pages containing data written by the GPU.
   std::vector<uint64_t> system_page_flags_valid_and_gpu_written_;
   // Dirty state tracking for frame-end page-state refresh.
   std::atomic<bool> gpu_written_data_dirty_{false};
   std::atomic<uint32_t> dirty_blocks_{0};
   uint32_t num_system_page_flags_ = 0;
+
+  // TEMP DIAGNOSTIC (N2 probe). refresh_in_window_ is odd while the frame-end
+  // refresh is between the start of its copy and its last flag store (the
+  // refresh adds 1 when it opens and 1 when it closes), so an invalidation
+  // callback that reads it before and after its clears also sees a window it
+  // straddled. The callback (under the global lock) stores the first page it
+  // was asked to invalidate into refresh_pages_ (kNoRefreshPage = not stored
+  // yet); the refresh walks them after it closes the window, still under the
+  // global lock it now holds for its whole body.
+  static constexpr uint32_t kRefreshProbePages = 64;
+  static constexpr uint32_t kNoRefreshPage = UINT32_MAX;
+  std::atomic<uint32_t> refresh_in_window_{0};
+  std::atomic<uint32_t> refresh_page_count_{0};
+  std::atomic<uint32_t> refresh_pages_[kRefreshProbePages] = {};
+  std::atomic<uint64_t> refresh_window_hits_{0};
+  std::atomic<uint64_t> refresh_lost_{0};
+  std::atomic<uint64_t> refresh_stretches_{0};
+  // TEMP DIAGNOSTIC: the longest global-lock hold of one refresh since the last
+  // TakeRefreshProbe, in Clock::QueryHostTickCount ticks (stretch excluded).
+  std::atomic<uint64_t> refresh_lock_ticks_max_{0};
+  void NoteRefreshLockHold(uint64_t ticks);
 
   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
       void* context_ptr, uint32_t physical_address_start, uint32_t length, bool exact_range);

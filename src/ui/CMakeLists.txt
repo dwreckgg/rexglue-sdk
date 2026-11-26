@@ -62,10 +62,14 @@ if(WIN32)
         windowed_app_context_win.cpp
     )
 else()
+    # The window is SDL's (window_sdl.cpp, windowed_app_context_sdl.cpp, with
+    # sdl_virtual_key.cpp); Windows keeps its own window above and does not
+    # compile these.
     set(REXUI_PLATFORM_SOURCES
         surface_gnulinux.cpp
-        window_gtk.cpp
-        windowed_app_context_gtk.cpp
+        sdl_virtual_key.cpp
+        window_sdl.cpp
+        windowed_app_context_sdl.cpp
     )
 endif()
 
@@ -100,6 +104,13 @@ target_link_libraries(rexui PUBLIC
     renderdoc
     imgui::imgui
 )
+# The SDL window (non-Windows only, see REXUI_PLATFORM_SOURCES) needs SDL3.
+if(NOT WIN32)
+    target_link_libraries(rexui PUBLIC
+        SDL3::SDL3
+    )
+endif()
+target_link_libraries(rexui PRIVATE utf8cpp)
 
 if(REXGLUE_FIDELITYFX_SOURCE_DIR AND EXISTS "${REXGLUE_FIDELITYFX_SOURCE_DIR}/sdk/include")
     target_include_directories(rexui PRIVATE
@@ -138,16 +149,18 @@ if(WIN32)
     )
 else()
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+    # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
+    # Linux build.
+    pkg_check_modules(WAYLAND REQUIRED wayland-client)
 
-    target_include_directories(rexui PRIVATE
-        ${GTK3_INCLUDE_DIRS}
+    target_include_directories(rexui PUBLIC
         ${X11_XCB_INCLUDE_DIRS}
+        ${WAYLAND_INCLUDE_DIRS}
     )
     target_link_libraries(rexui PUBLIC
-        ${GTK3_LIBRARIES}
         ${X11_XCB_LIBRARIES}
+        ${WAYLAND_LIBRARIES}
     )
 endif()
 

@@ -4,6 +4,8 @@
 add_library(rexinput OBJECT
     input_system.cpp
     pad_remap.cpp
+    pad_refresher.cpp
+    pad_vibration.cpp
     mnk/mnk_input_driver.cpp
     nop/nop_input_driver.cpp
 )
@@ -14,9 +16,9 @@ target_include_directories(rexinput PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(WIN32)
-    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp xinput/xinput_input_driver.cpp)
+    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp sdl/sdl_pad_trace.cpp xinput/xinput_input_driver.cpp)
 else()
-    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp)
+    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp sdl/sdl_pad_trace.cpp)
 endif()
 
 target_link_libraries(rexinput PUBLIC rexcore rexui SDL3::SDL3)

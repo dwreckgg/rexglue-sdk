@@ -21,11 +21,13 @@
 #include <rex/pace_stats.h>
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
+#include <rex/graphics/d3d12/blend_factor_select.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/submit_snapshot.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 #include <rex/kernel/xboxkrnl/video.h>
@@ -36,6 +38,10 @@
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(d3d12_constant_alpha_blend_factor, true, "GPU/D3D12",
+                    "Constant alpha blending (Xenos factors 14 and 15) uses the blend constant's alpha for the "
+                    "colour channels, as the console does. false = draw as 0.3.7 did (the constant's RGB).");
 
 REXCVAR_DEFINE_BOOL(d3d12_readback_memexport, false, "GPU/D3D12",
                     "Read data written by memory export in shaders on the CPU")
@@ -48,6 +54,8 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_resolve, false, "GPU/D3D12",
 REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
                     "Submit command list when PM4 primary buffer ends")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DECLARE(bool, gpu_submit_snapshot);  // src/graphics/shared_memory.cpp
 
 namespace rex::graphics::d3d12 {
 
@@ -1655,6 +1663,23 @@ bool D3D12CommandProcessor::SetupContext() {
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  // Submit snapshot: the teardown stats line (on the GPU thread, which StatsLine requires), then the learned state
+  // goes (the shared memory is destroyed below, so there is no page to invalidate; a later SetupContext starts with
+  // every page invalid and an empty list).
+  REXGPU_INFO("{}", submit_snapshot::Global().StatsLine());
+  submit_snapshot::Global().Reset();
+  // TEMP DIAGNOSTIC (d3d12_gpu_timing): the last window, then its resources.
+  GpuTimingHarvest(true);
+  gpu_timing_failed_ = true;  // no new timestamp resources past this point
+  gpu_timing_slot_ = nullptr;
+  gpu_timing_slots_.clear();
+  gpu_timing_mapping_ = nullptr;
+  gpu_timing_readback_.Reset();
+  gpu_timing_heap_.Reset();
+  if (gpu_timing_gpu_thread_) {
+    CloseHandle(gpu_timing_gpu_thread_);
+    gpu_timing_gpu_thread_ = nullptr;
+  }
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -1922,6 +1947,7 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
   pace_stats::Mark(pace_stats::kSwap);
+  ++gpu_timing_frames_;  // TEMP DIAGNOSTIC (d3d12_gpu_timing)
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
@@ -2016,6 +2042,7 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
       guest_output_width, guest_output_height, display_width, display_height,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
        guest_output_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+        GpuZoneScope gpu_zone(*this, GpuZone::kSwap);  // TEMP DIAGNOSTIC
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
 
@@ -2284,6 +2311,30 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   return refreshed;
 }
 
+void D3D12CommandProcessor::PrefetchFrameUploads() {
+  // Ported from lmaogoodcodenotreally/rexglue-sdk@59e13bba; opens the next
+  // frame's submission only when the prefetch is on.
+  if (shared_memory_ && shared_memory_->UploadPrefetchEnabled() && BeginSubmission(true)) {
+    gpu_timing_prefetch_pages_ += shared_memory_->PrefetchFrameUploads();
+  }
+}
+
+void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(uint32_t swap_ordinal) {
+  if (!shared_memory_) {
+    return;
+  }
+  submit_snapshot::State& snapshot = submit_snapshot::Global();
+  const bool was_on = snapshot.gpu_on();
+  shared_memory_->SubmitSnapshotFrameBoundary(swap_ordinal, REXCVAR_GET(gpu_submit_snapshot));
+  if (snapshot.gpu_on() || was_on) {
+    // Spec section 3 (vertex-slot cache): each slot's first draw of the frame goes through RequestRange, so no
+    // slot keeps drawing an earlier frame's copy (IssueSwap clears only the in-sync bits). Also on the boundary
+    // that latches off (review M3): a slot whose last request was a kept range would otherwise keep drawing that
+    // copy, its invalidated page never requested, until the slot's address changes.
+    InvalidateAllVertexBufferResidency();
+  }
+}
+
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
   if (REXCVAR_GET(d3d12_submit_on_primary_buffer_end) && submission_open_ &&
       CanEndSubmissionImmediately()) {
@@ -2359,6 +2410,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     return false;
   }
 
+  SetGpuZone(GpuZone::kSetup);  // TEMP DIAGNOSTIC
   // Process primitives.
   PrimitiveProcessor::ProcessingResult primitive_processing_result;
   if (!primitive_processor_->Process(primitive_processing_result)) {
@@ -2392,9 +2444,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
-  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
-    return false;
+  {
+    GpuZoneScope gpu_zone(*this, GpuZone::kRenderTargets);  // TEMP DIAGNOSTIC
+    if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                      normalized_color_mask, *vertex_shader)) {
+      return false;
+    }
   }
 
   // Create the pipeline (for this, need the actually used render target formats
@@ -2437,7 +2492,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
-  texture_cache_->RequestTextures(used_texture_mask);
+  {
+    GpuZoneScope gpu_zone(*this, GpuZone::kTextures);  // TEMP DIAGNOSTIC
+    texture_cache_->RequestTextures(used_texture_mask);
+  }
 
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.
@@ -2490,7 +2548,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   scissor.extent[1] *= draw_resolution_scale_y;
 
   // Update viewport, scissor, blend factor and stencil reference.
-  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
+  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control,
+                           normalized_color_mask, bound_depth_and_color_render_target_bits);
 
   // Update system constants before uploading them.
   // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
@@ -2541,12 +2600,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
         continue;
       }
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+      // Submit snapshot: the uploaded page count only latched on (review M1: no page sum when off).
+      submit_snapshot::State& snapshot = submit_snapshot::Global();
+      uint32_t uploaded_pages = 0;
+      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2,
+                                        snapshot.gpu_on() ? &uploaded_pages : nullptr)) {
         REXGPU_ERROR(
             "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
             "shared memory",
             vfetch_constant.address << 2, vfetch_constant.size << 2);
         return false;
+      }
+      // Submit snapshot: learn the ranges a later pass (bin select) of the frame re-uploads.
+      if (snapshot.gpu_on()) {
+        snapshot.GpuNoteRequest(vfetch_constant.address << 2, vfetch_constant.size << 2, bin_select_,
+                                uploaded_pages);
       }
       state.address = vfetch_constant.address;
       state.size = vfetch_constant.size;
@@ -2655,6 +2723,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     } else {
       shared_memory_->UseForReading();
     }
+    SetGpuZone(GpuZone::kDraw);  // TEMP DIAGNOSTIC
     SubmitBarriers();
     PROFILE_DRAW_CALL();
     PROFILE_VERTICES(primitive_processing_result.host_draw_vertex_count);
@@ -2714,6 +2783,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     } else {
       shared_memory_->UseForReading();
     }
+    SetGpuZone(GpuZone::kDraw);  // TEMP DIAGNOSTIC
     SubmitBarriers();
     PROFILE_DRAW_CALL();
     PROFILE_VERTICES(primitive_processing_result.host_draw_vertex_count);
@@ -2924,6 +2994,7 @@ bool D3D12CommandProcessor::IssueCopy() {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+  GpuZoneScope gpu_zone(*this, GpuZone::kResolves);  // TEMP DIAGNOSTIC
   if (!BeginSubmission(true)) {
     return false;
   }
@@ -3352,6 +3423,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // end of the submission (when async pipeline creation requests are
     // fulfilled).
     deferred_command_list_.Reset();
+    GpuTimingBeginSubmission();  // TEMP DIAGNOSTIC
 
     // Reset cached state of the command list.
     ff_viewport_update_needed_ = true;
@@ -3471,6 +3543,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     // Submit barriers now because resources with the queued barriers may be
     // destroyed between frames.
     SubmitBarriers();
+    GpuTimingEndSubmission();  // TEMP DIAGNOSTIC
 
     ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
 
@@ -3556,6 +3629,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       render_target_cache_->ClearCache();
 
       shared_memory_->ClearCache();
+      // Submit snapshot: after the pages are cleared (B1); the learned pages are invalidated, then State::Reset.
+      shared_memory_->ResetSubmitSnapshot();
     }
   }
 
@@ -3588,7 +3663,8 @@ void D3D12CommandProcessor::ClearCommandAllocatorCache() {
 
 void D3D12CommandProcessor::UpdateFixedFunctionState(
     const draw_util::ViewportInfo& viewport_info, const draw_util::Scissor& scissor,
-    bool primitive_polygonal, reg::RB_DEPTHCONTROL normalized_depth_control) {
+    bool primitive_polygonal, reg::RB_DEPTHCONTROL normalized_depth_control,
+    uint32_t normalized_color_mask, uint32_t bound_depth_and_color_render_target_bits) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -3614,15 +3690,49 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   if (render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
     const RegisterFile& regs = *register_file_;
 
-    // Blend factor.
-    float blend_factor[] = {
+    // Blend factor. Xenos constant alpha (factors 14 and 15) maps to D3D12_BLEND_BLEND_FACTOR, which reads the
+    // factor per channel, so a draw blending with constant alpha (and no constant colour) gets (A, A, A, A)
+    // (blend_factor_select.h; issue #23).
+    const float blend_constant[] = {
         regs.Get<float>(XE_GPU_REG_RB_BLEND_RED),
         regs.Get<float>(XE_GPU_REG_RB_BLEND_GREEN),
         regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE),
         regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA),
     };
+    reg::RB_BLENDCONTROL blend_controls[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+      blend_controls[i] = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    }
+    const bool constant_alpha_blend_factor = REXCVAR_GET(d3d12_constant_alpha_blend_factor);
+    // Logged at the first host-path draw and again whenever the value changes: the cvar is hot-reloadable and the F4
+    // settings overlay can set it at any moment, so the log states the value in force (-1 = not logged yet).
+    static std::atomic<int> s_constant_alpha_blend_factor_logged{-1};
+    const int constant_alpha_blend_factor_now = constant_alpha_blend_factor ? 1 : 0;
+    if (s_constant_alpha_blend_factor_logged.load(std::memory_order_relaxed) != constant_alpha_blend_factor_now &&
+        s_constant_alpha_blend_factor_logged.exchange(constant_alpha_blend_factor_now) !=
+            constant_alpha_blend_factor_now) {
+      REXGPU_INFO("D3D12: constant alpha blend factor {} (d3d12_constant_alpha_blend_factor)",
+                  constant_alpha_blend_factor ? "true" : "false");
+    }
+    float blend_factor[4];
+    HostBlendFactorChoice blend_factor_choice = SelectHostBlendFactor(
+        blend_controls,
+        HostBlendColorRtMask(normalized_color_mask, bound_depth_and_color_render_target_bits),
+        constant_alpha_blend_factor, blend_constant, blend_factor);
+    if (blend_factor_choice == HostBlendFactorChoice::kMixed) {
+      static std::atomic<bool> s_mixed_blend_factors_logged{false};
+      if (!s_mixed_blend_factors_logged.load(std::memory_order_relaxed) &&
+          !s_mixed_blend_factors_logged.exchange(true)) {
+        REXGPU_WARN(
+            "D3D12: a draw mixes constant colour and constant alpha blend factors (RB_BLENDCONTROL0-3 = "
+            "{:08X} {:08X} {:08X} {:08X}); drawn with the constant's RGB as before (logged once)",
+            blend_controls[0].value, blend_controls[1].value, blend_controls[2].value,
+            blend_controls[3].value);
+      }
+    }
     // std::memcmp instead of != so in case of NaN, every draw won't be
-    // invalidating it.
+    // invalidating it. The cache holds the factor sent, not the registers, so an ordinary draw after a constant
+    // alpha draw with the same RB_BLEND_RED-ALPHA sends (R, G, B, A) again.
     ff_blend_factor_update_needed_ |=
         std::memcmp(ff_blend_factor_, blend_factor, sizeof(float) * 4) != 0;
     if (ff_blend_factor_update_needed_) {
