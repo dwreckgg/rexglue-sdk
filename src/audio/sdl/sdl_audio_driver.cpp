@@ -62,7 +62,9 @@ struct SpeedCounters {
 };
 SpeedCounters g_speed;
 
-// A ratio within 1e-4 of 1 is exactly 1: a full-speed match never engages SDL's resampler and counts in bin 51.
+// A ratio within 1e-4 of 1 is exactly 1 and counts in bin 51. SDL copies without resampling only at exactly 1:1 with a
+// zero resample offset: after the first dip below 1 the offset usually stays fractional, so the stream resamples at 1:1
+// for the rest of the stream (inaudible, not bit-exact).
 float SnapRatio(float r) {
   return std::fabs(1.0f - r) < 1e-4f ? 1.0f : r;
 }
@@ -207,7 +209,8 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
   // The speed follower's ratio (R-A): the device callback only computes it; it is applied here, after frames_mutex_ is
   // released (SDL_SetAudioStreamFrequencyRatio takes the stream lock, which the device thread holds while it takes
   // frames_mutex_). The callback sizes each request with the ratio read before it runs, so a change set inside the
-  // callback would leave that request short. Switch off: the callback stores 1.0, so the stream returns to 1.0 here.
+  // callback would leave that request short. Switch off: the callback stores 1.0, so the stream returns to 1.0 here
+  // (a ratio of 1; SDL may still resample at 1:1, see SnapRatio).
   const float want = SnapRatio(desired_ratio_.load(std::memory_order_relaxed));
   if (want != applied_ratio_ && sdl_stream_ && SDL_SetAudioStreamFrequencyRatio(sdl_stream_, want)) {
     applied_ratio_ = want;
@@ -216,6 +219,9 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 
 void SDLAudioDriver::Shutdown() {
   // The output speed follower's totals, BEFORE SDL_DestroyAudioStream: the close path can deadlock there and be killed.
+  // The Audio speed line below: only a full Runtime::Shutdown reaches this Shutdown; the game's watchdog close normally
+  // ends the process first (0 of 33 window logs have the line), so the game's "aspeed total:" line is the session's
+  // record.
   {
     uint64_t below_one = 0;
     int lowest = -1;
@@ -285,9 +291,10 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   };
   while (additional_amount > 0) {
     static uint32_t sdl_callback_count = 0;
-    // The output speed follower (audio_follow_speed), read per chunk (no restart). Off: today's output exactly (no
-    // ratio change, no fades). The ratio follows only in the audio lockstep (online, records, replays; R-B); the
-    // fades work offline too.
+    // The output speed follower (audio_follow_speed), read per chunk (no restart). Off: no ratio change, no fades;
+    // that is today's output exactly only while the ratio has never moved in this process (after a dip below 1 the
+    // stream keeps resampling at 1:1, see SnapRatio). The ratio follows only in the audio lockstep (online, records,
+    // replays; R-B); the fades work offline too.
     const bool on = REXCVAR_GET(audio_follow_speed);
     const bool follow = on && AudioLockstepOn();
     if (!on) {
