@@ -12,6 +12,7 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <atomic>
 #include <cstring>
 
 #include <rex/cvar.h>
@@ -24,6 +25,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
 #include <rex/system/xam/live_hooks.h>
+#include <rex/system/xam/session_handle.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xio.h>
 #include <rex/system/xthread.h>
@@ -682,16 +684,28 @@ u32 XamWriteGamerTile_entry(u32 arg1, u32 arg2, u32 arg3, u32 arg4, u32 arg5, u3
   return X_ERROR_SUCCESS;
 }
 
+// DOA4 real online M1, the session identity round (R298): a distinct handle per call (rex/system/xam/session_handle.h),
+// so a title's stand-in can tell its sessions apart by their objects. The index is process-wide, advanced by
+// NextSessionIndex (1..0x3FFF, never 0 or the legacy object's index) in a compare-exchange loop, as creates may come
+// from several guest threads.
+static std::atomic<uint32_t> g_session_index{0};
+
 u32 XamSessionCreateHandle_entry(mapped_u32 handle_ptr) {
-  *handle_ptr = 0xCAFEDEAD;
+  uint32_t prev = g_session_index.load(std::memory_order_relaxed);
+  uint32_t next = rex::system::xam::NextSessionIndex(prev);
+  while (!g_session_index.compare_exchange_weak(prev, next, std::memory_order_relaxed)) {
+    next = rex::system::xam::NextSessionIndex(prev);
+  }
+  *handle_ptr = rex::system::xam::SessionHandle(next);
   return X_ERROR_SUCCESS;
 }
 
 u32 XamSessionRefObjByHandle_entry(u32 handle, mapped_u32 obj_ptr) {
-  assert_true(handle == 0xCAFEDEAD);
   // TODO(PermaNull): Implement this properly,
-  // For the time being returning 0xDEADF00D will prevent crashing.
-  *obj_ptr = 0xDEADF00D;
+  // For the time being a dummy object will prevent crashing: since R298 one per handle (SessionObject: 0xDEAD0001 |
+  // (n << 2), odd, never a real object; ObDereferenceObject skips it), and the old 0xDEADF00D for a handle not made
+  // by XamSessionCreateHandle.
+  *obj_ptr = rex::system::xam::SessionObject(handle);
   return X_ERROR_SUCCESS;
 }
 
