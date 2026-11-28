@@ -300,6 +300,54 @@ static void TestFinishGuestState() {
   }
 }
 
+// One step of the test-only log line's edge rule, as GetState drives it: `last` carries over.
+static bool Step(uint32_t user, uint16_t bits, uint16_t guest, uint32_t* last) {
+  const TestLogEdge e = NextTestLogEdge(user, bits, guest, *last);
+  if (!e.log) {
+    CHECK(e.next == *last);  // no line, no state change
+  }
+  *last = e.next;
+  return e.log;
+}
+
+static void TestNextTestLogEdge() {
+  uint32_t last = 0;
+  // Bits never set: nothing logs and the state stays 0.
+  CHECK(!Step(0, 0, 0x0000, &last));
+  CHECK(!Step(0, 0, 0x1010, &last));
+  CHECK(last == 0);
+  // The first non-zero bits log, also when the guest sees 0 (Guide injected, then masked).
+  CHECK(Step(0, 0x0400, 0x0000, &last));
+  // The same pair again does not.
+  CHECK(!Step(0, 0x0400, 0x0000, &last));
+  CHECK(!Step(0, 0x0400, 0x0000, &last));
+  // A changed result (a driver adds A) logs; the same again does not.
+  CHECK(Step(0, 0x0400, 0x1000, &last));
+  CHECK(!Step(0, 0x0400, 0x1000, &last));
+  // Changed bits with the same result log (the pair decides, not the buttons alone); the second
+  // pair has the first one's halves swapped (an OR in place of the shift would call them equal).
+  CHECK(Step(0, 0x1000, 0x1010, &last));
+  CHECK(Step(0, 0x0010, 0x1010, &last));
+  // Users 1 and 3 never log and never move user 0's state, with bits set or not.
+  const uint32_t kept = last;
+  CHECK(!Step(1, 0x0400, 0x0000, &last));
+  CHECK(!Step(3, 0x2000, 0x2000, &last));
+  CHECK(!Step(1, 0, 0x0000, &last));
+  CHECK(last == kept);
+  // Bits back to 0 log once ...
+  CHECK(Step(0, 0, 0x0000, &last));
+  CHECK(last == 0);
+  // ... then 0 again does not, whatever the guest buttons.
+  CHECK(!Step(0, 0, 0x0000, &last));
+  CHECK(!Step(0, 0, 0x0020, &last));
+  // Bits set again log again.
+  CHECK(Step(0, 0x0400, 0x0000, &last));
+  // User 1 with bits set on a fresh state: never, the very first call included.
+  uint32_t fresh = 0;
+  CHECK(!Step(1, 0x0400, 0x0000, &fresh));
+  CHECK(fresh == 0);
+}
+
 int main() {
   // Unbuffered, so a crash cannot swallow an earlier FAIL line.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -312,6 +360,7 @@ int main() {
   TestPassThrough();
   TestGuestButtonsDropOnlyGuide();
   TestFinishGuestState();
+  TestNextTestLogEdge();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

@@ -187,4 +187,16 @@ X_RESULT FinishGuestState(uint32_t user_index, bool driver_succeeded, bool any_c
   return X_ERROR_SUCCESS;
 }
 
+TestLogEdge NextTestLogEdge(uint32_t user_index, uint16_t test_bits, uint16_t guest_buttons,
+                            uint32_t last) {
+  if (user_index != 0) {
+    return {false, last};
+  }
+  if (test_bits == 0) {
+    return {last != 0, 0};
+  }
+  const uint32_t pair = (static_cast<uint32_t>(test_bits) << 16) | guest_buttons;
+  return {pair != last, pair};
+}
+
 }  // namespace rex::input

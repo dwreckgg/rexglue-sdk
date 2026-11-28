@@ -59,6 +59,9 @@ class InputSystem : public system::IInputSystem {
 
   // A test-only flag, read once per GetState call; no data hangs on it.
   std::atomic<uint16_t> test_buttons_{0};
+  // Test-only: the last pair GetState's "[input][TEST]" line logged for user 0, packed as
+  // NextTestLogEdge's `last` (pad_remap.h); 0 when none is active.
+  std::atomic<uint32_t> test_log_last_{0};
 };
 
 /// Create a default InputSystem with SDL + NOP drivers.

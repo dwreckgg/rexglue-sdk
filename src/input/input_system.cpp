@@ -141,6 +141,27 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   const uint16_t test_bits = test_buttons_.load(std::memory_order_relaxed);
   const X_RESULT result =
       FinishGuestState(user_index, !first_result, any_connected, test_bits, &merged);
+  // Test-only (the positive control that the test bits reach the guest): an edge-logged line for
+  // user 0 (NextTestLogEdge, pad_remap.h). Bits never set: one relaxed load, nothing logged.
+  // Callers for user 0 run on two threads (XamInputGetState's guest thread and the game's netplay
+  // pad read in its frame hook); the compare-exchange lets one caller log each edge, and a caller
+  // that loses it decides again against the pair the winner stored.
+  if (user_index == 0) {
+    uint32_t last = test_log_last_.load(std::memory_order_relaxed);
+    if (test_bits != 0 || last != 0) {
+      const uint16_t guest =
+          result == X_ERROR_SUCCESS ? static_cast<uint16_t>(merged.gamepad.buttons) : uint16_t{0};
+      TestLogEdge step = NextTestLogEdge(user_index, test_bits, guest, last);
+      while (step.log) {
+        if (test_log_last_.compare_exchange_weak(last, step.next, std::memory_order_relaxed)) {
+          REXLOG_INFO("[input][TEST] test bits 0x{:04X} -> guest buttons 0x{:04X}", test_bits,
+                      guest);
+          break;
+        }
+        step = NextTestLogEdge(user_index, test_bits, guest, last);
+      }
+    }
+  }
   if (result == X_ERROR_SUCCESS && out_state) {
     *out_state = merged;
   }

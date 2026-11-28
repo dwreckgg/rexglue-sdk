@@ -104,4 +104,22 @@ uint16_t GuestButtons(uint16_t buttons);
 X_RESULT FinishGuestState(uint32_t user_index, bool driver_succeeded, bool any_connected,
                           uint16_t test_bits, X_INPUT_STATE* state);
 
+// The edge rule of GetState's test-only log line
+// "[input][TEST] test bits 0x.... -> guest buttons 0x....": one step of it.
+// `last` is the last logged pair, packed (test_bits << 16) | guest_buttons, or 0
+// when no pair with bits set is logged (the start, and after the line for bits
+// going back to 0). `guest_buttons`: the buttons FinishGuestState left (0 when it
+// did not succeed).
+//  - user_index != 0: never logs; `next` = `last`.
+//  - test_bits != 0: logs when the pair differs from `last`; `next` = the pair.
+//  - test_bits == 0: logs once when `last` != 0 (the bits went back to 0);
+//    `next` = 0.
+// When `log` is false, `next` == `last`.
+struct TestLogEdge {
+  bool log;
+  uint32_t next;
+};
+TestLogEdge NextTestLogEdge(uint32_t user_index, uint16_t test_bits, uint16_t guest_buttons,
+                            uint32_t last);
+
 }  // namespace rex::input
