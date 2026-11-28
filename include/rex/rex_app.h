@@ -188,6 +188,8 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   ui::ImmediateDrawer* immediate_drawer() const { return immediate_drawer_.get(); }
   /// True while the SDK's own debug, console or settings overlay is open.
   bool HasSdkOverlayOpen() const { return debug_overlay_ || console_overlay_ || settings_overlay_; }
+  /// True while the SDK's console overlay is open (UI thread only, as the overlays are).
+  bool IsConsoleOpen() const { return console_overlay_ != nullptr; }
 
   const std::filesystem::path& game_data_root() const { return game_data_root_; }
   const std::filesystem::path& user_data_root() const { return user_data_root_; }

@@ -215,7 +215,11 @@ bool ProcessKeyEvent(KeyEvent& e) {
       continue;
     VirtualKey vk = ParseVirtualKey(entry.current_key);
     if (vk != VirtualKey::kNone && e.virtual_key() == vk) {
-      entry.callback();
+      // An auto-repeat (the key was already down) runs nothing but is still consumed, so a held
+      // bound key runs its bind once and never falls through to the guest as repeats.
+      if (!e.prev_state()) {
+        entry.callback();
+      }
       e.set_handled(true);
       return true;
     }

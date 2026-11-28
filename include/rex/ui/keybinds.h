@@ -75,7 +75,9 @@ void UnregisterBind(std::string_view name);
  *
  * Looks up each bind's current key from its CVAR, parses it, and compares
  * against the event's virtual key. If a match is found, the bind's callback
- * is invoked and the event is marked as handled.
+ * is invoked and the event is marked as handled. A held key runs its bind
+ * once: an auto-repeat (e.prev_state() true, the key was already down) of a
+ * bound key runs no callback but is still marked handled and consumed.
  *
  * @param e  The key event to process.
  * @return   True if a bind matched and the event was consumed.
