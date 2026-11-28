@@ -51,7 +51,7 @@ std::string Args(std::span<const uint32_t> args, uint32_t pointers) {
 bool Active() {
   const LiveHooks& h = live_hooks();
   return h.log || h.signin_state || h.xuid || h.name || h.privilege || h.xmsg || h.net || h.ui ||
-         h.address || h.after || h.xmsg_later || h.xmsg_cancel;
+         h.address || h.after || h.xmsg_later || h.xmsg_cancel || h.enumerate_later;
 }
 
 std::optional<uint32_t> Consult(Ask ask, std::string_view name, std::span<const uint32_t> args,
@@ -179,6 +179,24 @@ bool CancelLater(uint32_t overlapped) {
   if (taken)
     t_answered = true;  // the export's line ends "standin"
   return taken;
+}
+
+std::optional<uint32_t> LaterEnumerate(uint32_t handle, uint32_t buffer, uint32_t length,
+                                       uint32_t overlapped) {
+  // M1 B3, R314: the title claims an overlapped XamEnumerate (it has marked the overlapped pending
+  // itself) instead of the SDK's deferred completion with the page it had at the create.
+  const LiveHooks& h = live_hooks();
+  if (!h.enumerate_later)
+    return std::nullopt;
+  const std::optional<uint32_t> answer = h.enumerate_later(handle, buffer, length, overlapped);
+  if (answer) {
+    t_answered = true;  // the enclosing XamEnumerate export's line ends "standin" too
+    if (h.log) {
+      h.log(fmt::format("enumerate {:#x} @{:08X} {:#x} @{:08X} -> {:#x} standin", handle, buffer,
+                        length, overlapped, *answer));
+    }
+  }
+  return answer;
 }
 
 LiveAddress MapAddress(LiveRoute route, LiveEndpoint endpoint) {

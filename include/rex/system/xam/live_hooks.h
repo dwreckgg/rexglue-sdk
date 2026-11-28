@@ -77,6 +77,20 @@
  *   the title has dealt with it (a request it took with xmsg_later, now completed as cancelled);
  *   the export returns 0 at once, its line ending "standin", and waits on nothing. False: the SDK's
  *   own path, unchanged.
+ * - enumerate_later (M1 B3, R314): consulted by XamEnumerate when the guest gave an overlapped,
+ *   after the handle lookup has succeeded (a missing handle still returns X_ERROR_INVALID_HANDLE
+ *   first), with the handle, the buffer, its length and the overlapped (guest addresses). Unlike
+ *   xmsg_later, the SDK marks NOTHING before it asks: the title marks the overlapped pending itself,
+ *   under its own lock, before it takes the call, so a declined call is exactly the plain path and a
+ *   cancel can never fall between a mark and a take (plan check B4/m11). A value takes the call and
+ *   is logged at the call as "enumerate <handle> @<buffer> <length> @<overlapped> -> <value>
+ *   standin", the export's line ending "standin" too: X_ERROR_IO_PENDING (997) queues nothing and
+ *   leaves it for the title to complete later with KernelState::CompleteOverlappedEx from a thread
+ *   of its choosing; any other value v completes it now (CompleteOverlappedImmediateEx with v, the
+ *   extended error X_HRESULT_FROM_WIN32(v) and length 0). The export returns X_ERROR_IO_PENDING
+ *   either way, as it does for any request with an overlapped. No value: the SDK's own deferred
+ *   completion, unchanged. A synchronous XamEnumerate (items_returned, no overlapped) never asks
+ *   it; with the member empty XamEnumerate is the plain SDK's.
  * A hook that returns std::nullopt leaves the SDK's own behaviour in place. Hooks run on
  * whichever guest thread made the call; the title fills the table once, before any guest code
  * runs, and only reads happen afterwards.
@@ -131,6 +145,10 @@ struct LiveHooks {
                                         uint32_t buffer, uint32_t length)>
       xmsg_later;
   std::function<bool(uint32_t overlapped)> xmsg_cancel;
+  // Last member (M1 B3, R314): added at the end so every other member keeps its offset.
+  std::function<std::optional<uint32_t>(uint32_t handle, uint32_t buffer, uint32_t length,
+                                        uint32_t overlapped)>
+      enumerate_later;
 };
 
 // The one table (src/kernel/xam/live_hooks.cpp; the title reaches it through rexruntime's exports).
@@ -182,6 +200,10 @@ std::optional<uint32_t> LaterMessage(uint32_t app, uint32_t message, uint32_t ov
                                      uint32_t buffer, uint32_t length);
 // XMsgCancelIORequest: xmsg_cancel's answer (false when the member is empty).
 bool CancelLater(uint32_t overlapped);
+// XamEnumerate with an overlapped (M1 B3, R314): enumerate_later's value (logged as above), or
+// std::nullopt when the member is empty or does not take the call.
+std::optional<uint32_t> LaterEnumerate(uint32_t handle, uint32_t buffer, uint32_t length,
+                                       uint32_t overlapped);
 
 // bind, sendto, recvfrom: the address hook's answer for `endpoint` (kNoAnswer when the member is
 // empty). kUse makes this thread's next line end "standin", kDrop makes it end "dropped".
