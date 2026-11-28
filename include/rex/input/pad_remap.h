@@ -15,6 +15,7 @@
 #include <string_view>
 
 #include <rex/input/input.h>
+#include <rex/system/xtypes.h>
 
 namespace rex::input {
 
@@ -82,5 +83,25 @@ bool IsPadControlPressed(const X_INPUT_GAMEPAD& pad, PadControl control);
 // trigger target as 255 / 0; trigger to trigger copies the analog value.
 // Sticks and the buttons that are not remappable (Guide) pass through.
 X_INPUT_GAMEPAD ApplyPadRemap(const PadRemap& remap, const X_INPUT_GAMEPAD& raw);
+
+// The buttons the guest sees: `buttons` with the Guide bit (0x0400) cleared and
+// every other bit kept. The Guide button belongs to the port's menu; the raw
+// read (InputSystem::GetRawState) keeps it.
+uint16_t GuestButtons(uint16_t buttons);
+
+// The tail of InputSystem::GetState, after the drivers' states are merged into
+// `*state` (non-null). `driver_succeeded`: some driver returned
+// X_ERROR_SUCCESS; `any_connected`: some driver returned anything but
+// X_ERROR_DEVICE_NOT_CONNECTED; `test_bits`: InputSystem::SetTestButtons.
+//  1. test_bits != 0 and user_index == 0: if no driver succeeded, `*state` is
+//     zeroed first (every field, packet_number too); then the bits are ORed
+//     into the buttons and the call counts as a success. Other users never
+//     get the bits.
+//  2. No success: X_ERROR_EMPTY if any driver is connected, else
+//     X_ERROR_DEVICE_NOT_CONNECTED; `*state` is left as it was.
+//  3. Success: the buttons become GuestButtons(buttons); X_ERROR_SUCCESS.
+// With test_bits == 0 the result is what GetState returned before the mask.
+X_RESULT FinishGuestState(uint32_t user_index, bool driver_succeeded, bool any_connected,
+                          uint16_t test_bits, X_INPUT_STATE* state);
 
 }  // namespace rex::input

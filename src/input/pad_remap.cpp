@@ -167,4 +167,24 @@ X_INPUT_GAMEPAD ApplyPadRemap(const PadRemap& remap, const X_INPUT_GAMEPAD& raw)
   return out;
 }
 
+uint16_t GuestButtons(uint16_t buttons) {
+  return static_cast<uint16_t>(buttons & ~static_cast<uint16_t>(X_INPUT_GAMEPAD_GUIDE));
+}
+
+X_RESULT FinishGuestState(uint32_t user_index, bool driver_succeeded, bool any_connected,
+                          uint16_t test_bits, X_INPUT_STATE* state) {
+  if (test_bits != 0 && user_index == 0) {
+    if (!driver_succeeded) {
+      *state = X_INPUT_STATE{};
+    }
+    state->gamepad.buttons = static_cast<uint16_t>(state->gamepad.buttons) | test_bits;
+    driver_succeeded = true;
+  }
+  if (!driver_succeeded) {
+    return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  state->gamepad.buttons = GuestButtons(static_cast<uint16_t>(state->gamepad.buttons));
+  return X_ERROR_SUCCESS;
+}
+
 }  // namespace rex::input

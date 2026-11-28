@@ -10,6 +10,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -45,10 +47,18 @@ class InputSystem : public system::IInputSystem {
   // InputDriver::GetRawState of the first driver that has the controller.
   X_RESULT GetRawState(uint32_t user_index, X_INPUT_STATE* out_state);
 
+  // Test-only: buttons GetState ORs into user 0's state before the Guide mask
+  // (FinishGuestState, pad_remap.h); 0 turns it off. Set by the game's test
+  // switch only, never by a player path. GetRawState never sees them.
+  void SetTestButtons(uint16_t bits) { test_buttons_.store(bits, std::memory_order_relaxed); }
+
  private:
   rex::ui::Window* window_ = nullptr;
 
   std::vector<std::unique_ptr<InputDriver>> drivers_;
+
+  // A test-only flag, read once per GetState call; no data hangs on it.
+  std::atomic<uint16_t> test_buttons_{0};
 };
 
 /// Create a default InputSystem with SDL + NOP drivers.

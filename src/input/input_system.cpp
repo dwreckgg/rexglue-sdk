@@ -18,6 +18,7 @@
 #include <rex/input/input_system.h>
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
+#include <rex/input/pad_remap.h>
 #include <rex/input/pad_vibration.h>
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/input/xinput/xinput_input_driver.h>
@@ -136,14 +137,14 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
     }
   }
 
-  if (first_result) {
-    return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
-  }
-
-  if (out_state) {
+  // The guest never sees the Guide bit; user 0 also gets the test buttons (pad_remap.h).
+  const uint16_t test_bits = test_buttons_.load(std::memory_order_relaxed);
+  const X_RESULT result =
+      FinishGuestState(user_index, !first_result, any_connected, test_bits, &merged);
+  if (result == X_ERROR_SUCCESS && out_state) {
     *out_state = merged;
   }
-  return X_ERROR_SUCCESS;
+  return result;
 }
 
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {

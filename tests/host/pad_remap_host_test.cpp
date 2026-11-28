@@ -9,6 +9,7 @@
 #include <string>
 
 using namespace rex::input;
+using rex::X_RESULT;  // the X_ERROR_* macros name it unqualified (rex/system/xtypes.h:78-80)
 
 static int g_failures = 0;
 #define CHECK(cond)                                                    \
@@ -155,7 +156,153 @@ static void TestPassThrough() {
   CHECK(out.left_trigger == 40 && out.right_trigger == 50);
 }
 
+// GuestButtons: the guest never sees Guide (X_INPUT_GAMEPAD_GUIDE, include/rex/input/input.h:46).
+// Separating inputs: bit 0x0400 alone (identity keeps it) and bit 0x0800 alone (a mask on the
+// wrong bit drops it).
+static void TestGuestButtonsDropOnlyGuide() {
+  CHECK(X_INPUT_GAMEPAD_GUIDE == 0x0400);
+  for (unsigned i = 0; i < 16; ++i) {
+    const uint16_t bit = static_cast<uint16_t>(1u << i);
+    const uint16_t want = bit == 0x0400 ? 0 : bit;
+    const uint16_t got = GuestButtons(bit);
+    if (got != want) {
+      std::printf("FAIL %s:%d: GuestButtons(0x%04X) = 0x%04X, want 0x%04X\n", __FILE__, __LINE__,
+                  bit, got, want);
+      ++g_failures;
+    }
+  }
+  CHECK(GuestButtons(0xFFFF) == 0xFBFF);
+  CHECK(GuestButtons(0) == 0);
+}
+
+// A driver state with every field set to a value no zeroing or mask leaves alone.
+static X_INPUT_STATE DriverState(uint16_t buttons) {
+  X_INPUT_STATE s;
+  std::memset(&s, 0, sizeof(s));
+  s.packet_number = 77;
+  s.gamepad = Pad(buttons, 40, 50);
+  s.gamepad.thumb_lx = -1234;
+  s.gamepad.thumb_ly = 2345;
+  s.gamepad.thumb_rx = -32768;
+  s.gamepad.thumb_ry = 32767;
+  return s;
+}
+
+// What the caller passes when no driver succeeded: bytes the rule must not keep (0xA5A5 carries
+// bit 0x0400, so a missing zeroing is not hidden by the mask).
+static X_INPUT_STATE Garbage() {
+  X_INPUT_STATE s;
+  std::memset(&s, 0xA5, sizeof(s));
+  return s;
+}
+
+// Every field but the buttons is zero (packet_number included).
+static bool ZeroButButtons(const X_INPUT_STATE& s) {
+  X_INPUT_STATE copy = s;
+  copy.gamepad.buttons = 0;
+  X_INPUT_STATE zero;
+  std::memset(&zero, 0, sizeof(zero));
+  return std::memcmp(&copy, &zero, sizeof(copy)) == 0;
+}
+
+// Every field but the buttons equals DriverState's.
+static bool DriverFieldsKept(const X_INPUT_STATE& s) {
+  X_INPUT_STATE copy = s;
+  X_INPUT_STATE want = DriverState(0);
+  copy.gamepad.buttons = 0;
+  return std::memcmp(&copy, &want, sizeof(copy)) == 0;
+}
+
+static bool Same(const X_INPUT_STATE& a, const X_INPUT_STATE& b) {
+  return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+// FinishGuestState: the tail of InputSystem::GetState (rulings HK1, HK32, HK33).
+static void TestFinishGuestState() {
+  constexpr bool kSucceeded = true, kNoSuccess = false, kConnected = true, kNotConnected = false;
+  // Bits 0: today's three results; buttons masked on success, other fields kept.
+  {
+    X_INPUT_STATE s = DriverState(X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_Y);
+    CHECK(FinishGuestState(0, kSucceeded, kConnected, 0, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == (X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_Y));
+    CHECK(DriverFieldsKept(s));
+  }
+  {  // A real Guide press beside another button, single driver, bits 0: only Guide goes.
+    X_INPUT_STATE s = DriverState(X_INPUT_GAMEPAD_GUIDE | X_INPUT_GAMEPAD_B);
+    CHECK(FinishGuestState(0, kSucceeded, kConnected, 0, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == X_INPUT_GAMEPAD_B);
+  }
+  {  // A real Guide press alone -> 0 (separates the identity GuestButtons).
+    X_INPUT_STATE s = DriverState(X_INPUT_GAMEPAD_GUIDE);
+    CHECK(FinishGuestState(0, kSucceeded, kConnected, 0, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == 0);
+    CHECK(DriverFieldsKept(s));
+  }
+  {  // No success, a driver connected: EMPTY, state untouched.
+    X_INPUT_STATE s = Garbage();
+    const X_INPUT_STATE before = s;
+    CHECK(FinishGuestState(0, kNoSuccess, kConnected, 0, &s) == X_ERROR_EMPTY);
+    CHECK(Same(s, before));
+  }
+  {  // No success, nothing connected: NOT_CONNECTED, state untouched.
+    X_INPUT_STATE s = Garbage();
+    const X_INPUT_STATE before = s;
+    CHECK(FinishGuestState(0, kNoSuccess, kNotConnected, 0, &s) == X_ERROR_DEVICE_NOT_CONNECTED);
+    CHECK(Same(s, before));
+  }
+  // Injected Guide on user 0 with no driver: SUCCESS, zeroed state, Guide masked away.
+  // Separates: the zeroing skipped (garbage stays), the mask skipped on the inject path (0x0400).
+  {
+    X_INPUT_STATE s = Garbage();
+    CHECK(FinishGuestState(0, kNoSuccess, kNotConnected, 0x0400, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == 0);
+    CHECK(ZeroButButtons(s));
+  }
+  {  // The same with a driver connected but returning EMPTY.
+    X_INPUT_STATE s = Garbage();
+    CHECK(FinishGuestState(0, kNoSuccess, kConnected, 0x0400, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == 0);
+    CHECK(ZeroButButtons(s));
+  }
+  {  // A non-Guide injected bit on user 0 with no driver: it is what the guest sees.
+    X_INPUT_STATE s = Garbage();
+    CHECK(FinishGuestState(0, kNoSuccess, kNotConnected, 0x1000, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == 0x1000);
+    CHECK(ZeroButButtons(s));
+  }
+  // Injected bits over a driver state: ORed in, Guide masked, driver fields kept (no zeroing).
+  // Separates: the mask skipped on the inject path (0x1410), zeroing a driver's state.
+  {
+    X_INPUT_STATE s = DriverState(0x0010);
+    CHECK(FinishGuestState(0, kSucceeded, kConnected, 0x0400 | 0x1000, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == 0x1010);
+    CHECK(DriverFieldsKept(s));
+  }
+  // HK32: the bits apply to user 0 only. Separates: the bits applied on every user.
+  {  // User 1, no driver: NOT_CONNECTED, state untouched.
+    X_INPUT_STATE s = Garbage();
+    const X_INPUT_STATE before = s;
+    CHECK(FinishGuestState(1, kNoSuccess, kNotConnected, 0x1000, &s) ==
+          X_ERROR_DEVICE_NOT_CONNECTED);
+    CHECK(Same(s, before));
+  }
+  {  // User 3, a driver connected but no success: EMPTY, state untouched.
+    X_INPUT_STATE s = Garbage();
+    const X_INPUT_STATE before = s;
+    CHECK(FinishGuestState(3, kNoSuccess, kConnected, 0x1000, &s) == X_ERROR_EMPTY);
+    CHECK(Same(s, before));
+  }
+  {  // User 1 with a driver: its own buttons only.
+    X_INPUT_STATE s = DriverState(0x0010);
+    CHECK(FinishGuestState(1, kSucceeded, kConnected, 0x1000, &s) == X_ERROR_SUCCESS);
+    CHECK(Buttons(s.gamepad) == 0x0010);
+    CHECK(DriverFieldsKept(s));
+  }
+}
+
 int main() {
+  // Unbuffered, so a crash cannot swallow an earlier FAIL line.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   TestNames();
   TestParseFormat();
   TestBadPairsSkipped();
@@ -163,6 +310,8 @@ int main() {
   TestApplyButtons();
   TestApplyTriggers();
   TestPassThrough();
+  TestGuestButtonsDropOnlyGuide();
+  TestFinishGuestState();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;
