@@ -104,6 +104,12 @@ uint16_t GuestButtons(uint16_t buttons);
 X_RESULT FinishGuestState(uint32_t user_index, bool driver_succeeded, bool any_connected,
                           uint16_t test_bits, X_INPUT_STATE* state);
 
+// A user the app holds neutral (ReXApp::OnHoldsGuestUser, e.g. the pad whose
+// press closed a menu, until it is released): GetState gives it a state with
+// every button, trigger and stick at zero before FinishGuestState. The
+// packet_number is kept, so the guest still sees a connected pad.
+void NeutralGuestState(X_INPUT_STATE* state);
+
 // The edge rule of GetState's test-only log line
 // "[input][TEST] test bits 0x.... -> guest buttons 0x....": one step of it.
 // `last` is the last logged pair, packed (test_bits << 16) | guest_buttons, or 0

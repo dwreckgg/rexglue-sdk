@@ -187,6 +187,10 @@ X_RESULT FinishGuestState(uint32_t user_index, bool driver_succeeded, bool any_c
   return X_ERROR_SUCCESS;
 }
 
+void NeutralGuestState(X_INPUT_STATE* state) {
+  state->gamepad = X_INPUT_GAMEPAD{};  // packet_number kept
+}
+
 TestLogEdge NextTestLogEdge(uint32_t user_index, uint16_t test_bits, uint16_t guest_buttons,
                             uint32_t last) {
   if (user_index != 0) {

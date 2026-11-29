@@ -113,6 +113,13 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// any thread: read only thread-safe state.
   virtual bool OnBlocksGuestInput() { return false; }
 
+  /// While this returns true for `user_index`, InputSystem::GetState gives that
+  /// user a neutral pad (every button, trigger and stick zero; still connected),
+  /// e.g. the pad whose press closed a custom dialog, until it is released.
+  /// Called from the guest's input polls, on any thread: read only thread-safe
+  /// state.
+  virtual bool OnHoldsGuestUser(uint32_t /*user_index*/) { return false; }
+
   /// Called before cleanup begins. Release custom resources here.
   virtual void OnShutdown() {}
 

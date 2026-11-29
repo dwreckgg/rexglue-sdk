@@ -137,6 +137,10 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
     }
   }
 
+  // A user the app holds neutral (the pad whose press closed its menu, until released).
+  if (!first_result && guest_hold_ && guest_hold_(user_index)) {
+    NeutralGuestState(&merged);
+  }
   // The guest never sees the Guide bit; user 0 also gets the test buttons (pad_remap.h).
   const uint16_t test_bits = test_buttons_.load(std::memory_order_relaxed);
   const X_RESULT result =

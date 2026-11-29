@@ -12,7 +12,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <rex/input/input.h>
@@ -52,7 +54,15 @@ class InputSystem : public system::IInputSystem {
   // switch only, never by a player path. GetRawState never sees them.
   void SetTestButtons(uint16_t bits) { test_buttons_.store(bits, std::memory_order_relaxed); }
 
+  // Users the app holds neutral (ReXApp::OnHoldsGuestUser): GetState gives a held
+  // user's merged state NeutralGuestState (pad_remap.h) before FinishGuestState.
+  // Set once before the guest runs; called from every GetState, on any thread.
+  void SetGuestHoldCallback(std::function<bool(uint32_t user_index)> callback) {
+    guest_hold_ = std::move(callback);
+  }
+
  private:
+  std::function<bool(uint32_t)> guest_hold_;
   rex::ui::Window* window_ = nullptr;
 
   std::vector<std::unique_ptr<InputDriver>> drivers_;

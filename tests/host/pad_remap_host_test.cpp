@@ -348,6 +348,33 @@ static void TestNextTestLogEdge() {
   CHECK(fresh == 0);
 }
 
+// A held user (the game's menu-close hold): every input field zero, the packet kept.
+static void TestNeutralGuestState() {
+  X_INPUT_STATE s{};
+  s.packet_number = 0x01020304u;
+  s.gamepad.buttons = uint16_t{0xF3FF};
+  s.gamepad.left_trigger = 200;
+  s.gamepad.right_trigger = 1;
+  s.gamepad.thumb_lx = int16_t{-32768};
+  s.gamepad.thumb_ly = int16_t{32767};
+  s.gamepad.thumb_rx = int16_t{-1};
+  s.gamepad.thumb_ry = int16_t{12345};
+  NeutralGuestState(&s);
+  CHECK(static_cast<uint32_t>(s.packet_number) == 0x01020304u);
+  CHECK(static_cast<uint16_t>(s.gamepad.buttons) == 0);
+  CHECK(s.gamepad.left_trigger == 0);
+  CHECK(s.gamepad.right_trigger == 0);
+  CHECK(static_cast<int16_t>(s.gamepad.thumb_lx) == 0);
+  CHECK(static_cast<int16_t>(s.gamepad.thumb_ly) == 0);
+  CHECK(static_cast<int16_t>(s.gamepad.thumb_rx) == 0);
+  CHECK(static_cast<int16_t>(s.gamepad.thumb_ry) == 0);
+  // then FinishGuestState: a success with no buttons; user 0's test bits still go in (test-only seam)
+  CHECK(FinishGuestState(1, true, true, 0, &s) == X_ERROR_SUCCESS);
+  CHECK(static_cast<uint16_t>(s.gamepad.buttons) == 0);
+  CHECK(FinishGuestState(0, true, true, 0x0C00, &s) == X_ERROR_SUCCESS);
+  CHECK(static_cast<uint16_t>(s.gamepad.buttons) == 0x0800);  // Guide dropped, 0x0800 kept
+}
+
 int main() {
   // Unbuffered, so a crash cannot swallow an earlier FAIL line.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -361,6 +388,7 @@ int main() {
   TestGuestButtonsDropOnlyGuide();
   TestFinishGuestState();
   TestNextTestLogEdge();
+  TestNeutralGuestState();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

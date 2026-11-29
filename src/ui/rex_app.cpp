@@ -213,6 +213,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
           return true;
         return !imgui_drawer_->GetIO().WantCaptureMouse;
       });
+      input_sys->SetGuestHoldCallback([this](uint32_t user_index) { return OnHoldsGuestUser(user_index); });
     }
   }
 
