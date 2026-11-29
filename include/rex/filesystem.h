@@ -44,7 +44,8 @@ std::filesystem::path GetUserFolder();
 // system code page: a path the code page cannot spell gets the short 8.3 form
 // of its folder where the volume keeps one, and an empty string otherwise
 // (the caller does without the file). On POSIX it is the path as UTF-8.
-// Creates the parent folder first, since a short name needs an existing folder.
+// Only the folder is shortened, not the file name. On the short-name branch it
+// creates the parent folder first, since a short name needs an existing folder.
 std::string NarrowOpenName(const std::filesystem::path& path);
 
 // Creates the parent folder of the specified path if needed.

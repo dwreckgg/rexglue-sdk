@@ -71,6 +71,13 @@ bool ToCodePage(const std::wstring& text, std::string* out) {
     out->clear();
     return true;
   }
+  if (GetACP() == CP_UTF8) {
+    // "Use Unicode UTF-8 for worldwide language support": every name fits, and
+    // WC_NO_BEST_FIT_CHARS with a used-default flag is not allowed for CP_UTF8.
+    *out = rex::string::to_utf8(std::u16string_view(
+        reinterpret_cast<const char16_t*>(text.data()), text.size()));
+    return true;
+  }
   BOOL lossy = FALSE;
   const int n = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.c_str(),
                                     static_cast<int>(text.size()), nullptr, 0, nullptr, &lossy);

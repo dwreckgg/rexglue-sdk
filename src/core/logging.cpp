@@ -72,15 +72,17 @@ LogConfig g_config;
 
 std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_dir,
                                             std::string_view app_name) {
-  std::filesystem::create_directories(logs_dir);
+  // No throwing calls: a folder that cannot be made, or a file name outside the
+  // code page, must not end the app at start-up (the sink open reports it).
+  std::error_code ec;
+  std::filesystem::create_directories(logs_dir, ec);
 
   int max_seq = 0;
   std::string prefix = std::string(app_name) + "_";
-  std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(logs_dir, ec)) {
-    if (!entry.is_regular_file())
+    if (!entry.is_regular_file(ec))
       continue;
-    auto stem = entry.path().stem().string();
+    auto stem = rex::path_to_utf8(entry.path().stem());
     if (stem.starts_with(prefix)) {
       auto num_str = stem.substr(prefix.size());
       int num = 0;
@@ -276,7 +278,7 @@ void InitLogging(const LogConfig& config) {
   }
   g_initialized = true;
   // spdlog directly: g_mutex is held here.
-  if (!file_log_problem.empty())
+  if (!file_log_problem.empty() && spdlog::default_logger_raw())
     spdlog::default_logger_raw()->warn("no log file at {}: {}", rex::path_to_utf8(log_path),
                                        file_log_problem);
 
