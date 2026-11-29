@@ -47,6 +47,23 @@
 
 namespace rex {
 
+namespace {
+
+// Cvar strings are UTF-8 (argv via WideArgsToUtf8, toml by spec, the environment via
+// ApplyEnvironment). std::filesystem::path(std::string) would read the bytes in the system code
+// page on Windows, so a non-ASCII root named the wrong folder. Text that is not valid UTF-8 keeps
+// the old reading, so nothing that worked before stops working.
+std::filesystem::path RootFromCvar(const char* cvar_name, const std::string& value) {
+  try {
+    return rex::to_path(value);
+  } catch (const std::exception&) {
+    REXLOG_WARN("[paths] {} is not valid UTF-8; read in the system code page", cvar_name);
+    return std::filesystem::path(value);
+  }
+}
+
+}  // namespace
+
 // --- ReXApp ---
 
 ReXApp::~ReXApp() = default;
@@ -80,14 +97,14 @@ bool ReXApp::SetupEnvironment() {
   std::filesystem::path game_dir;
   std::string game_data_cvar = REXCVAR_GET(game_data_root);
   if (!game_data_cvar.empty()) {
-    game_dir = game_data_cvar;
+    game_dir = RootFromCvar("game_data_root", game_data_cvar);
   }
 
   // User data: cvar override, or platform user directory
   std::filesystem::path user_dir;
   std::string user_data_cvar = REXCVAR_GET(user_data_root);
   if (!user_data_cvar.empty()) {
-    user_dir = user_data_cvar;
+    user_dir = RootFromCvar("user_data_root", user_data_cvar);
   } else {
     user_dir = rex::filesystem::GetUserFolder() / GetName();
   }
@@ -96,14 +113,14 @@ bool ReXApp::SetupEnvironment() {
   std::filesystem::path update_dir;
   std::string update_data_cvar = REXCVAR_GET(update_data_root);
   if (!update_data_cvar.empty()) {
-    update_dir = update_data_cvar;
+    update_dir = RootFromCvar("update_data_root", update_data_cvar);
   }
 
   // Cache: cvar override, or user_dir/cache
   std::filesystem::path cache_dir;
   std::string cache_path_cvar = REXCVAR_GET(cache_path);
   if (!cache_path_cvar.empty()) {
-    cache_dir = cache_path_cvar;
+    cache_dir = RootFromCvar("cache_path", cache_path_cvar);
   } else {
     cache_dir = user_dir / "cache";
   }

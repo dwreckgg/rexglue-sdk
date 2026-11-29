@@ -546,3 +546,55 @@ TEST_CASE("cvar ApplyEnvironment", "[cvar]") {
 #endif
   }
 }
+
+// Non-ASCII text: U+00DC U+006E U+00EF (inside the Western code page) and U+65E5 (outside it).
+// Cvar strings are UTF-8 on every route (argv via WideArgsToUtf8, toml by spec); the environment
+// route must give the same bytes.
+namespace {
+constexpr const char kNonAsciiUtf8[] = "ud \xC3\x9C" "n\xC3\xAF \xE6\x97\xA5";
+#ifdef _WIN32
+constexpr const wchar_t kNonAsciiWide[] = L"ud \x00DC" L"n\x00EF \x65E5";
+#endif
+}  // namespace
+
+TEST_CASE("cvar ApplyEnvironment gives UTF-8 for non-ASCII values", "[cvar][utf8]") {
+  rex::cvar::testing::ResetAllForTesting();
+#ifdef _WIN32
+  REQUIRE(_wputenv_s(L"REX_TEST_STRING_FLAG", kNonAsciiWide) == 0);
+#else
+  setenv("REX_TEST_STRING_FLAG", kNonAsciiUtf8, 1);
+#endif
+
+  rex::cvar::ApplyEnvironment();
+  CHECK(REXCVAR_GET(test_string_flag) == std::string(kNonAsciiUtf8));
+
+#ifdef _WIN32
+  _wputenv_s(L"REX_TEST_STRING_FLAG", L"");
+#else
+  unsetenv("REX_TEST_STRING_FLAG");
+#endif
+  rex::cvar::testing::ResetAllForTesting();
+}
+
+TEST_CASE("cvar LoadConfig reads a file under a non-ASCII folder", "[cvar][utf8]") {
+  rex::cvar::testing::ResetAllForTesting();
+#ifdef _WIN32
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / kNonAsciiWide;
+#else
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / kNonAsciiUtf8;
+#endif
+  std::filesystem::create_directories(dir);
+  const auto config_path = dir / "test_load_config.toml";
+  {
+    std::ofstream file(config_path);  // wide open on Windows: the name is exact
+    file << "test_int32_flag = 4321\n";
+  }
+  REQUIRE(std::filesystem::exists(config_path));
+
+  rex::cvar::LoadConfig(config_path);
+  CHECK(REXCVAR_GET(test_int32_flag) == 4321);
+
+  std::filesystem::remove(config_path);
+  std::filesystem::remove(dir);
+  rex::cvar::testing::ResetAllForTesting();
+}

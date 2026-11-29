@@ -10,6 +10,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -18,7 +19,9 @@
 #include <CLI/CLI.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
+#include <rex/string.h>
 
 #include <toml++/toml.hpp>
 
@@ -493,16 +496,19 @@ std::vector<std::string> Init(int argc, char** argv) {
 
 void LoadConfig(const std::filesystem::path& config_path) {
   if (!std::filesystem::exists(config_path)) {
-    REXLOG_DEBUG("Config file not found: {}", config_path.string());
+    REXLOG_DEBUG("Config file not found: {}", rex::path_to_utf8(config_path));
     return;
   }
 
+  // toml++ reads the name as UTF-8. path::string() gives the system code page instead, so a
+  // non-ASCII folder named the wrong file (or threw, for a character outside the code page).
+  const std::string config_name = rex::path_to_utf8(config_path);
   try {
-    auto config = toml::parse_file(config_path.string());
+    auto config = toml::parse_file(config_name);
     ApplyTomlTable(config, "");
-    REXLOG_INFO("Loaded config from {}", config_path.string());
+    REXLOG_INFO("Loaded config from {}", config_name);
   } catch (const toml::parse_error& err) {
-    REXLOG_ERROR("Failed to parse config {}: {}", config_path.string(), err.what());
+    REXLOG_ERROR("Failed to parse config {}: {}", config_name, err.what());
   }
 }
 
@@ -510,7 +516,25 @@ void ApplyEnvironment() {
   int count = 0;
   for (const auto& entry : GetRegistryStorage()) {
     std::string env_name = FlagNameToEnvVar(entry.name);
+#ifdef _WIN32
+    // getenv gives the system code page; cvar strings are UTF-8 on every other route.
+    std::string env_utf8;
+    const char* env_value = nullptr;
+    {
+      const std::wstring wide_name(env_name.begin(), env_name.end());  // names are ASCII
+      if (const wchar_t* wide_value = _wgetenv(wide_name.c_str())) {
+        try {
+          env_utf8 = rex::string::to_utf8(std::u16string_view(
+              reinterpret_cast<const char16_t*>(wide_value), std::wcslen(wide_value)));
+          env_value = env_utf8.c_str();
+        } catch (const std::exception&) {
+          REXLOG_WARN("Env: {} is not valid UTF-16; ignored", env_name);
+        }
+      }
+    }
+#else
     const char* env_value = std::getenv(env_name.c_str());
+#endif
     if (env_value != nullptr) {
       if (entry.setter(env_value)) {
         REXLOG_DEBUG("Env: {} = {} (from {})", entry.name, env_value, env_name);
