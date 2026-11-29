@@ -62,6 +62,49 @@ std::filesystem::path GetUserFolder() {
   return result;
 }
 
+namespace {
+
+// The text in the system code page, or false when a character has no exact
+// mapping (no best-fit substitutes: they would name another file).
+bool ToCodePage(const std::wstring& text, std::string* out) {
+  if (text.empty()) {
+    out->clear();
+    return true;
+  }
+  BOOL lossy = FALSE;
+  const int n = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.c_str(),
+                                    static_cast<int>(text.size()), nullptr, 0, nullptr, &lossy);
+  if (n <= 0 || lossy)
+    return false;
+  out->resize(static_cast<size_t>(n));
+  WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.c_str(), static_cast<int>(text.size()),
+                      out->data(), n, nullptr, &lossy);
+  return !lossy;
+}
+
+}  // namespace
+
+std::string NarrowOpenName(const std::filesystem::path& path) {
+  std::string name;
+  if (ToCodePage(path.wstring(), &name))
+    return name;
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  const std::wstring folder = path.parent_path().wstring();
+  const DWORD needed = GetShortPathNameW(folder.c_str(), nullptr, 0);
+  if (needed == 0)
+    return {};
+  std::wstring short_folder(needed, L'\0');
+  const DWORD written = GetShortPathNameW(folder.c_str(), short_folder.data(), needed);
+  if (written == 0 || written >= needed)
+    return {};
+  short_folder.resize(written);
+  const std::filesystem::path short_path = std::filesystem::path(short_folder) / path.filename();
+  if (ToCodePage(short_path.wstring(), &name))
+    return name;
+  return {};
+}
+
 bool CreateEmptyFile(const std::filesystem::path& path) {
   auto handle =
       CreateFileW(path.c_str(), 0, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

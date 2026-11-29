@@ -61,6 +61,10 @@ std::filesystem::path GetExecutableFolder() {
   return GetExecutablePath().parent_path();
 }
 
+std::string NarrowOpenName(const std::filesystem::path& path) {
+  return path.string();  // POSIX file names are bytes; ours are UTF-8
+}
+
 std::filesystem::path GetUserFolder() {
   // get preferred data home
   char* home = std::getenv("XDG_DATA_HOME");
