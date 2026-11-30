@@ -4,6 +4,7 @@
 add_library(rexinput OBJECT
     input_system.cpp
     pad_remap.cpp
+    box_input.cpp
     pad_refresher.cpp
     pad_vibration.cpp
     mnk/mnk_input_driver.cpp
