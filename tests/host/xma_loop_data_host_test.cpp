@@ -146,6 +146,36 @@ static void Row(const char* name, uint32_t ls, uint32_t le, uint8_t lc, uint8_t 
   CHECK_EQ(c.loop_subframe_end, sfe);
   CHECK_EQ(c.loop_subframe_skip, sfs);
   ExpectUntouched(c);
+
+  // Whole image: a context of patterned bytes (every bit, named or not, set to something) must come back equal to
+  // the same bytes with only the five loop fields replaced. The expected image is built here from the field list.
+  alignas(4) uint8_t pattern[64];
+  for (int i = 0; i < 64; ++i) pattern[i] = static_cast<uint8_t>(0x3D + 37 * i);
+  alignas(4) uint8_t got[64];
+  std::memcpy(got, pattern, 64);
+  StoreXmaLoopData(got, reinterpret_cast<const XMA_LOOP_DATA*>(req.bytes));
+  alignas(4) uint8_t want[64];
+  std::memcpy(want, pattern, 64);
+  {
+    XMA_CONTEXT_DATA w(want);
+    w.loop_start = ls;
+    w.loop_end = le;
+    w.loop_count = lc;
+    w.loop_subframe_end = sfe;
+    w.loop_subframe_skip = sfs;
+    w.Store(want);
+  }
+  int differing = 0;
+  for (int i = 0; i < 64; ++i) {
+    if (got[i] != want[i]) {
+      std::printf("  byte %d: got 0x%02X want 0x%02X\n", i, got[i], want[i]);
+      ++differing;
+    }
+  }
+  CHECK_EQ(differing, 0);
+  // The pattern differs from the request in every loop field, so the image check also sees a store that writes
+  // nothing.
+  CHECK_EQ(std::memcmp(got, pattern, 64) != 0, 1);
 }
 
 int main() {
