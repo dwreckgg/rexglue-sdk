@@ -23,6 +23,7 @@
 #include <toml++/toml.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
 
@@ -71,15 +72,17 @@ LogConfig g_config;
 
 std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_dir,
                                             std::string_view app_name) {
-  std::filesystem::create_directories(logs_dir);
+  // No throwing calls: a folder that cannot be made, or a file name outside the
+  // code page, must not end the app at start-up (the sink open reports it).
+  std::error_code ec;
+  std::filesystem::create_directories(logs_dir, ec);
 
   int max_seq = 0;
   std::string prefix = std::string(app_name) + "_";
-  std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(logs_dir, ec)) {
-    if (!entry.is_regular_file())
+    if (!entry.is_regular_file(ec))
       continue;
-    auto stem = entry.path().stem().string();
+    auto stem = rex::path_to_utf8(entry.path().stem());
     if (stem.starts_with(prefix)) {
       auto num_str = stem.substr(prefix.size());
       int num = 0;
@@ -215,22 +218,42 @@ void InitLogging(const LogConfig& config) {
     g_console_sink = sink;
   }
 
-  // File sink (rotating) with sequential naming fallback
-  std::string resolved_path;
+  // File sink (rotating) with sequential naming fallback. log_file and log_dir are UTF-8 (text
+  // that is not keeps the old code-page reading). spdlog opens by a narrow name, so a folder the
+  // code page cannot spell goes through NarrowOpenName; a file that still cannot be opened is
+  // logged as a warning and the app runs without a log file instead of ending at start-up.
+  auto utf8_path = [](const std::string& text) {
+    try {
+      return rex::to_path(text);
+    } catch (const std::exception&) {
+      return std::filesystem::path(text);
+    }
+  };
+  std::filesystem::path log_path;
   if (config.log_file) {
-    resolved_path = config.log_file;
+    log_path = utf8_path(config.log_file);
   } else if (!config.app_name.empty()) {
     auto log_dir = config.log_dir.empty() ? std::filesystem::current_path() / "logs"
-                                          : std::filesystem::path(config.log_dir);
-    resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
+                                          : utf8_path(config.log_dir);
+    log_path = NextSequentialLogPath(log_dir, config.app_name);
   }
-  if (!resolved_path.empty()) {
-    auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-        resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
-        static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
-    sink->set_level(spdlog::level::trace);
-    sink->set_pattern(config.file_pattern);
-    g_file_sink = sink;
+  std::string file_log_problem;
+  if (!log_path.empty()) {
+    const std::string open_name = rex::filesystem::NarrowOpenName(log_path);
+    if (open_name.empty()) {
+      file_log_problem = "the system code page cannot name it and the folder has no short name";
+    } else {
+      try {
+        auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+            open_name, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
+            static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
+        sink->set_level(spdlog::level::trace);
+        sink->set_pattern(config.file_pattern);
+        g_file_sink = sink;
+      } catch (const std::exception& e) {
+        file_log_problem = e.what();
+      }
+    }
   }
 
   g_extra_sinks = config.extra_sinks;
@@ -254,6 +277,10 @@ void InitLogging(const LogConfig& config) {
     }
   }
   g_initialized = true;
+  // spdlog directly: g_mutex is held here.
+  if (!file_log_problem.empty() && spdlog::default_logger_raw())
+    spdlog::default_logger_raw()->warn("no log file at {}: {}", rex::path_to_utf8(log_path),
+                                       file_log_problem);
 
   // Periodic flush
   int flush_interval = REXCVAR_GET(log_flush_interval);
@@ -536,7 +563,8 @@ std::map<std::string, std::string> ParseCategoryLevelsFromConfig(
     return result;
 
   try {
-    auto config = toml::parse_file(config_path.string());
+    // toml++ reads the name as UTF-8; path::string() would give the system code page.
+    auto config = toml::parse_file(rex::path_to_utf8(config_path));
     auto* log_table = config["log"].as_table();
     if (!log_table)
       return result;

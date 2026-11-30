@@ -39,6 +39,15 @@ std::filesystem::path GetExecutableFolder();
 // Get user folder.
 std::filesystem::path GetUserFolder();
 
+// The name to hand an API that opens files by a narrow name (spdlog without
+// SPDLOG_WCHAR_FILENAMES, for example). On Windows that name is read in the
+// system code page: a path the code page cannot spell gets the short 8.3 form
+// of its folder where the volume keeps one, and an empty string otherwise
+// (the caller does without the file). On POSIX it is the path as UTF-8.
+// Only the folder is shortened, not the file name. On the short-name branch it
+// creates the parent folder first, since a short name needs an existing folder.
+std::string NarrowOpenName(const std::filesystem::path& path);
+
 // Creates the parent folder of the specified path if needed.
 // This can be used to ensure the destination path for a new file exists before
 // attempting to create it.

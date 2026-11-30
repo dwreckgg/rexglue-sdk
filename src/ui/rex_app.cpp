@@ -47,6 +47,23 @@
 
 namespace rex {
 
+namespace {
+
+// Cvar strings are UTF-8 (argv via WideArgsToUtf8, toml by spec, the environment via
+// ApplyEnvironment). std::filesystem::path(std::string) would read the bytes in the system code
+// page on Windows, so a non-ASCII root named the wrong folder. Text that is not valid UTF-8 keeps
+// the old reading, so nothing that worked before stops working.
+std::filesystem::path RootFromCvar(const char* cvar_name, const std::string& value) {
+  try {
+    return rex::to_path(value);
+  } catch (const std::exception&) {
+    REXLOG_WARN("[paths] {} is not valid UTF-8; read in the system code page", cvar_name);
+    return std::filesystem::path(value);
+  }
+}
+
+}  // namespace
+
 // --- ReXApp ---
 
 ReXApp::~ReXApp() = default;
@@ -80,14 +97,14 @@ bool ReXApp::SetupEnvironment() {
   std::filesystem::path game_dir;
   std::string game_data_cvar = REXCVAR_GET(game_data_root);
   if (!game_data_cvar.empty()) {
-    game_dir = game_data_cvar;
+    game_dir = RootFromCvar("game_data_root", game_data_cvar);
   }
 
   // User data: cvar override, or platform user directory
   std::filesystem::path user_dir;
   std::string user_data_cvar = REXCVAR_GET(user_data_root);
   if (!user_data_cvar.empty()) {
-    user_dir = user_data_cvar;
+    user_dir = RootFromCvar("user_data_root", user_data_cvar);
   } else {
     user_dir = rex::filesystem::GetUserFolder() / GetName();
   }
@@ -96,14 +113,14 @@ bool ReXApp::SetupEnvironment() {
   std::filesystem::path update_dir;
   std::string update_data_cvar = REXCVAR_GET(update_data_root);
   if (!update_data_cvar.empty()) {
-    update_dir = update_data_cvar;
+    update_dir = RootFromCvar("update_data_root", update_data_cvar);
   }
 
   // Cache: cvar override, or user_dir/cache
   std::filesystem::path cache_dir;
   std::string cache_path_cvar = REXCVAR_GET(cache_path);
   if (!cache_path_cvar.empty()) {
-    cache_dir = cache_path_cvar;
+    cache_dir = RootFromCvar("cache_path", cache_path_cvar);
   } else {
     cache_dir = user_dir / "cache";
   }
@@ -133,7 +150,7 @@ bool ReXApp::SetupEnvironment() {
                                         log_level_str, category_levels);
   if (log_file_cvar.empty()) {
     log_config.app_name = std::string(GetName());
-    log_config.log_dir = (exe_dir / "logs").string();
+    log_config.log_dir = rex::path_to_utf8(exe_dir / "logs");  // UTF-8, read by InitLogging
   }
 
   rex::InitLogging(log_config);
@@ -145,19 +162,20 @@ bool ReXApp::SetupEnvironment() {
   OnPostInitLogging();
 
   if (std::filesystem::exists(config_path_))
-    REXLOG_INFO("Loaded config: {}", config_path_.filename().string());
+    REXLOG_INFO("Loaded config: {}", rex::path_to_utf8(config_path_.filename()));
 
+  // Paths are logged as UTF-8: path::string() throws for a character outside the code page.
   REXLOG_INFO("{} starting", GetName());
   if (!game_data_root_.empty()) {
-    REXLOG_INFO("  Game directory: {}", game_data_root_.string());
+    REXLOG_INFO("  Game directory: {}", rex::path_to_utf8(game_data_root_));
   }
   if (!user_data_root_.empty()) {
-    REXLOG_INFO("  User data:      {}", user_data_root_.string());
+    REXLOG_INFO("  User data:      {}", rex::path_to_utf8(user_data_root_));
   }
   if (!update_data_root_.empty()) {
-    REXLOG_INFO("  Update data:    {}", update_data_root_.string());
+    REXLOG_INFO("  Update data:    {}", rex::path_to_utf8(update_data_root_));
   }
-  REXLOG_INFO("  Cache root:     {}", cache_root_.string());
+  REXLOG_INFO("  Cache root:     {}", rex::path_to_utf8(cache_root_));
 
   return true;
 }
@@ -170,7 +188,8 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     return false;
   }
   if (!std::filesystem::is_directory(paths.game_data_root)) {
-    auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
+    auto msg = fmt::format("--game_data_root does not exist: {}",
+                           rex::path_to_utf8(paths.game_data_root));
     REXLOG_ERROR("{}", msg);
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
@@ -234,7 +253,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     auto xex_host = paths.game_data_root / host_tail;
     if (!std::filesystem::is_regular_file(xex_host)) {
-      auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
+      auto msg = fmt::format("Entrypoint XEX not found: {}", rex::path_to_utf8(xex_host));
       REXLOG_ERROR("{}", msg);
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
       return false;
