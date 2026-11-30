@@ -599,6 +599,25 @@ static void TestKeyRunsStaleUntilUp() {
   CHECK(k.Stale(255));
 }
 
+static void TestKeyRunsResetForgetsRuns() {
+  // A run seen going down, then Reset (the listener re-added, or focus lost with the key-up missed):
+  // the next repeat is a run that began before the record listened.
+  KeyRuns k;
+  k.OnKey(13, true, false);
+  k.OnKey(13, true, true);
+  CHECK(!k.Stale(13));  // precondition: a run it saw start
+  k.Reset();
+  k.OnKey(13, true, true);
+  CHECK(k.Stale(13));
+  // A stale key, Reset: not stale.
+  KeyRuns s;
+  s.OnKey(27, true, true);
+  CHECK(s.Stale(27));  // precondition
+  s.Reset();
+  CHECK(!s.Stale(27));
+  CHECK(!s.Stale(13));
+}
+
 int main() {
   // Unbuffered, so a crash cannot swallow an earlier FAIL line.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -629,6 +648,7 @@ int main() {
   TestParseTestPresses();
   TestTestSeamDrivesAPadlessUnfocusedBox();
   TestKeyRunsStaleUntilUp();
+  TestKeyRunsResetForgetsRuns();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -147,6 +147,9 @@ class KeyRuns {
  public:
   void OnKey(uint16_t vk, bool down, bool prev_state);
   bool Stale(uint16_t vk) const;
+  // Forgets every key: nothing stale, nothing seen down. For when key-ups may
+  // have been missed (the listener re-added, focus lost).
+  void Reset();
 
  private:
   std::array<bool, 256> seen_down_{};

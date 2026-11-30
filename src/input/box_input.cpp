@@ -293,4 +293,9 @@ bool KeyRuns::Stale(uint16_t vk) const {
   return vk < stale_.size() && stale_[vk];
 }
 
+void KeyRuns::Reset() {
+  seen_down_.fill(false);
+  stale_.fill(false);
+}
+
 }  // namespace rex::input::box
