@@ -16,6 +16,7 @@
 #include <rex/types.h>
 #include <rex/string/util.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xam/live_hooks.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xtypes.h>
 
@@ -63,6 +64,22 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, mapped_void buffer_ptr,
     return result;
   } else if (overlapped_ptr) {
     assert_true(!items_returned);
+    // The Live hook table's enumerate_later (live_hooks.h, M1 B3, R314; empty: this block is
+    // skipped and the deferred completion below runs as before): the title may claim the call and
+    // complete it later itself with the page it holds then, or answer a value that completes it now.
+    // Unlike xmsg_later, NOTHING is marked before the hook is asked: the title marks the overlapped
+    // pending under its own lock before it claims the call, so a declined call is exactly the path
+    // below and a cancel can never fall between a mark and a claim (plan check B4/m11).
+    if (live_hooks().enumerate_later) {
+      if (const auto later = live::LaterEnumerate(handle, buffer_ptr.guest_address(), buffer_size,
+                                                  overlapped_ptr)) {
+        if (*later != X_ERROR_IO_PENDING) {
+          REX_KERNEL_STATE()->CompleteOverlappedImmediateEx(overlapped_ptr, *later,
+                                                            X_HRESULT_FROM_WIN32(*later), 0);
+        }
+        return X_ERROR_IO_PENDING;  // as any request with an overlapped returns
+      }
+    }
     REX_KERNEL_STATE()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
     return X_ERROR_IO_PENDING;
   } else {
@@ -109,7 +126,7 @@ u32 XamGetPrivateEnumStructureFromHandle_entry(u32 handle, mapped_u32 out_object
 }  // namespace kernel
 }  // namespace rex
 
-REX_EXPORT(__imp__XamEnumerate, rex::kernel::xam::XamEnumerate_entry)
+REX_LIVE_EXPORT(__imp__XamEnumerate, rex::kernel::xam::XamEnumerate_entry, kNone)
 REX_EXPORT(__imp__XamCreateEnumeratorHandle, rex::kernel::xam::XamCreateEnumeratorHandle_entry)
 REX_EXPORT(__imp__XamGetPrivateEnumStructureFromHandle,
            rex::kernel::xam::XamGetPrivateEnumStructureFromHandle_entry)

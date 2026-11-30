@@ -19,6 +19,7 @@
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/util/string_utils.h>
+#include <rex/system/xam/session_handle.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xsemaphore.h>
@@ -157,7 +158,9 @@ u32 ObReferenceObjectByName_entry(mapped_string name, u32 attributes, u32 object
 u32 ObDereferenceObject_entry(u32 native_ptr) {
   REXKRNL_IMPORT_TRACE("ObDereferenceObject", "ptr={:#x}", (uint32_t)native_ptr);
   // Check if a dummy value from ObReferenceObjectByHandle.
-  if (native_ptr == 0xDEADF00D) {
+  // DOA4 real online M1, the session identity round (R298): any dummy session object XamSessionRefObjByHandle hands
+  // out (0xDEADF00D among them; all odd, so never a real object), rex/system/xam/session_handle.h.
+  if (rex::system::xam::IsSessionObject(native_ptr)) {
     return 0;
   }
 

@@ -12,7 +12,10 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <array>
 #include <cstring>
+
+#include <fmt/format.h>
 
 #include <rex/chrono/clock.h>
 #include <rex/kernel/xam/module.h>
@@ -27,6 +30,7 @@
 #include <rex/system/xevent.h>
 #include <rex/system/xsocket.h>
 #include <rex/system/xthread.h>
+#include <rex/system/xam/live_hooks.h>
 #include <rex/system/xtypes.h>
 
 #if REX_PLATFORM_WIN32
@@ -585,6 +589,7 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
 
     uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
     XThread::SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
 
@@ -596,6 +601,7 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
@@ -644,12 +650,15 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
   X_STATUS status = socket->IOControl(cmd, arg_ptr);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    const uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(status);
+    XThread::SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
 
@@ -657,19 +666,51 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
   return 0;
 }
 
+// The retail proof (round 3): a socket whose bind the address hook answered stops reporting a
+// datagram the OS could not deliver on loopback as a reset (WSAECONNRESET, 10054) on its next
+// receive, which a console never reports. The call's line gets "connreset=off", or
+// "connreset=failed err=<n>" when the switch fails; a failure is not fatal.
+static void ConnResetOff(XSocket& socket) {
+  uint32_t error = 0;
+  if (socket.DisableConnReset(&error)) {
+    live::Detail([] { return std::string("connreset=off"); });
+  } else {
+    live::Detail([error] { return "connreset=failed err=" + std::to_string(error); });
+  }
+}
+
 u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name, u32 namelen) {
   auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
   N_XSOCKADDR_IN native_name(name);
+  live::Detail([&] {
+    return "addr=" + live::Dotted(native_name.sin_addr) +
+           fmt::format(" port={}", uint16_t(native_name.sin_port));
+  });
+  const LiveAddress host = live::MapAddress(
+      LiveRoute::kBind, {uint32_t(native_name.sin_addr), uint16_t(native_name.sin_port)});
+  if (host.kind == LiveAddressKind::kUse) {
+    native_name.sin_addr = host.endpoint.address;
+    native_name.sin_port = host.endpoint.port;
+    live::Detail([&] {
+      return "host=" + live::Dotted(host.endpoint.address) + fmt::format(":{}", host.endpoint.port);
+    });
+  }
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    const uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(status);
+    XThread::SetLastError(error);
+    live::ErrDetail(error);
     return -1;
+  }
+  if (host.kind == LiveAddressKind::kUse) {
+    ConnResetOff(*socket);  // the address hook's path only
   }
 
   return 0;
@@ -857,6 +898,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
@@ -865,9 +907,36 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
     native_from = *from_ptr;
   }
   uint32_t native_fromlen = fromlen_ptr ? fromlen_ptr.value() : 0;
-  int ret =
-      socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
-
+  int ret;
+  if (live::AddressAsked()) {
+    // The address hook's path: the sender is read in the OS's byte order (FromSockaddr) and the hook
+    // is asked with it; the guest is shown the hook's endpoint, or the sender itself.
+    LiveEndpoint seen;
+    ret = socket->RecvFromEndpoint(buf_ptr, buf_len, flags, &seen,
+                                   fromlen_ptr ? &native_fromlen : nullptr);
+    if (ret != -1 && from_ptr) {
+      const LiveAddress guest_from = live::MapAddress(LiveRoute::kRecvFrom, seen);
+      const LiveEndpoint shown =
+          guest_from.kind == LiveAddressKind::kUse ? guest_from.endpoint : seen;
+      live::Detail([&] { return "from=" + live::Dotted(seen.address) + fmt::format(":{}", seen.port); });
+      if (guest_from.kind == LiveAddressKind::kUse) {
+        live::Detail([&] {
+          return "guest=" + live::Dotted(shown.address) + fmt::format(":{}", shown.port);
+        });
+      }
+      native_from.sin_family = 2;  // AF_INET, as RecvFrom copies it from the OS
+      native_from.sin_addr = shown.address;
+      native_from.sin_port = shown.port;
+    }
+  } else {
+    ret = socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
+    if (ret != -1 && from_ptr) {
+      live::Detail([&] {
+        return "from=" + live::Dotted(uint32_t(native_from.sin_addr)) +
+               fmt::format(":{}", uint16_t(native_from.sin_port));
+      });
+    }
+  }
   if (from_ptr) {
     from_ptr->sin_family = native_from.sin_family;
     from_ptr->sin_port = native_from.sin_port;
@@ -883,6 +952,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
 #if REX_PLATFORM_WIN32
     uint32_t error_code = WSAGetLastError();
     XThread::SetLastError(error_code);
+    live::ErrDetail(error_code);
 #else
     XThread::SetLastError(0x0);
 #endif
@@ -908,10 +978,54 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
   if (!socket) {
     // WSAENOTSOCK
     XThread::SetLastError(0x2736);
+    live::ErrDetail(0x2736);
     return -1;
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
+  live::Detail([&] {
+    return "to=" + live::Dotted(native_to.sin_addr) +
+           fmt::format(":{}", uint16_t(native_to.sin_port));
+  });
+  const LiveAddress host = live::MapAddress(
+      LiveRoute::kSendTo, {uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port)});
+  if (host.kind == LiveAddressKind::kDrop) {
+    return buf_len;  // not handed to the OS: reported sent, as a lost datagram would be
+  }
+  if (host.kind == LiveAddressKind::kUse) {
+    live::Detail([&] {
+      return "host=" + live::Dotted(host.endpoint.address) + fmt::format(":{}", host.endpoint.port);
+    });
+    if (live::BindBeforeSend(true, socket->bound())) {
+      // The retail proof (round 3): a socket the guest never bound is bound before the OS sees a
+      // send through it, to the endpoint the address hook answers for kAnyLocal, so the OS never
+      // chooses its local address. No answer, or a bind that fails: nothing is handed to the OS.
+      const LiveAddress local = live::MapAddress(LiveRoute::kBind, live::kAnyLocal);
+      if (local.kind != LiveAddressKind::kUse) {
+        XThread::SetLastError(0x2726);  // WSAEINVAL
+        live::ErrDetail(0x2726);
+        return -1;
+      }
+      N_XSOCKADDR_IN native_local;
+      native_local.sin_family = 2;  // AF_INET
+      native_local.sin_addr = local.endpoint.address;
+      native_local.sin_port = local.endpoint.port;
+      std::memset(native_local.x_sin_zero, 0, sizeof(native_local.x_sin_zero));
+      live::Detail([&] {
+        return "bound=" + live::Dotted(local.endpoint.address) +
+               fmt::format(":{}", local.endpoint.port);
+      });
+      const X_STATUS status = socket->Bind(&native_local, sizeof(native_local));
+      if (XFAILED(status)) {
+        const uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(status);
+        XThread::SetLastError(error);
+        live::ErrDetail(error);
+        return -1;
+      }
+      ConnResetOff(*socket);
+    }
+    return socket->SendToEndpoint(buf_ptr, buf_len, flags, host.endpoint);
+  }
   return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
 }
 
@@ -933,13 +1047,13 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
 }  // namespace kernel
 }  // namespace rex
 
-REX_EXPORT(__imp__NetDll_XNetStartup, rex::kernel::xam::NetDll_XNetStartup_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetStartup, rex::kernel::xam::NetDll_XNetStartup_entry, kNet)
 REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
 REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
-REX_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry)
-REX_EXPORT(__imp__NetDll_WSAStartup, rex::kernel::xam::NetDll_WSAStartup_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_WSAStartup, rex::kernel::xam::NetDll_WSAStartup_entry, kNet)
 REX_EXPORT(__imp__NetDll_WSACleanup, rex::kernel::xam::NetDll_WSACleanup_entry)
-REX_EXPORT(__imp__NetDll_WSAGetLastError, rex::kernel::xam::NetDll_WSAGetLastError_entry)
+REX_LIVE_EXPORT(__imp__NetDll_WSAGetLastError, rex::kernel::xam::NetDll_WSAGetLastError_entry, kNet)
 REX_EXPORT(__imp__NetDll_WSARecvFrom, rex::kernel::xam::NetDll_WSARecvFrom_entry)
 REX_EXPORT(__imp__NetDll_WSASendTo, rex::kernel::xam::NetDll_WSASendTo_entry)
 REX_EXPORT(__imp__NetDll_WSAWaitForMultipleEvents,
@@ -948,13 +1062,16 @@ REX_EXPORT(__imp__NetDll_WSACreateEvent, rex::kernel::xam::NetDll_WSACreateEvent
 REX_EXPORT(__imp__NetDll_WSACloseEvent, rex::kernel::xam::NetDll_WSACloseEvent_entry)
 REX_EXPORT(__imp__NetDll_WSAResetEvent, rex::kernel::xam::NetDll_WSAResetEvent_entry)
 REX_EXPORT(__imp__NetDll_WSASetEvent, rex::kernel::xam::NetDll_WSASetEvent_entry)
-REX_EXPORT(__imp__NetDll_XNetGetTitleXnAddr, rex::kernel::xam::NetDll_XNetGetTitleXnAddr_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetGetTitleXnAddr, rex::kernel::xam::NetDll_XNetGetTitleXnAddr_entry,
+                kNet)
 REX_EXPORT(__imp__NetDll_XNetGetDebugXnAddr, rex::kernel::xam::NetDll_XNetGetDebugXnAddr_entry)
 REX_EXPORT(__imp__NetDll_XNetXnAddrToMachineId,
            rex::kernel::xam::NetDll_XNetXnAddrToMachineId_entry)
 REX_EXPORT(__imp__NetDll_XNetInAddrToString, rex::kernel::xam::NetDll_XNetInAddrToString_entry)
-REX_EXPORT(__imp__NetDll_XNetXnAddrToInAddr, rex::kernel::xam::NetDll_XNetXnAddrToInAddr_entry)
-REX_EXPORT(__imp__NetDll_XNetInAddrToXnAddr, rex::kernel::xam::NetDll_XNetInAddrToXnAddr_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetXnAddrToInAddr, rex::kernel::xam::NetDll_XNetXnAddrToInAddr_entry,
+                kNet)
+REX_LIVE_EXPORT(__imp__NetDll_XNetInAddrToXnAddr, rex::kernel::xam::NetDll_XNetInAddrToXnAddr_entry,
+                kNet)
 REX_EXPORT(__imp__NetDll_XNetSetSystemLinkPort,
            rex::kernel::xam::NetDll_XNetSetSystemLinkPort_entry)
 REX_EXPORT(__imp__NetDll_XNetGetEthernetLinkStatus,
@@ -962,23 +1079,23 @@ REX_EXPORT(__imp__NetDll_XNetGetEthernetLinkStatus,
 REX_EXPORT(__imp__NetDll_XNetDnsLookup, rex::kernel::xam::NetDll_XNetDnsLookup_entry)
 REX_EXPORT(__imp__NetDll_XNetDnsRelease, rex::kernel::xam::NetDll_XNetDnsRelease_entry)
 REX_EXPORT(__imp__NetDll_XNetQosServiceLookup, rex::kernel::xam::NetDll_XNetQosServiceLookup_entry)
-REX_EXPORT(__imp__NetDll_XNetQosRelease, rex::kernel::xam::NetDll_XNetQosRelease_entry)
-REX_EXPORT(__imp__NetDll_XNetQosListen, rex::kernel::xam::NetDll_XNetQosListen_entry)
+REX_LIVE_EXPORT(__imp__NetDll_XNetQosRelease, rex::kernel::xam::NetDll_XNetQosRelease_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_XNetQosListen, rex::kernel::xam::NetDll_XNetQosListen_entry, kNet)
 REX_EXPORT(__imp__NetDll_inet_addr, rex::kernel::xam::NetDll_inet_addr_entry)
-REX_EXPORT(__imp__NetDll_socket, rex::kernel::xam::NetDll_socket_entry)
-REX_EXPORT(__imp__NetDll_closesocket, rex::kernel::xam::NetDll_closesocket_entry)
+REX_LIVE_EXPORT(__imp__NetDll_socket, rex::kernel::xam::NetDll_socket_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_closesocket, rex::kernel::xam::NetDll_closesocket_entry, kNet)
 REX_EXPORT(__imp__NetDll_shutdown, rex::kernel::xam::NetDll_shutdown_entry)
 REX_EXPORT(__imp__NetDll_setsockopt, rex::kernel::xam::NetDll_setsockopt_entry)
-REX_EXPORT(__imp__NetDll_ioctlsocket, rex::kernel::xam::NetDll_ioctlsocket_entry)
-REX_EXPORT(__imp__NetDll_bind, rex::kernel::xam::NetDll_bind_entry)
+REX_LIVE_EXPORT(__imp__NetDll_ioctlsocket, rex::kernel::xam::NetDll_ioctlsocket_entry, kNet)
+REX_LIVE_EXPORT(__imp__NetDll_bind, rex::kernel::xam::NetDll_bind_entry, kNet)
 REX_EXPORT(__imp__NetDll_connect, rex::kernel::xam::NetDll_connect_entry)
 REX_EXPORT(__imp__NetDll_listen, rex::kernel::xam::NetDll_listen_entry)
 REX_EXPORT(__imp__NetDll_accept, rex::kernel::xam::NetDll_accept_entry)
 REX_EXPORT(__imp__NetDll_select, rex::kernel::xam::NetDll_select_entry)
 REX_EXPORT(__imp__NetDll_recv, rex::kernel::xam::NetDll_recv_entry)
-REX_EXPORT(__imp__NetDll_recvfrom, rex::kernel::xam::NetDll_recvfrom_entry)
+REX_LIVE_EXPORT(__imp__NetDll_recvfrom, rex::kernel::xam::NetDll_recvfrom_entry, kNet)
 REX_EXPORT(__imp__NetDll_send, rex::kernel::xam::NetDll_send_entry)
-REX_EXPORT(__imp__NetDll_sendto, rex::kernel::xam::NetDll_sendto_entry)
+REX_LIVE_EXPORT(__imp__NetDll_sendto, rex::kernel::xam::NetDll_sendto_entry, kNet)
 REX_EXPORT(__imp__NetDll___WSAFDIsSet, rex::kernel::xam::NetDll___WSAFDIsSet_entry)
 REX_EXPORT(__imp__NetDll_WSASetLastError, rex::kernel::xam::NetDll_WSASetLastError_entry)
 
@@ -1036,7 +1153,31 @@ REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
 REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
 REX_EXPORT_STUB(__imp__NetDll_XNetQosGetListenStats);
-REX_EXPORT_STUB(__imp__NetDll_XNetQosLookup);
+// A real export since the retail online proof (live_hooks.h): it asks net first, with its 13
+// arguments (caller, cxna, apxna, apxnkid, apxnkey, cina, aina, adwServiceId, cProbes,
+// dwBitsPerSec, dwFlags, hEvent, ppxnqos; the last five from the guest stack, read only while a
+// hook is set). With no answer it does exactly what REX_EXPORT_STUB did: the same warning, r3
+// untouched.
+extern "C" REX_FUNC(__imp__NetDll_XNetQosLookup) {
+  namespace live = ::rex::kernel::xam::live;
+  if (live::Active()) {
+    constexpr uint32_t kPointers =
+        (1u << 2) | (1u << 3) | (1u << 4) | (1u << 6) | (1u << 7) | (1u << 12);
+    std::array<uint32_t, 13> args{};
+    for (size_t i = 0; i < args.size(); ++i) {
+      args[i] = uint32_t(rex::ppc::ArgTranslator::GetIntegerArgumentValue(ctx, base, i));
+    }
+    if (const auto answer = live::Consult(live::Ask::kNet, "NetDll_XNetQosLookup", args, base)) {
+      ctx.r3.u64 = *answer;
+      live::EmitResult("NetDll_XNetQosLookup", args, kPointers, *answer, true);
+      return;
+    }
+    live::Emit("NetDll_XNetQosLookup", args, kPointers, "stub", false);
+  }
+  REXKRNL_WARN("{} STUB", "__imp__NetDll_XNetQosLookup");
+}
+static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__NetDll_XNetQosLookup(
+    "__imp__NetDll_XNetQosLookup", &__imp__NetDll_XNetQosLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetRegisterKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
