@@ -6,13 +6,23 @@
  * @license     BSD 3-Clause License
  */
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
+
+#include <toml++/toml.hpp>
 
 // Test cvars
 REXCVAR_DEFINE_BOOL(test_bool_flag, false, "Test", "Test boolean flag");
@@ -596,5 +606,220 @@ TEST_CASE("cvar LoadConfig reads a file under a non-ASCII folder", "[cvar][utf8]
 
   std::filesystem::remove(config_path);
   std::filesystem::remove(dir);
+  rex::cvar::testing::ResetAllForTesting();
+}
+
+//=============================================================================
+// Settings save writes valid TOML ([toml])
+//
+// String values reach the settings file from the F4 overlay, the command line and the environment, so
+// they can hold any byte. The save must write each one as a TOML string that toml++ (the reader
+// LoadConfig uses) reads back unchanged, and must never write a line that would make LoadConfig drop
+// the whole file. Values are made up; the path has the shape of a real user folder ("\U").
+// This file stays ASCII: control and non-ASCII bytes are \x escapes, split before a following letter
+// or digit.
+//=============================================================================
+
+// Defaults are "d", which no test value equals, so every set value is "modified" and is written.
+REXCVAR_DEFINE_STRING(test_toml_value, "d", "TestToml", "String value under test (TOML save)");
+REXCVAR_DEFINE_STRING(test_toml_good, "d", "TestToml", "Good neighbour of a bad value (TOML save)");
+REXCVAR_DEFINE_STRING(test_toml_v00, "d", "TestToml", "Round trip value 0");
+REXCVAR_DEFINE_STRING(test_toml_v01, "d", "TestToml", "Round trip value 1");
+REXCVAR_DEFINE_STRING(test_toml_v02, "d", "TestToml", "Round trip value 2");
+REXCVAR_DEFINE_STRING(test_toml_v03, "d", "TestToml", "Round trip value 3");
+REXCVAR_DEFINE_STRING(test_toml_v04, "d", "TestToml", "Round trip value 4");
+REXCVAR_DEFINE_STRING(test_toml_v05, "d", "TestToml", "Round trip value 5");
+REXCVAR_DEFINE_STRING(test_toml_v06, "d", "TestToml", "Round trip value 6");
+REXCVAR_DEFINE_STRING(test_toml_v07, "d", "TestToml", "Round trip value 7");
+REXCVAR_DEFINE_STRING(test_toml_v08, "d", "TestToml", "Round trip value 8");
+REXCVAR_DEFINE_STRING(test_toml_v09, "d", "TestToml", "Round trip value 9");
+REXCVAR_DEFINE_STRING(test_toml_v10, "d", "TestToml", "Round trip value 10");
+REXCVAR_DEFINE_STRING(test_toml_v11, "d", "TestToml", "Round trip value 11");
+REXCVAR_DEFINE_STRING(test_toml_v12, "d", "TestToml", "Round trip value 12");
+REXCVAR_DEFINE_STRING(test_toml_v13, "d", "TestToml", "Round trip value 13");
+REXCVAR_DEFINE_STRING(test_toml_v14, "d", "TestToml", "Round trip value 14");
+REXCVAR_DEFINE_STRING(test_toml_v15, "d", "TestToml", "Round trip value 15");
+
+namespace {
+
+struct TomlCase {
+  const char* label;
+  std::string value;
+};
+
+// The values every string-save test runs over (index i also names round trip cvar test_toml_v<i>).
+const std::vector<TomlCase>& TomlValues() {
+  static const std::vector<TomlCase> values = {
+      {"path", "C:\\Users\\someone\\doa4\\user data"},
+      {"trailing backslash", "C:\\"},
+      {"quote", "say \"hi\""},
+      {"tab 0x09", "a\x09" "b"},
+      {"LF 0x0A", "line1\x0A" "line2"},
+      {"CR 0x0D", "cr\x0D" "x"},
+      {"0x08", "bs\x08"},
+      {"0x0C", "ff\x0C"},
+      {"0x01", "one\x01"},
+      {"0x1F", "us\x1F"},
+      {"0x07", "bell\x07"},
+      {"0x7F", "del\x7F"},
+      {"literal \\u0041", "\\u0041"},
+      {"injection", "\" injected = 1\x0A" "x = \""},
+      {"UTF-8", "H\xC3\xA9" "l\xC3\xA8" "ne \xE6\x97\xA5\xE6\x9C\xAC"},
+      {"empty", ""},
+  };
+  return values;
+}
+
+std::string RoundTripName(size_t index) {
+  char name[32];
+  std::snprintf(name, sizeof(name), "test_toml_v%02zu", index);
+  return name;
+}
+
+std::string HexBytes(std::string_view text) {
+  std::string out;
+  for (unsigned char c : text) {
+    char hex[4];
+    std::snprintf(hex, sizeof(hex), "%02X ", static_cast<unsigned>(c));
+    out += hex;
+  }
+  return out;
+}
+
+// Parses text with toml++, the reader LoadConfig uses. A parse error is a failure naming which output
+// it was and toml++'s message; the case then goes on, so both outputs are always judged.
+std::optional<toml::table> ParseOrFail(const std::string& text, const char* which) {
+  try {
+    return toml::parse(std::string_view(text));
+  } catch (const toml::parse_error& err) {
+    FAIL_CHECK(which << " does not parse: " << err.description() << " | text bytes: " << HexBytes(text));
+    return std::nullopt;
+  }
+}
+
+std::string ReadString(const toml::table& table, const std::string& key) {
+  return table[key].value<std::string>().value_or(std::string("<key absent>"));
+}
+
+}  // namespace
+
+TEST_CASE("cvar SerializeToTOML string values parse back", "[cvar][toml]") {
+  rex::cvar::testing::ResetAllForTesting();
+  const int index = GENERATE(range(0, 16));
+  REQUIRE(TomlValues().size() == 16);
+  const TomlCase& tc = TomlValues()[static_cast<size_t>(index)];
+  const size_t byte_length = tc.value.size();
+  const std::string bytes = HexBytes(tc.value);
+  CAPTURE(index, tc.label, byte_length, bytes);
+
+  REQUIRE(rex::cvar::SetFlagByName("test_toml_value", tc.value));
+  REQUIRE(rex::cvar::GetFlagByName("test_toml_value") == tc.value);
+
+  if (auto table = ParseOrFail(rex::cvar::SerializeToTOML("TestToml"), "SerializeToTOML(\"TestToml\")")) {
+    CHECK(ReadString(*table, "test_toml_value") == tc.value);
+  }
+  if (auto table = ParseOrFail(rex::cvar::SerializeToTOML(), "SerializeToTOML()")) {
+    CHECK(ReadString(*table, "test_toml_value") == tc.value);
+  }
+
+  rex::cvar::testing::ResetAllForTesting();
+}
+
+TEST_CASE("cvar SerializeToTOML escapes exactly", "[cvar][toml]") {
+  rex::cvar::testing::ResetAllForTesting();
+
+  REQUIRE(rex::cvar::SetFlagByName("test_toml_value", "us\x1F"));
+  CHECK(rex::cvar::SerializeToTOML("TestToml") == "test_toml_value = \"us\\u001F\"\n");
+
+  REQUIRE(rex::cvar::SetFlagByName("test_toml_value", "plain_value"));
+  CHECK(rex::cvar::SerializeToTOML("TestToml") == "test_toml_value = \"plain_value\"\n");
+
+  rex::cvar::testing::ResetAllForTesting();
+}
+
+TEST_CASE("cvar SaveConfig round trip through LoadConfig", "[cvar][toml]") {
+  rex::cvar::testing::ResetAllForTesting();
+  const auto save_path = std::filesystem::temp_directory_path() / "test_toml_round_trip.toml";
+  std::filesystem::remove(save_path);
+
+  const auto& values = TomlValues();
+  for (size_t i = 0; i < values.size(); ++i) {
+    REQUIRE(rex::cvar::SetFlagByName(RoundTripName(i), values[i].value));
+  }
+
+  rex::cvar::SaveConfig(save_path);
+  REQUIRE(std::filesystem::exists(save_path));
+  rex::cvar::testing::ResetAllForTesting();
+  rex::cvar::LoadConfig(save_path);
+
+  for (size_t i = 0; i < values.size(); ++i) {
+    const std::string bytes = HexBytes(values[i].value);
+    CAPTURE(i, values[i].label, bytes);
+    CHECK(rex::cvar::GetFlagByName(RoundTripName(i)) == values[i].value);
+  }
+  CHECK_NOTHROW(static_cast<void>(toml::parse_file(rex::path_to_utf8(save_path))));
+
+  std::filesystem::remove(save_path);
+  rex::cvar::testing::ResetAllForTesting();
+}
+
+TEST_CASE("cvar SerializeToTOML leaves out a line that would not load", "[cvar][toml]") {
+  struct BadCase {
+    const char* label;
+    const char* cvar;   // the cvar given the bad value
+    std::string value;  // set through SetFlagByName
+    bool by_category;   // read through SerializeToTOML("TestToml"), else SerializeToTOML()
+  };
+  static const std::vector<BadCase> bad_cases = {
+      {"invalid byte 0xFF", "test_toml_value", "ok\xFF", true},
+      {"overlong C0 80", "test_toml_value", "\xC0\x80", true},
+      {"surrogate ED A0 80", "test_toml_value", "\xED\xA0\x80", true},
+      {"trailing lead byte C3", "test_toml_value", "end\xC3", true},
+      {"uint64 above INT64_MAX", "test_uint64_flag", "18446744073709551615", false},
+  };
+
+  rex::cvar::testing::ResetAllForTesting();
+  const int index = GENERATE(range(0, 5));
+  REQUIRE(bad_cases.size() == 5);
+  const BadCase& bc = bad_cases[static_cast<size_t>(index)];
+  const std::string bytes = HexBytes(bc.value);
+  CAPTURE(index, bc.label, bytes);
+
+  REQUIRE(rex::cvar::SetFlagByName("test_toml_good", "good value"));
+  REQUIRE(rex::cvar::SetFlagByName(bc.cvar, bc.value));
+
+  const std::string text =
+      bc.by_category ? rex::cvar::SerializeToTOML("TestToml") : rex::cvar::SerializeToTOML();
+  if (auto table = ParseOrFail(text, bc.by_category ? "SerializeToTOML(\"TestToml\")" : "SerializeToTOML()")) {
+    CHECK_FALSE(table->contains(bc.cvar));
+    CHECK(ReadString(*table, "test_toml_good") == "good value");
+  }
+
+  rex::cvar::testing::ResetAllForTesting();
+}
+
+TEST_CASE("cvar SaveConfig keeps every loadable value", "[cvar][toml]") {
+  rex::cvar::testing::ResetAllForTesting();
+  const auto save_path = std::filesystem::temp_directory_path() / "test_toml_keeps_loadable.toml";
+  std::filesystem::remove(save_path);
+
+  const auto& values = TomlValues();
+  for (size_t i = 0; i < values.size(); ++i) {
+    REQUIRE(rex::cvar::SetFlagByName(RoundTripName(i), values[i].value));
+  }
+  REQUIRE(rex::cvar::SetFlagByName("test_uint64_flag", "18446744073709551615"));
+
+  rex::cvar::SaveConfig(save_path);
+  rex::cvar::testing::ResetAllForTesting();
+  rex::cvar::LoadConfig(save_path);
+
+  for (size_t i = 0; i < values.size(); ++i) {
+    const std::string bytes = HexBytes(values[i].value);
+    CAPTURE(i, values[i].label, bytes);
+    CHECK(rex::cvar::GetFlagByName(RoundTripName(i)) == values[i].value);
+  }
+  CHECK(rex::cvar::GetFlagByName("test_uint64_flag") == "999999999999");
+
+  std::filesystem::remove(save_path);
   rex::cvar::testing::ResetAllForTesting();
 }
