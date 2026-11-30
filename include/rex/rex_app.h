@@ -21,6 +21,7 @@
 #include <thread>
 
 #include <rex/image_info.h>
+#include <rex/input/box_input.h>
 #include <rex/runtime.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
@@ -119,6 +120,22 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// Called from the guest's input polls, on any thread: read only thread-safe
   /// state.
   virtual bool OnHoldsGuestUser(uint32_t /*user_index*/) { return false; }
+
+  /// What B / Esc does on a XAM message box (title, text, buttons and
+  /// user_index in `info`, valid only during the call): the SDK default (one
+  /// button: press it; two or more: press the last), nothing, or press a given
+  /// button. Called once per box when the guest shows it, on the guest's
+  /// thread (any thread): read only thread-safe state.
+  virtual rex::input::box::BackAnswer OnMessageBoxBack(
+      const rex::input::box::BoxInfo& /*info*/) {
+    return rex::input::box::BackAnswer::Default();
+  }
+
+  /// While this returns true the app's own menu is open over the XAM boxes:
+  /// they take no pad, key or mouse answer and wait for it to close. Called
+  /// from the boxes' draws (UI thread) and may be called on any thread: read
+  /// only thread-safe state.
+  virtual bool OnAppMenuOpen() { return false; }
 
   /// Called before cleanup begins. Release custom resources here.
   virtual void OnShutdown() {}

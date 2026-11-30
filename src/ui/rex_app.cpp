@@ -31,6 +31,7 @@
 #include <rex/audio/sdl/sdl_audio_system.h>
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
+#include <rex/kernel/xam/module.h>
 #include <rex/system.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
@@ -228,11 +229,17 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
       input_sys->SetActiveCallback([this]() {
         if (OnBlocksGuestInput())
           return false;
+        // A XAM box (message box, typing box) is open: the guest sees an untouched pad (spec 6.2).
+        if (rex::kernel::xam::xeXamIsUIActive())
+          return false;
         if (!debug_overlay_ && !console_overlay_ && !settings_overlay_)
           return true;
         return !imgui_drawer_->GetIO().WantCaptureMouse;
       });
       input_sys->SetGuestHoldCallback([this](uint32_t user_index) { return OnHoldsGuestUser(user_index); });
+      input_sys->SetMessageBoxHooks(
+          [this](const rex::input::box::BoxInfo& info) { return OnMessageBoxBack(info); },
+          [this]() { return OnAppMenuOpen(); });
     }
   }
 

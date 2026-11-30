@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/input/box_input.h>
 #include <rex/input/input.h>
 #include <rex/input/input_driver.h>
 #include <rex/system/interfaces/input.h>
@@ -61,8 +62,47 @@ class InputSystem : public system::IInputSystem {
     guest_hold_ = std::move(callback);
   }
 
+  // --- XAM message boxes (box_input.h) ---
+
+  // The app's answers for the boxes (ReXApp::OnMessageBoxBack, OnAppMenuOpen).
+  // Set once before the guest runs; called on any thread.
+  void SetMessageBoxHooks(std::function<box::BackAnswer(const box::BoxInfo&)> back,
+                          std::function<bool()> app_menu_open);
+  // The app's B / Esc rule for a box; BackAnswer::Default() when unset.
+  box::BackAnswer MessageBoxBack(const box::BoxInfo& info) const;
+  // Whether the app's own menu is open over the boxes; false when unset.
+  bool AppMenuOpen() const;
+
+  // UI thread, when a box closes by a pad press: GetState gives `slot` a neutral
+  // state until its buttons are all up, it is gone, or box::kHoldBoundMs have
+  // passed. slot > 3 or buttons 0 holds nothing (PB11).
+  void StartBoxHold(uint32_t slot, uint16_t buttons);
+  // On every box close: every driver ignores the keys down now until their
+  // key-up (InputDriver::HoldKeysDownNow, PB12).
+  void HoldKeysDownNow();
+
+  // Test-only (DOA4_TEST_BOX): presses the boxes add to the slot they read
+  // (box::ApplyTestSeam). Set once on the UI thread before any box opens and
+  // read only on the UI thread: no lock (PB14).
+  void SetTestBoxPresses(std::vector<box::TestPress> presses) {
+    test_box_presses_ = std::move(presses);
+  }
+  std::vector<box::TestPress> TestBoxPresses() const { return test_box_presses_; }
+
  private:
+  // True while `user_index`'s box hold lasts; ends it (and logs "live again"
+  // once) when box::HoldEnds says so. Any thread.
+  bool BoxHoldActive(uint32_t user_index);
+
+  std::function<bool()> active_callback_;
   std::function<bool(uint32_t)> guest_hold_;
+  std::function<box::BackAnswer(const box::BoxInfo&)> box_back_;
+  std::function<bool()> app_menu_open_;
+  std::vector<box::TestPress> test_box_presses_;
+  // Per slot: the box hold's deadline in steady-clock ms (0 = no hold), and the
+  // buttons it waits for (for the log).
+  std::atomic<int64_t> box_hold_deadline_[4]{};
+  std::atomic<uint16_t> box_hold_buttons_[4]{};
   rex::ui::Window* window_ = nullptr;
 
   std::vector<std::unique_ptr<InputDriver>> drivers_;

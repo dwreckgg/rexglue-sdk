@@ -48,6 +48,11 @@ class InputDriver {
 
   virtual void OnWindowAvailable(rex::ui::Window* /*window*/) {}
 
+  // A message box just closed (InputSystem::HoldKeysDownNow, UI thread): a
+  // driver fed by host keys ignores every key down now until its key-up, so
+  // the closing Enter / Esc never reaches the guest. Others do nothing.
+  virtual void HoldKeysDownNow() {}
+
   void set_is_active_callback(std::function<bool()> is_active_callback) {
     is_active_callback_ = is_active_callback;
   }

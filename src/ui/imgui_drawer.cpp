@@ -37,9 +37,11 @@ static_assert(sizeof(ImmediateVertex) == sizeof(ImDrawVert), "Vertex types must 
 ImGuiDrawer::ImGuiDrawer(rex::ui::Window* window, size_t z_order, FontSetupCallback font_setup)
     : window_(window), z_order_(z_order), font_setup_(std::move(font_setup)) {
   Initialize();
+  window_->AddListener(this);
 }
 
 ImGuiDrawer::~ImGuiDrawer() {
+  window_->RemoveListener(this);
   SetPresenter(nullptr);
   SetWindowTextInputActive(false);
   if (!dialogs_.empty()) {
@@ -69,6 +71,10 @@ void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
     // a dialog's Draw function, re-registering the ImGuiDrawer may result in
     // ImGui being drawn multiple times in the current frame.
     window_->AddInputListener(this, z_order_);
+    // Key-ups made while nothing listened never arrived: forget every run (PB15). XAM dialogs are
+    // constructed (and so added) on a guest thread, so the reset itself runs on the UI thread, at
+    // the next key event or draw (TakeKeyRunsReset).
+    key_runs_reset_pending_.store(true, std::memory_order_release);
     if (presenter_) {
       presenter_->AddUIDrawerFromUIThread(this, z_order_);
     }
@@ -401,6 +407,9 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
 
   ImGui::NewFrame();
 
+  // Before any dialog reads KeyStale this frame.
+  TakeKeyRunsReset();
+
   assert_true(!IsDrawingDialogs());
   dialog_loop_next_index_ = 0;
   while (dialog_loop_next_index_ < dialogs_.size()) {
@@ -614,8 +623,27 @@ void ImGuiDrawer::OnKey(KeyEvent& e, bool is_down) {
   io.AddKeyEvent(ImGuiMod_Shift, e.is_shift_pressed());
   io.AddKeyEvent(ImGuiMod_Alt, e.is_alt_pressed());
   io.AddKeyEvent(ImGuiMod_Super, e.is_super_pressed());
+  // A key held from before this listener existed first arrives as an auto-repeat: KeyRuns marks it
+  // stale until its key-up, so a message box never takes it as a fresh press (PB15).
+  TakeKeyRunsReset();
+  key_runs_.OnKey(static_cast<uint16_t>(e.virtual_key()), is_down, e.prev_state());
   if (auto imGuiKey = VirtualKeyToImGuiKey(e.virtual_key()); imGuiKey) {
     io.AddKeyEvent(*imGuiKey, is_down);
+  }
+}
+
+bool ImGuiDrawer::KeyStale(VirtualKey vk) const {
+  return key_runs_.Stale(static_cast<uint16_t>(vk));
+}
+
+void ImGuiDrawer::OnLostFocus(UISetupEvent& e) {
+  (void)e;
+  key_runs_.Reset();
+}
+
+void ImGuiDrawer::TakeKeyRunsReset() {
+  if (key_runs_reset_pending_.exchange(false, std::memory_order_acq_rel)) {
+    key_runs_.Reset();
   }
 }
 

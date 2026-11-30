@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <rex/input/box_input.h>
 #include <rex/input/input_driver.h>
 #include <rex/ui/window_listener.h>
 
@@ -37,6 +38,8 @@ class MnkInputDriver final : public InputDriver,
                         X_INPUT_KEYSTROKE* out_keystroke) override;
 
   void OnWindowAvailable(rex::ui::Window* window) override;
+  // Masks every key (and mouse button) down now until its key-up (PB12).
+  void HoldKeysDownNow() override;
 
   // WindowInputListener
   void OnKeyDown(rex::ui::KeyEvent& e) override;
@@ -62,6 +65,8 @@ class MnkInputDriver final : public InputDriver,
 
   std::mutex state_mutex_;
   bool key_down_[256] = {};
+  // Keys down when a message box closed: counted as up until their key-up.
+  rex::input::box::HeldKeys held_;
 
   // Mouse delta tracking
   int32_t mouse_dx_ = 0;

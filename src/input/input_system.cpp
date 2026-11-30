@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 #include <rex/dbg.h>
@@ -66,6 +67,71 @@ void InputSystem::SetActiveCallback(std::function<bool()> callback) {
   for (auto& driver : drivers_) {
     driver->set_is_active_callback(callback);
   }
+  active_callback_ = std::move(callback);
+}
+
+namespace {
+int64_t SteadyNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace
+
+void InputSystem::SetMessageBoxHooks(std::function<box::BackAnswer(const box::BoxInfo&)> back,
+                                     std::function<bool()> app_menu_open) {
+  box_back_ = std::move(back);
+  app_menu_open_ = std::move(app_menu_open);
+}
+
+box::BackAnswer InputSystem::MessageBoxBack(const box::BoxInfo& info) const {
+  return box_back_ ? box_back_(info) : box::BackAnswer::Default();
+}
+
+bool InputSystem::AppMenuOpen() const {
+  return app_menu_open_ ? app_menu_open_() : false;
+}
+
+void InputSystem::StartBoxHold(uint32_t slot, uint16_t buttons) {
+  if (slot > 3 || buttons == 0) {
+    return;
+  }
+  box_hold_buttons_[slot].store(buttons, std::memory_order_relaxed);
+  box_hold_deadline_[slot].store(SteadyNowMs() + box::kHoldBoundMs, std::memory_order_release);
+  REXLOG_INFO("[input] box hold: slot {} neutral until its buttons 0x{:04X} are up", slot,
+              buttons);
+}
+
+void InputSystem::HoldKeysDownNow() {
+  for (auto& driver : drivers_) {
+    driver->HoldKeysDownNow();
+  }
+}
+
+bool InputSystem::BoxHoldActive(uint32_t user_index) {
+  if (user_index > 3) {
+    return false;
+  }
+  int64_t deadline = box_hold_deadline_[user_index].load(std::memory_order_acquire);
+  if (deadline == 0) {
+    return false;
+  }
+  // GetRawState never blocks (a try-lock: BUSY keeps the hold), so guest threads may call it (PB19).
+  X_INPUT_STATE raw = {};
+  const X_RESULT read_result = GetRawState(user_index, &raw);
+  const box::PadRead read = read_result == X_ERROR_SUCCESS ? box::PadRead::kOk
+                            : read_result == X_ERROR_BUSY  ? box::PadRead::kBusy
+                                                           : box::PadRead::kGone;
+  if (!box::HoldEnds(read, static_cast<uint16_t>(raw.gamepad.buttons), SteadyNowMs(), deadline)) {
+    return true;
+  }
+  // Two guest threads read user 0; the one that clears this deadline logs. A newer hold started
+  // meanwhile has another deadline, so it is never cleared here.
+  if (box_hold_deadline_[user_index].compare_exchange_strong(deadline, 0,
+                                                             std::memory_order_acq_rel)) {
+    REXLOG_INFO("[input] box hold: slot {} live again", user_index);
+  }
+  return false;
 }
 
 X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
@@ -141,6 +207,11 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   if (!first_result && guest_hold_ && guest_hold_(user_index)) {
     NeutralGuestState(&merged);
   }
+  // The SDK's box hold (PB11): the pad whose press closed a XAM message box, until released.
+  // Checked on every call so the hold can end; OR'd with the app hold above.
+  if (BoxHoldActive(user_index) && !first_result) {
+    NeutralGuestState(&merged);
+  }
   // The guest never sees the Guide bit; user 0 also gets the test buttons (pad_remap.h).
   const uint16_t test_bits = test_buttons_.load(std::memory_order_relaxed);
   const X_RESULT result =
@@ -200,11 +271,24 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
 
   bool any_connected = false;
   for (auto& driver : drivers_) {
-    X_RESULT result = driver->GetKeystroke(user_index, flags, out_keystroke);
+    X_INPUT_KEYSTROKE keystroke = {};
+    X_RESULT result = driver->GetKeystroke(user_index, flags, out_keystroke ? &keystroke : nullptr);
     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
       any_connected = true;
     }
-    if (result == X_ERROR_SUCCESS || result == X_ERROR_EMPTY) {
+    if (result == X_ERROR_SUCCESS) {
+      // PB16: the driver has consumed its event; while input is inactive (a box or overlay) or the
+      // user is under the app hold or the box hold, the guest gets no keystroke.
+      if ((active_callback_ && !active_callback_()) ||
+          (guest_hold_ && guest_hold_(user_index)) || BoxHoldActive(user_index)) {
+        return X_ERROR_EMPTY;
+      }
+      if (out_keystroke) {
+        *out_keystroke = keystroke;
+      }
+      return result;
+    }
+    if (result == X_ERROR_EMPTY) {
       return result;
     }
   }

@@ -16,12 +16,21 @@
 #include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 
+#include <fmt/format.h>
 #include <imgui.h>
+
+#include <array>
+#include <string>
+#include <vector>
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
                     "Don't display any UI, using defaults for prompts as needed");
 #include <rex/kernel/xam/private.h>
 #include <rex/hook.h>
+#include <rex/input/box_input.h>
+#include <rex/input/input.h>
+#include <rex/input/input_system.h>
+#include <rex/ui/virtual_key.h>
 #include <rex/types.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread.h>
@@ -217,16 +226,126 @@ u32 XamIsUIActive_entry() {
   return xeXamIsUIActive();
 }
 
+// --- Pad, Enter and Esc on the boxes (rex::input::box holds the rules) ---
+
+namespace box = rex::input::box;
+
+namespace {
+
+rex::input::InputSystem* BoxInputSystem() {
+  const Runtime* emulator = REX_KERNEL_STATE()->emulator();
+  return emulator ? static_cast<rex::input::InputSystem*>(emulator->input_system()) : nullptr;
+}
+
+std::string RouteText(const box::Step& step) {
+  return step.route == box::Route::kPad ? fmt::format("pad slot {}", step.slot) : "key";
+}
+
+// The highlighted button's look (PB5): hovered colour and a 2 px white border.
+void PushHighlight() {
+  const ImVec4 hovered = ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered);
+  ImGui::PushStyleColor(ImGuiCol_Button, hovered);
+  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f);
+}
+void PopHighlight() {
+  ImGui::PopStyleVar();
+  ImGui::PopStyleColor(2);
+}
+
+// One box's pad and key reading, UI thread only (the box's draw): builds a box::Frame each draw
+// from GetRawState (physical buttons) and ImGui's key state, applies the test seam and steps
+// box::BoxInput.
+class BoxSession {
+ public:
+  BoxSession(uint32_t user_index, int button_count, uint32_t active_button, int back_button,
+             bool moves)
+      : user_index_(user_index),
+        input_(user_index, button_count, active_button, back_button, moves) {}
+
+  // At the top of every OnDraw: counts draws (frame 1 = the first) and, on the first, reads the
+  // test presses (set before any box opens, read on the UI thread only: PB14).
+  void NextDraw(rex::input::InputSystem* is) {
+    if (frame_ == 0 && is) {
+      seam_ = is->TestBoxPresses();
+    }
+    ++frame_;
+  }
+
+  // One step. confirm_key: whether Enter counts this frame (the typing box's field takes it while
+  // active, PB13). menu_open: AppMenuOpen() this frame.
+  box::Step Tick(rex::input::InputSystem* is, rex::ui::ImGuiDrawer* drawer, bool confirm_key,
+                 bool menu_open) {
+    box::Frame f;
+    for (uint32_t slot = 0; slot < 4 && is; ++slot) {
+      rex::input::X_INPUT_STATE raw = {};
+      const X_RESULT result = is->GetRawState(slot, &raw);
+      if (result == X_ERROR_SUCCESS) {
+        f.pads[slot].read = box::PadRead::kOk;
+        f.pads[slot].buttons = static_cast<uint16_t>(raw.gamepad.buttons);
+        f.pads[slot].lx = static_cast<int16_t>(raw.gamepad.thumb_lx);
+      } else if (result == X_ERROR_BUSY) {
+        f.pads[slot].read = box::PadRead::kBusy;
+      } else {
+        f.pads[slot].read = box::PadRead::kGone;
+      }
+    }
+    // A key counts as down only when ImGui has it down and its run began while the drawer listened
+    // (PB15).
+    auto key = [drawer](ImGuiKey imgui_key, rex::ui::VirtualKey vk) {
+      return ImGui::IsKeyDown(imgui_key) && !drawer->KeyStale(vk);
+    };
+    f.keys.confirm = confirm_key && (key(ImGuiKey_Enter, rex::ui::VirtualKey::kReturn) ||
+                                     key(ImGuiKey_KeypadEnter, rex::ui::VirtualKey::kReturn));
+    f.keys.back = key(ImGuiKey_Escape, rex::ui::VirtualKey::kEscape);
+    f.keys.left = key(ImGuiKey_LeftArrow, rex::ui::VirtualKey::kLeft);
+    f.keys.right = key(ImGuiKey_RightArrow, rex::ui::VirtualKey::kRight);
+    rex::ui::Window* window = drawer->window();
+    f.focus = window && window->HasFocus();
+    f.app_menu_open = menu_open;
+    // The hold is about physical buttons (PB11, R7): keep the raw reads from before the seam.
+    raw_seen_ = f.pads;
+    box::ApplyTestSeam(seam_, frame_, user_index_ <= 3 ? static_cast<int>(user_index_) : 0, &f);
+    return input_.Update(f);
+  }
+
+  // The RAW buttons of `slot` in the last Tick (never the test seam's bits; 0 unless that read was
+  // OK), for the box hold: with the seam on and no pad the hold gets 0 and holds nothing (R7).
+  uint16_t PadButtons(int slot) const {
+    return slot >= 0 && slot <= 3 && raw_seen_[slot].read == box::PadRead::kOk
+               ? raw_seen_[slot].buttons
+               : uint16_t{0};
+  }
+  int highlight() const { return input_.highlight(); }
+  bool seam_on() const { return !seam_.empty(); }
+
+ private:
+  uint32_t user_index_;
+  box::BoxInput input_;
+  std::vector<box::TestPress> seam_;
+  int frame_ = 0;
+  std::array<box::PadSample, 4> raw_seen_{};
+};
+
+}  // namespace
+
 class MessageBoxDialog : public XamDialog {
  public:
+  // user_index: the guest's (0-3 names the pad; anything else = the first pad pressed).
+  // back_button: box::ResolveBack's result (-1 = B / Esc does nothing).
   MessageBoxDialog(rex::ui::ImGuiDrawer* imgui_drawer, std::string title, std::string description,
-                   std::vector<std::string> buttons, uint32_t default_button)
+                   std::vector<std::string> buttons, uint32_t default_button, uint32_t user_index,
+                   int back_button)
       : XamDialog(imgui_drawer),
         title_(title),
         description_(description),
         buttons_(std::move(buttons)),
         default_button_(default_button),
-        chosen_button_(default_button) {
+        chosen_button_(default_button),
+        user_index_(user_index),
+        back_button_(back_button),
+        session_(user_index, static_cast<int>(buttons_.size()), default_button, back_button,
+                 /*moves=*/true) {
     if (!title_.size()) {
       title_ = "Message Box";
     }
@@ -235,42 +354,105 @@ class MessageBoxDialog : public XamDialog {
   uint32_t chosen_button() const { return chosen_button_; }
 
   void OnDraw(ImGuiIO& io) override {
-    bool first_draw = false;
+    rex::input::InputSystem* is = BoxInputSystem();
+    session_.NextDraw(is);
+    const bool menu_open = is && is->AppMenuOpen();
+    if (!logged_open_) {
+      logged_open_ = true;
+      REXKRNL_INFO("[xam][box] open \"{}\" user {} buttons {} highlight {} back {}{}", title_,
+                   user_index_, buttons_.size(), session_.highlight(),
+                   back_button_ >= 0 ? fmt::format("button {}", back_button_) : "nothing",
+                   session_.seam_on() ? " test seam on" : "");
+    }
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
       has_opened_ = true;
-      first_draw = true;
     }
     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
       if (description_.size()) {
         ImGui::Text("%s", description_.c_str());
       }
-      if (first_draw) {
-        ImGui::SetKeyboardFocusHere();
+      // Pad and keys first, so a press closes the box on the frame it goes down.
+      const box::Step step = session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+      if (step.back_ignored && !logged_back_ignored_) {
+        logged_back_ignored_ = true;
+        REXKRNL_INFO("[xam][box] back press ignored on \"{}\"", title_);
+      }
+      if (step.press >= 0 && !answered_) {
+        if (step.route == box::Route::kPad && is) {
+          // Before Close(): the hold is in place before the guest's input turns active (PB11).
+          is->StartBoxHold(static_cast<uint32_t>(step.slot), session_.PadButtons(step.slot));
+        }
+        Answer(step.press, RouteText(step));
+      }
+      // While the app's menu is over the box, its buttons take neither its pad nav nor the mouse
+      // (PB18).
+      if (menu_open) {
+        ImGui::BeginDisabled();
       }
       for (size_t i = 0; i < buttons_.size(); ++i) {
-        if (ImGui::Button(buttons_[i].c_str())) {
-          chosen_button_ = static_cast<uint32_t>(i);
-          ImGui::CloseCurrentPopup();
-          Close();
+        const bool highlighted = static_cast<int>(i) == session_.highlight();
+        if (highlighted) {
+          PushHighlight();
+        }
+        const bool clicked = ImGui::Button(buttons_[i].c_str());
+        if (highlighted) {
+          PopHighlight();
+        }
+        if (clicked && !menu_open && !answered_) {
+          Answer(static_cast<int>(i), "mouse");
         }
         ImGui::SameLine();
+      }
+      if (menu_open) {
+        ImGui::EndDisabled();
       }
       ImGui::Spacing();
       ImGui::Spacing();
       ImGui::EndPopup();
-    } else {
-      Close();
+    } else if (!answered_) {
+      // Another popup closed this one (the app's menu opened its own at level 0): never answer
+      // (PB17). While the menu is open the box waits undrawn, still tracking edges (acting is gated
+      // by the menu, PB8); on the first draw with the menu closed it reopens, and that step
+      // re-baselines (the menu went from open to closed).
+      if (menu_open) {
+        session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+      } else {
+        has_opened_ = false;
+        if (!logged_reopened_) {
+          logged_reopened_ = true;
+          REXKRNL_INFO("[xam][box] reopened \"{}\" after another popup closed it", title_);
+        }
+      }
     }
   }
 
  private:
+  // Every close (pad, key or mouse) masks the keys down now (PB12).
+  void Answer(int button, const std::string& route) {
+    answered_ = true;
+    chosen_button_ = static_cast<uint32_t>(button);
+    if (rex::input::InputSystem* is = BoxInputSystem()) {
+      is->HoldKeysDownNow();
+    }
+    REXKRNL_INFO("[xam][box] answered button {} by {}", button, route);
+    ImGui::CloseCurrentPopup();
+    Close();
+  }
+
   bool has_opened_ = false;
   std::string title_;
   std::string description_;
   std::vector<std::string> buttons_;
   uint32_t default_button_ = 0;
   uint32_t chosen_button_ = 0;
+  uint32_t user_index_ = 0;
+  int back_button_ = -1;
+  BoxSession session_;
+  bool answered_ = false;
+  bool logged_open_ = false;
+  bool logged_back_ignored_ = false;
+  bool logged_reopened_ = false;
 };
 
 // https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/
@@ -346,8 +528,16 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
     const Runtime* emulator = REX_KERNEL_STATE()->emulator();
     ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
     if (imgui_drawer) {
+      // The app's B / Esc rule for this box (ReXApp::OnMessageBoxBack), asked here on the guest's
+      // thread while title, text and buttons are alive.
+      rex::input::InputSystem* is = BoxInputSystem();
+      const box::BoxInfo info{title, text, &buttons, uint32_t(user_index)};
+      const int back_button =
+          box::ResolveBack(is ? is->MessageBoxBack(info) : box::BackAnswer::Default(),
+                           static_cast<int>(buttons.size()));
       result = xeXamDispatchDialog<MessageBoxDialog>(
-          new MessageBoxDialog(imgui_drawer, title, text, buttons, active_button),
+          new MessageBoxDialog(imgui_drawer, title, text, buttons, active_button,
+                               uint32_t(user_index), back_button),
           close, overlapped.guest_address());
     } else {
       // Fallback to headless if no drawer available
@@ -363,14 +553,18 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
 
 class KeyboardInputDialog : public XamDialog {
  public:
+  // user_index: the guest's (0-3 names the pad; anything else = the first pad pressed).
   KeyboardInputDialog(rex::ui::ImGuiDrawer* imgui_drawer, std::string title,
-                      std::string description, std::string default_text, size_t max_length)
+                      std::string description, std::string default_text, size_t max_length,
+                      uint32_t user_index)
       : XamDialog(imgui_drawer),
         title_(title),
         description_(description),
         default_text_(default_text),
         max_length_(max_length),
-        text_buffer_() {
+        text_buffer_(),
+        // OK and Cancel; the highlight stays on OK; B / Esc = Cancel (PB13).
+        session_(user_index, 2, 0, 1, /*moves=*/false) {
     if (!title_.size()) {
       if (!description_.size()) {
         title_ = "Keyboard Input";
@@ -388,6 +582,9 @@ class KeyboardInputDialog : public XamDialog {
   bool cancelled() const { return cancelled_; }
 
   void OnDraw(ImGuiIO& io) override {
+    rex::input::InputSystem* is = BoxInputSystem();
+    session_.NextDraw(is);
+    const bool menu_open = is && is->AppMenuOpen();
     bool first_draw = false;
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
@@ -401,34 +598,96 @@ class KeyboardInputDialog : public XamDialog {
       if (first_draw) {
         ImGui::SetKeyboardFocusHere();
       }
-      if (ImGui::InputText("##body", text_buffer_.data(), text_buffer_.size(),
-                           ImGuiInputTextFlags_EnterReturnsTrue)) {
-        text_ = std::string(text_buffer_.data(), text_buffer_.size());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
+      const bool entered = ImGui::InputText("##body", text_buffer_.data(), text_buffer_.size(),
+                                            ImGuiInputTextFlags_EnterReturnsTrue);
+      // While the field is active its own Enter is the one confirm (PB13).
+      const bool field_active = ImGui::IsItemActive();
+      if (entered && !menu_open && !answered_) {
+        AnswerOk("key");
       }
-      if (ImGui::Button("OK")) {
-        text_ = std::string(text_buffer_.data(), text_buffer_.size());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
+      const box::Step step =
+          session_.Tick(is, imgui_drawer(), /*confirm_key=*/!field_active, menu_open);
+      if (step.press >= 0 && !answered_) {
+        if (step.route == box::Route::kPad && is) {
+          // Before Close(): the hold is in place before the guest's input turns active (PB11).
+          is->StartBoxHold(static_cast<uint32_t>(step.slot), session_.PadButtons(step.slot));
+        }
+        if (step.press == 0) {
+          AnswerOk(RouteText(step));
+        } else {
+          AnswerCancel(RouteText(step));
+        }
+      }
+      // While the app's menu is over the box, its buttons take neither its pad nav nor the mouse
+      // (PB18).
+      if (menu_open) {
+        ImGui::BeginDisabled();
+      }
+      const int highlight = session_.highlight();
+      if (highlight == 0) {
+        PushHighlight();
+      }
+      const bool ok_clicked = ImGui::Button("OK");
+      if (highlight == 0) {
+        PopHighlight();
+      }
+      if (ok_clicked && !menu_open && !answered_) {
+        AnswerOk("mouse");
       }
       ImGui::SameLine();
-      if (ImGui::Button("Cancel")) {
-        text_ = "";
-        cancelled_ = true;
-        ImGui::CloseCurrentPopup();
-        Close();
+      if (highlight == 1) {
+        PushHighlight();
+      }
+      const bool cancel_clicked = ImGui::Button("Cancel");
+      if (highlight == 1) {
+        PopHighlight();
+      }
+      if (cancel_clicked && !menu_open && !answered_) {
+        AnswerCancel("mouse");
+      }
+      if (menu_open) {
+        ImGui::EndDisabled();
       }
       ImGui::Spacing();
       ImGui::EndPopup();
-    } else {
-      Close();
+    } else if (!answered_) {
+      // Another popup closed this one: never answer; wait while the app's menu is open, then
+      // reopen (PB17), as MessageBoxDialog does.
+      if (menu_open) {
+        session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+      } else {
+        has_opened_ = false;
+        if (!logged_reopened_) {
+          logged_reopened_ = true;
+          REXKRNL_INFO("[xam][box] reopened \"{}\" after another popup closed it", title_);
+        }
+      }
     }
   }
 
  private:
+  // The OK and Cancel answers, one helper each, for the field's Enter, the pad, the keys and the
+  // mouse. Every close masks the keys down now (PB12).
+  void AnswerOk(const std::string& route) {
+    text_ = std::string(text_buffer_.data(), text_buffer_.size());
+    cancelled_ = false;
+    Finish("OK", route);
+  }
+  void AnswerCancel(const std::string& route) {
+    text_ = "";
+    cancelled_ = true;
+    Finish("Cancel", route);
+  }
+  void Finish(const char* answer, const std::string& route) {
+    answered_ = true;
+    if (rex::input::InputSystem* is = BoxInputSystem()) {
+      is->HoldKeysDownNow();
+    }
+    REXKRNL_INFO("[xam][box] typing box answered {} by {}", answer, route);
+    ImGui::CloseCurrentPopup();
+    Close();
+  }
+
   bool has_opened_ = false;
   std::string title_;
   std::string description_;
@@ -437,6 +696,9 @@ class KeyboardInputDialog : public XamDialog {
   std::vector<char> text_buffer_;
   std::string text_ = "";
   bool cancelled_ = true;
+  BoxSession session_;
+  bool answered_ = false;
+  bool logged_reopened_ = false;
 };
 
 // https://www.se7ensins.com/forums/threads/release-how-to-use-xshowkeyboardui-release.906568/
@@ -504,7 +766,7 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
       uint32_t buffer_length_safe = buffer_length + 1;  // +1 for null terminator, just in case
       result = xeXamDispatchDialogEx<KeyboardInputDialog>(
           new KeyboardInputDialog(imgui_drawer, title_str, desc_str, def_text_str,
-                                  buffer_length_safe),
+                                  buffer_length_safe, uint32_t(user_index)),
           close, overlapped.guest_address());
     } else {
       // Fallback to headless
@@ -549,7 +811,7 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
         new MessageBoxDialog(imgui_drawer, "Disc Read Error",
                              "There's been an issue reading content from the game disc.\nThis is "
                              "likely caused by bad or unimplemented file IO calls.",
-                             {"OK"}, 0),
+                             {"OK"}, 0, /*user_index=*/0xFF, box::DefaultBackButton(1)),
         [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
   } else {
     // No UI available - log prominently and pause to let user see the error

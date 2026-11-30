@@ -12,6 +12,7 @@
 #ifndef REX_UI_IMGUI_DRAWER_H_
 #define REX_UI_IMGUI_DRAWER_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <vector>
 
+#include <rex/input/box_input.h>
 #include <rex/ui/immediate_drawer.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
@@ -38,13 +40,20 @@ namespace ui {
 class ImGuiDialog;
 class Window;
 
-class ImGuiDrawer : public WindowInputListener, public UIDrawer {
+class ImGuiDrawer : public WindowInputListener, public WindowListener, public UIDrawer {
  public:
   using FontSetupCallback = std::function<void(ImFontAtlas*)>;
   ImGuiDrawer(Window* window, size_t z_order, FontSetupCallback font_setup = nullptr);
   ~ImGuiDrawer();
 
   ImGuiIO& GetIO();
+
+  Window* window() const { return window_; }
+
+  // UI thread (the key listener and the dialogs' draws run there). True for a
+  // key whose current down-run began before this drawer listened (its first
+  // event was an auto-repeat), until its key-up (box::KeyRuns, PB15).
+  bool KeyStale(VirtualKey vk) const;
 
   void AddDialog(ImGuiDialog* dialog);
   void RemoveDialog(ImGuiDialog* dialog);
@@ -70,6 +79,10 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   void OnMouseWheel(MouseEvent& e) override;
   void OnTouchEvent(TouchEvent& e) override;
   // For now, no need for OnDpiChanged because redrawing is done continuously.
+
+  // WindowListener: key-ups made in another window never arrive, so the key
+  // runs are forgotten.
+  void OnLostFocus(UISetupEvent& e) override;
 
  private:
   void Initialize();
@@ -130,6 +143,14 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   // Last value handed to the window, so detaching can clear it without a frame.
   bool text_input_active_ = false;
+
+  // Key down-runs seen by OnKey; reset when the key listener is added and on
+  // focus loss (key-ups may have been missed then). UI thread only.
+  rex::input::box::KeyRuns key_runs_;
+  // Set by AddDialog (any thread) when the key listener is added; taken on
+  // the UI thread by OnKey and Draw, which then reset key_runs_.
+  std::atomic<bool> key_runs_reset_pending_{false};
+  void TakeKeyRunsReset();
 };
 
 }  // namespace ui
