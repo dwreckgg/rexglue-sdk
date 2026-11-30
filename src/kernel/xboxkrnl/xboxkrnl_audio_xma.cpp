@@ -17,6 +17,7 @@
 #include <rex/assert.h>
 #include <rex/audio/audio_system.h>
 #include <rex/audio/xma/decoder.h>
+#include <rex/audio/xma/loop_data.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
@@ -29,6 +30,7 @@ namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
 
 using rex::audio::XMA_CONTEXT_DATA;
+using rex::audio::XMA_LOOP_DATA;
 
 // See audio_system.cc for implementation details.
 //
@@ -96,15 +98,6 @@ void StoreXmaContextIndexedRegister(system::KernelState* kernel_state, uint32_t 
   uint32_t reg_value = 1 << (hw_index & 0x1F);
   xma_decoder->WriteRegister(reg_num, rex::byte_swap(reg_value));
 }
-
-struct XMA_LOOP_DATA {
-  rex::be<uint32_t> loop_start;
-  rex::be<uint32_t> loop_end;
-  uint8_t loop_count;
-  uint8_t loop_subframe_end;
-  uint8_t loop_subframe_skip;
-};
-static_assert_size(XMA_LOOP_DATA, 12);
 
 struct XMA_CONTEXT_INIT {
   rex::be<uint32_t> input_buffer_0_ptr;
@@ -178,11 +171,7 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
   context.is_stereo = context_init->channel_count >= 1;
   context.sample_rate = context_init->sample_rate;
 
-  context.loop_start = context_init->loop_data.loop_start;
-  context.loop_end = context_init->loop_data.loop_end;
-  context.loop_count = context_init->loop_data.loop_count;
-  context.loop_subframe_end = context_init->loop_data.loop_subframe_end;
-  context.loop_subframe_skip = context_init->loop_data.loop_subframe_skip;
+  rex::audio::ApplyXmaLoopData(context, context_init->loop_data);
 
   context.Store(context_ptr);
 
@@ -191,17 +180,10 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
   return 0;
 }
 
-u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_DATA> loop_data) {
-  XMA_CONTEXT_DATA context(context_ptr);
-
-  context.loop_start = loop_data->loop_start;
-  context.loop_end = loop_data->loop_end;
-  context.loop_count = loop_data->loop_count;
-  context.loop_subframe_end = loop_data->loop_subframe_end;
-  context.loop_subframe_skip = loop_data->loop_subframe_skip;
-
-  context.Store(context_ptr);
-
+// The guest passes its 12-byte big-endian XMA_LOOP_DATA (not a whole context: reading it as XMA_CONTEXT_DATA took
+// the loop points from the bytes after it, so looped voices played once).
+u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_LOOP_DATA> loop_data) {
+  rex::audio::StoreXmaLoopData(context_ptr, loop_data.host_address());
   return 0;
 }
 
