@@ -639,7 +639,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     current_frame_remaining_subframes_ = 4 << data->is_stereo;
 
     // Loop end: from this frame's output, Consume keeps up to coded subframe loop_subframe_end of it, then drops
-    // through coded subframe loop_subframe_skip - 1 of the loop start frame (the decoder's output runs two subframes
+    // through coded subframe loop_subframe_skip - 1 of the loop start frame (the decoder's output runs 192 samples
     // behind the coded frames, so the cut falls partly in the frames decoded after the jump).
     if (is_loop_end_frame) {
       loop_seam_.Start(data->loop_subframe_end, data->loop_subframe_skip, bool(data->is_stereo));

@@ -10,13 +10,15 @@
 
 namespace rex::audio {
 
-// Output subframes between a coded subframe and where the decoder's output shows it. FFmpeg's XMA (wmapro) decoder
-// places a frame's blocks half a frame into its output window (libavcodec/wmaprodec.c decode_subframe:
-// `offset += s->samples_per_frame >> 1`) and returns the window's first 512 samples, so decoding frame k outputs coded
-// subframes 2-3 of the frame decoded before it, then 0-1 of k. The guest's loop_subframe_end and loop_subframe_skip
-// count coded subframes; ignoring the lag cut every seam two subframes early (DOA4 Seaside Market: a near-silent
-// warm-up subframe played at each pass of one loop).
-inline constexpr uint32_t kXmaDecoderLagSubframes = 2;
+// Samples between a coded sample and where FFmpeg's XMA (wmapro) decoder outputs it, as the SDK drives the decoder (one
+// frame per packet, never flushed at a loop jump): decoding frame k outputs the last 192 samples of the frame decoded
+// before it, then the first 320 of k. Measured, not derived: on DOA4's loop voices whose loop start is the stream's
+// first frame (Seaside Market, Kyoto in Bloom) only a lag of 184-200 samples splices the loop end's content to the
+// loop start's content (a lag of 256 leaves a 64-sample gap; 0, the old mapping, played a near-silent warm-up
+// subframe); Market's other loop dips at a lag above 200 (ou_runs/amb/asl_lag_sweep_m6_fine.txt). The guest's
+// loop_subframe_end and loop_subframe_skip count coded 128-sample subframes.
+inline constexpr uint32_t kXmaDecoderLagSamples = 192;
+inline constexpr uint32_t kXmaSamplesPerSubframe = 128;
 
 class XmaLoopSeam {
  public:
@@ -27,12 +29,14 @@ class XmaLoopSeam {
 
   // Called when the loop end frame has been decoded (the jump to loop_start follows it). Keeps coded subframes
   // 0..loop_subframe_end of the loop end frame and drops the rest of it plus loop_subframe_skip coded subframes of
-  // the loop start frame, counted in output blocks from the start of this frame's output.
+  // the loop start frame, counted in output blocks from the start of this frame's output. A block is 64 sample pairs
+  // (stereo) or 128 samples (mono): stereo cuts are exact; mono cannot cut inside a block, so both its cuts fall 64
+  // samples early (the pass keeps its length).
   void Start(uint32_t loop_subframe_end, uint32_t loop_subframe_skip, bool is_stereo) {
     const uint32_t end = std::min<uint32_t>(loop_subframe_end, 3);
-    const uint32_t shift = is_stereo ? 1 : 0;
-    keep_ = static_cast<uint8_t>((kXmaDecoderLagSubframes + end + 1) << shift);
-    drop_ = static_cast<uint8_t>(((3 - end) + loop_subframe_skip) << shift);
+    const uint32_t block_samples = is_stereo ? 64 : 128;
+    keep_ = static_cast<uint8_t>((kXmaDecoderLagSamples + (end + 1) * kXmaSamplesPerSubframe) / block_samples);
+    drop_ = static_cast<uint8_t>(((3 - end) + loop_subframe_skip) * kXmaSamplesPerSubframe / block_samples);
     active_ = true;
   }
 
