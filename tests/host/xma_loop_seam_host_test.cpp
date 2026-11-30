@@ -11,8 +11,10 @@
 // decoded before it (after a jump: the loop end frame), then units 0-4 of k. The 192 is measured, on DOA4's loop
 // voices whose loop start is the stream's first frame (Seaside Market, Kyoto in Bloom): their content ends 64
 // samples before a 256-sample lag's end cut and starts 64 samples after the stream's silent first output, so only a
-// lag of 184-200 samples splices content to content (ou_runs/amb/asl_lag_sweep_m6_fine.txt), and Market's other loop
-// dips at a lag above 200.
+// lag of 184-200 samples splices content to content (ou_runs/amb/asl_lag_sweep_m6_fine.txt), and in that sweep
+// Market's other loop dips at a lag above 200. The sweep cut at sample precision; the product cuts in output blocks,
+// so every lag 192-255 cuts identically in stereo and every lag 128-255 in mono (the "above 200" is the sweep's
+// finding, not something the code can express).
 //
 // Output blocks: stereo 64 sample pairs (one unit), mono 128 samples (two units). Stereo cuts are exact. Mono cannot
 // cut inside a block: both its cuts fall one unit (64 samples) early, so a pass keeps the same length (no DOA4 loop
@@ -151,6 +153,38 @@ static void Row(int sfe, int sfs, bool stereo, int sdc, int want_sfe = -1) {
   if (run.max_write > sdc) CheckEq(row, "largest write", run.max_write, sdc);
 }
 
+// What plays for the decode order 'ls..le, then ls..le passes times' (a loop of le - ls + 1 frames, entered at its
+// start): from the first decode's output (unit 5 of frame ls - 1) through each pass's end cut in le. extra: units
+// today's code plays at the start of every pass before its resume point (the known limit below), empty when exact.
+static std::vector<int> ExpectedPasses(int ls, int le, int sfe, int sfs, bool stereo, int passes,
+                                       const std::vector<int>& extra) {
+  const int early = stereo ? 0 : 1;
+  const int end_u = 2 * sfe + 1 - early;
+  const int start = 2 * sfs - early;  // in units from the loop start frame's unit 0
+  std::vector<int> v;
+  Seg(v, ls - 1, 5, le, end_u);
+  for (int p = 0; p < passes; ++p) {
+    v.insert(v.end(), extra.begin(), extra.end());
+    if (start < 0) {
+      v.push_back(Label(le, 7));
+      Seg(v, ls, 0, le, end_u);
+    } else {
+      Seg(v, ls + start / 8, start % 8, le, end_u);
+    }
+  }
+  return v;
+}
+
+static void LoopRow(const char* row, int ls, int le, int sfe, int sfs, bool stereo, int sdc,
+                    const std::vector<int>& extra) {
+  const int passes = 2;
+  std::vector<int> order;
+  for (int p = 0; p <= passes; ++p)
+    for (int f = ls; f <= le; ++f) order.push_back(f);
+  const Run run = Drive(order, ls - 1, le, sfe, sfs, stereo, sdc, true);
+  CheckSeq(row, run.played, ExpectedPasses(ls, le, sfe, sfs, stereo, passes, extra));
+}
+
 int main() {
   // DOA4's loops: Seaside Market A (sfe 2, sfs 4: a whole frame skipped) and B (0, 3), Kyoto in Bloom (1, 3) and
   // (0, 1), all stereo.
@@ -159,10 +193,13 @@ int main() {
   Row(0, 3, true, 2);
   Row(1, 3, true, 2);
   Row(0, 1, true, 2);
-  // Every loop_subframe_end of a frame and skips up to one whole frame, mono and stereo, several decode counts.
+  // Every loop_subframe_end of a frame and every skip the 3-bit field allows (0-7: up to one frame and three
+  // subframes, resuming in the frame after the loop start), mono and stereo, several decode counts. Row's loop is 6
+  // frames (10-15), longer than the largest seam (stereo 25 blocks = 4 frames, see XmaLoopSeam::Start), so no row
+  // here reaches the one-seam-at-a-time limit. Skips 5-7 exclude a skip clamped to one frame (min(skip, 4)).
   std::printf("row grid\n");
   for (int sfe = 0; sfe <= 3; ++sfe)
-    for (int sfs = 0; sfs <= 4; ++sfs)
+    for (int sfs = 0; sfs <= 7; ++sfs)
       for (int stereo = 0; stereo <= 1; ++stereo)
         for (int sdc : {1, 2, 8}) Row(sfe, sfs, stereo != 0, sdc);
 
@@ -171,6 +208,23 @@ int main() {
   std::printf("row sfe_over_3\n");
   Row(7, 1, true, 2, 3);
   Row(4, 0, false, 1, 3);
+
+  // Edge pins of the one-seam-at-a-time limit (XmaLoopSeam::Start; review2 M1): two passes over a loop just short of
+  // the seam's span, then over the shortest loop that is exact at the same end and skip.
+  // Stereo, sfe 1, sfs 7: span 7 keep + 18 drop = 25 blocks. Known limit, review2 M1: a 3-frame loop (24 blocks) has
+  // the next Start one block before the drop ends, so the drop's last block (11.5) plays at every pass. Ideal output:
+  // each pass 11.6 .. 12.3 (no 11.5). Today: 11.5 11.6 .. 12.3. Excludes "Start leaves a running seam alone".
+  std::printf("row short_loop\n");
+  LoopRow("short_loop stereo 3 frames sfs=7 (known limit, review2 M1)", 10, 12, 1, 7, true, 2, {Label(11, 5)});
+  // The same end and skip over 4 frames (32 blocks): exact.
+  LoopRow("short_loop stereo 4 frames sfs=7 exact", 10, 13, 1, 7, true, 2, {});
+  // Mono, sfe 1, sfs 4: span 3 keep + 6 drop = 9 blocks of 128. Known limit, review2 M1: a 2-frame loop (8 blocks)
+  // plays the drop's last block (10.5 10.6) at every pass. Ideal output: each pass 10.7 .. 11.2. Today: 10.5 10.6
+  // 10.7 .. 11.2.
+  LoopRow("short_loop mono 2 frames sfs=4 (known limit, review2 M1)", 10, 11, 1, 4, false, 2,
+          {Label(10, 5), Label(10, 6)});
+  // The same over 3 frames (12 blocks): exact.
+  LoopRow("short_loop mono 3 frames sfs=4 exact", 10, 12, 1, 4, false, 2, {});
 
   // A voice with no loop: every block is written, in order, at most sdc per call.
   std::printf("row no_loop\n");

@@ -15,10 +15,17 @@ namespace rex::audio {
 // before it, then the first 320 of k. Measured, not derived: on DOA4's loop voices whose loop start is the stream's
 // first frame (Seaside Market, Kyoto in Bloom) only a lag of 184-200 samples splices the loop end's content to the
 // loop start's content (a lag of 256 leaves a 64-sample gap; 0, the old mapping, played a near-silent warm-up
-// subframe); Market's other loop dips at a lag above 200 (ou_runs/amb/asl_lag_sweep_m6_fine.txt). The guest's
+// subframe); in that sweep Market's other loop dips at a lag above 200 (ou_runs/amb/asl_lag_sweep_m6_fine.txt).
+// The sweep cut at sample precision; this code cuts in output blocks (XmaLoopSeam::Start), so every lag 192-255 cuts
+// identically in stereo (64-sample blocks) and every lag 128-255 in mono (128-sample blocks: mono's effective lag is
+// 128). Of the sweep's 184-200 window, 192 is the only value the stereo cut can express, and "a lag above 200" is
+// the sweep's finding, not something this constant can express (201-255 here all mean 192). The guest's
 // loop_subframe_end and loop_subframe_skip count coded 128-sample subframes.
 inline constexpr uint32_t kXmaDecoderLagSamples = 192;
 inline constexpr uint32_t kXmaSamplesPerSubframe = 128;
+// The cut is quantised to 64-sample stereo blocks: a lag that is not a multiple of 64 (e.g. 200) would silently
+// mean the multiple below it (192).
+static_assert(kXmaDecoderLagSamples % 64 == 0, "the lag must be a multiple of the 64-sample stereo block");
 
 class XmaLoopSeam {
  public:
@@ -32,6 +39,17 @@ class XmaLoopSeam {
   // the loop start frame, counted in output blocks from the start of this frame's output. A block is 64 sample pairs
   // (stereo) or 128 samples (mono): stereo cuts are exact; mono cannot cut inside a block, so both its cuts fall 64
   // samples early (the pass keeps its length).
+  //
+  // Known limit (review2 M1), not fixed: one seam at a time. A seam spans keep + drop output blocks counted from the
+  // loop end frame's output start: stereo 11 + 2 * loop_subframe_skip blocks of 64 (whatever loop_subframe_end),
+  // mono 5 + loop_subframe_skip blocks of 128. The next Start comes (loop_end - loop_start + 1) frames of output later
+  // (8 stereo / 4 mono blocks a frame). If the span is longer, that Start overwrites the seam still running and its
+  // pending drop plays (a pending keep is harmless: the new seam keeps from the same point). So a pass is exact when
+  // span <= blocks_per_frame * frames_in_loop: stereo largest span 25 blocks (skip 7) needs loops of 4 frames or more
+  // (skip 0-2: 2 frames; 3-6: 3 frames); mono largest 12 blocks (skip 7) needs 3 frames (skip 0-3: 2 frames). A loop
+  // with drop 0 (end 3, skip 0) is exact at any length. DOA4's loops run hundreds of frames.
+  // Also known, not fixed (review2 M2): the seam counts output blocks, not decodes, so a decode that fails (no
+  // output) while a seam is active shifts the rest of the seam one frame later.
   void Start(uint32_t loop_subframe_end, uint32_t loop_subframe_skip, bool is_stereo) {
     const uint32_t end = std::min<uint32_t>(loop_subframe_end, 3);
     const uint32_t block_samples = is_stereo ? 64 : 128;
