@@ -17,6 +17,7 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xam/live_hooks.h>
 #include <rex/system/xtypes.h>
 
 namespace rex {
@@ -49,9 +50,10 @@ u32 XamVoiceHeadsetPresent_entry(mapped_void voice_ptr) {
 }  // namespace rex
 
 REX_EXPORT(__imp__XamVoiceIsActiveProcess, rex::kernel::xam::XamVoiceIsActiveProcess_entry)
-REX_EXPORT(__imp__XamVoiceCreate, rex::kernel::xam::XamVoiceCreate_entry)
-REX_EXPORT(__imp__XamVoiceClose, rex::kernel::xam::XamVoiceClose_entry)
-REX_EXPORT(__imp__XamVoiceHeadsetPresent, rex::kernel::xam::XamVoiceHeadsetPresent_entry)
+REX_LIVE_EXPORT(__imp__XamVoiceCreate, rex::kernel::xam::XamVoiceCreate_entry, kNone)
+REX_LIVE_EXPORT(__imp__XamVoiceClose, rex::kernel::xam::XamVoiceClose_entry, kNone)
+REX_LIVE_EXPORT(__imp__XamVoiceHeadsetPresent, rex::kernel::xam::XamVoiceHeadsetPresent_entry,
+                kNone)
 
 REX_EXPORT_STUB(__imp__XamMuteSound);
 REX_EXPORT_STUB(__imp__XamVoiceDisableMicArray);
@@ -67,4 +69,4 @@ REX_EXPORT_STUB(__imp__XamVoiceRecordUserPrivileges);
 REX_EXPORT_STUB(__imp__XamVoiceSetAudioCaptureRoutine);
 REX_EXPORT_STUB(__imp__XamVoiceSetMicArrayBeamAngle);
 REX_EXPORT_STUB(__imp__XamVoiceSetMicArrayIdleUsers);
-REX_EXPORT_STUB(__imp__XamVoiceSubmitPacket);
+REX_LIVE_EXPORT_STUB(__imp__XamVoiceSubmitPacket)
