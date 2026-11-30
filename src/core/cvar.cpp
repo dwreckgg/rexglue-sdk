@@ -422,16 +422,82 @@ std::vector<std::string> ListModifiedFlags() {
   return result;
 }
 
+namespace {
+
+// A string value as a TOML basic string that toml++ (the reader LoadConfig uses) reads back as the
+// same bytes. The backslash, the quote and every control byte are escaped (TOML allows none of them
+// raw except the tab, which is escaped too). Every other byte passes through unchanged: UTF-8 stays
+// as it is, and bytes that are not valid UTF-8 are refused by the line check in AppendEntry.
+std::string TomlBasicString(std::string_view value) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(value.size() + 2);
+  out += '"';
+  for (const char c : value) {
+    const auto byte = static_cast<unsigned char>(c);
+    switch (byte) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case 0x08:
+        out += "\\b";
+        break;
+      case 0x09:
+        out += "\\t";
+        break;
+      case 0x0A:
+        out += "\\n";
+        break;
+      case 0x0C:
+        out += "\\f";
+        break;
+      case 0x0D:
+        out += "\\r";
+        break;
+      default:
+        if (byte < 0x20 || byte == 0x7F) {
+          out += "\\u00";
+          out += kHex[byte >> 4];
+          out += kHex[byte & 0x0F];
+        } else {
+          out += c;
+        }
+        break;
+    }
+  }
+  out += '"';
+  return out;
+}
+
+// Appends one entry's line. The line is first parsed on its own with toml++: one line the reader
+// refuses makes LoadConfig drop the whole file, so a value the format cannot carry (a string that is
+// not valid UTF-8, a uint64 above INT64_MAX) is left out of the save with a warning instead.
+void AppendEntry(std::string& out, const FlagEntry& entry) {
+  const std::string value = entry.getter();
+  std::string line = entry.name + " = ";
+  line += entry.type == FlagType::String ? TomlBasicString(value) : value;
+  line += '\n';
+  try {
+    static_cast<void>(toml::parse(std::string_view(line)));
+  } catch (const toml::parse_error& err) {
+    REXLOG_WARN("SaveConfig: {} would not load ({}), left out of the save", entry.name,
+                err.description());
+    return;
+  }
+  out += line;
+}
+
+}  // namespace
+
 std::string SerializeToTOML() {
   std::lock_guard lock(GetRegistryMutex());
   std::string result;
   for (const auto& entry : GetRegistryStorage()) {
     if (entry.getter() != entry.default_value) {
-      if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
-      } else {
-        result += entry.name + " = " + entry.getter() + "\n";
-      }
+      AppendEntry(result, entry);
     }
   }
   return result;
@@ -442,11 +508,7 @@ std::string SerializeToTOML(std::string_view category) {
   std::string result;
   for (const auto& entry : GetRegistryStorage()) {
     if (entry.category == category && entry.getter() != entry.default_value) {
-      if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
-      } else {
-        result += entry.name + " = " + entry.getter() + "\n";
-      }
+      AppendEntry(result, entry);
     }
   }
   return result;
@@ -567,14 +629,25 @@ void SaveConfig(const std::filesystem::path& config_path) {
     return;
   }
 
+  // The whole text must load before the file is opened: std::ofstream truncates, and LoadConfig drops
+  // a file that does not parse, so a bad save would lose every setting. Each line is already checked
+  // in SerializeToTOML, so this guard is defensive.
+  const std::string text = "# Auto-generated cvar configuration\n" + content;
+  try {
+    static_cast<void>(toml::parse(std::string_view(text)));
+  } catch (const toml::parse_error& err) {
+    REXLOG_ERROR("SaveConfig: the settings text would not load ({}), {} left as it was",
+                 err.description(), rex::path_to_utf8(config_path));
+    return;
+  }
+
   try {
     std::ofstream file(config_path);
     if (!file) {
       REXLOG_ERROR("SaveConfig: failed to open {}", rex::path_to_utf8(config_path));
       return;
     }
-    file << "# Auto-generated cvar configuration\n";
-    file << content;
+    file << text;
     REXLOG_INFO("Saved config to {}", rex::path_to_utf8(config_path));
   } catch (const std::exception& e) {
     REXLOG_ERROR("SaveConfig: {}", e.what());
