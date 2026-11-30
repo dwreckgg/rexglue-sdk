@@ -602,7 +602,9 @@ class KeyboardInputDialog : public XamDialog {
                                             ImGuiInputTextFlags_EnterReturnsTrue);
       // While the field is active its own Enter is the one confirm (PB13).
       const bool field_active = ImGui::IsItemActive();
-      if (entered && !menu_open && !answered_) {
+      // An Enter held from before the box opened (stale, PB15) never answers through the field.
+      if (entered && !menu_open && !answered_ &&
+          !imgui_drawer()->KeyStale(rex::ui::VirtualKey::kReturn)) {
         AnswerOk("key");
       }
       const box::Step step =

@@ -70,11 +70,12 @@ void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
     // situation of removing the only dialog, then adding a dialog, from within
     // a dialog's Draw function, re-registering the ImGuiDrawer may result in
     // ImGui being drawn multiple times in the current frame.
-    window_->AddInputListener(this, z_order_);
     // Key-ups made while nothing listened never arrived: forget every run (PB15). XAM dialogs are
     // constructed (and so added) on a guest thread, so the reset itself runs on the UI thread, at
-    // the next key event or draw (TakeKeyRunsReset).
+    // the next key event or draw (TakeKeyRunsReset). Set before the listener is added, so its
+    // first key event already takes the reset.
     key_runs_reset_pending_.store(true, std::memory_order_release);
+    window_->AddInputListener(this, z_order_);
     if (presenter_) {
       presenter_->AddUIDrawerFromUIThread(this, z_order_);
     }
