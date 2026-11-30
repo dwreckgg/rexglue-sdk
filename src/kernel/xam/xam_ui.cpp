@@ -66,12 +66,23 @@ extern std::atomic<int> xam_dialogs_shown_;
 
 class XamDialog : public rex::ui::ImGuiDialog {
  public:
-  void set_close_callback(std::function<void()> close_callback) {
-    close_callback_ = close_callback;
+  // UI thread only (through CallInUIThreadSynchronous), in the one step that registers the
+  // waiter: the close callback and the fence are set and the box becomes answerable together
+  // (R15). The dialog draws from the frame after its constructor (on the guest's thread) adds it
+  // to the drawer, which on the deferred path is 100 ms or more before this step; until it, the
+  // box is inert, so an answer can never close and delete it before its waiter exists.
+  void Arm(std::function<void()> close_callback, rex::thread::Fence* fence) {
+    close_callback_ = std::move(close_callback);
+    Then(fence);
+    armed_ = true;
   }
 
  protected:
   XamDialog(rex::ui::ImGuiDrawer* imgui_drawer) : rex::ui::ImGuiDialog(imgui_drawer) {}
+
+  // UI thread only (OnDraw). false: draw, but feed no frame to the box's input, take no button
+  // click and no field Enter (R15).
+  bool armed() const { return armed_; }
 
   void OnClose() override {
     if (close_callback_) {
@@ -81,6 +92,7 @@ class XamDialog : public rex::ui::ImGuiDialog {
 
  private:
   std::function<void()> close_callback_ = nullptr;
+  bool armed_ = false;
 };
 
 template <typename T>
@@ -92,13 +104,17 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
   };
   auto run = [dialog, close_callback]() -> X_RESULT {
     X_RESULT result;
-    dialog->set_close_callback(
-        [&dialog, &result, &close_callback]() { result = close_callback(dialog); });
     rex::thread::Fence fence;
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
-    if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
+    // R15: the guest goes blind and the box becomes answerable in the same UI-thread step that
+    // registers the fence; true from CallInUIThreadSynchronous means the step ran.
+    if (app_context && app_context->CallInUIThreadSynchronous(
+                           [&dialog, &result, &close_callback, &fence]() {
+                             ++xam_dialogs_shown_;
+                             dialog->Arm([&dialog, &result,
+                                          &close_callback]() { result = close_callback(dialog); },
+                                         &fence);
+                           })) {
       fence.Wait();
       --xam_dialogs_shown_;
     } else {
@@ -136,13 +152,18 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
   auto run = [dialog, close_callback](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
     X_RESULT result;
-    dialog->set_close_callback([&dialog, &result, &extended_error, &length, &close_callback]() {
-      result = close_callback(dialog, extended_error, length);
-    });
     rex::thread::Fence fence;
+    // R15, as in xeXamDispatchDialog.
     if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
+        app_context->CallInUIThreadSynchronous(
+            [&dialog, &result, &extended_error, &length, &close_callback, &fence]() {
+              ++xam_dialogs_shown_;
+              dialog->Arm(
+                  [&dialog, &result, &extended_error, &length, &close_callback]() {
+                    result = close_callback(dialog, extended_error, length);
+                  },
+                  &fence);
+            })) {
       fence.Wait();
       --xam_dialogs_shown_;
     } else {
@@ -318,6 +339,8 @@ class BoxSession {
   }
   int highlight() const { return input_.highlight(); }
   bool seam_on() const { return !seam_.empty(); }
+  // The draw count (1 = the first draw), also the test seam's frame number.
+  int frame() const { return frame_; }
 
  private:
   uint32_t user_index_;
@@ -364,6 +387,13 @@ class MessageBoxDialog : public XamDialog {
                    back_button_ >= 0 ? fmt::format("button {}", back_button_) : "nothing",
                    session_.seam_on() ? " test seam on" : "");
     }
+    // R15: until armed the box draws but is inert; its first armed Tick is BoxInput's first
+    // Update, which only records, so a press made before arming needs a release.
+    const bool armed_now = armed();
+    if (armed_now && !logged_armed_) {
+      logged_armed_ = true;
+      REXKRNL_INFO("[xam][box] armed \"{}\" at draw {}", title_, session_.frame());
+    }
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
       has_opened_ = true;
@@ -373,7 +403,9 @@ class MessageBoxDialog : public XamDialog {
         ImGui::Text("%s", description_.c_str());
       }
       // Pad and keys first, so a press closes the box on the frame it goes down.
-      const box::Step step = session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+      const box::Step step =
+          armed_now ? session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open)
+                    : box::Step{};
       if (step.back_ignored && !logged_back_ignored_) {
         logged_back_ignored_ = true;
         REXKRNL_INFO("[xam][box] back press ignored on \"{}\"", title_);
@@ -386,8 +418,9 @@ class MessageBoxDialog : public XamDialog {
         Answer(step.press, RouteText(step));
       }
       // While the app's menu is over the box, its buttons take neither its pad nav nor the mouse
-      // (PB18).
-      if (menu_open) {
+      // (PB18); before the box is armed they take nothing either (R15).
+      const bool buttons_off = menu_open || !armed_now;
+      if (buttons_off) {
         ImGui::BeginDisabled();
       }
       for (size_t i = 0; i < buttons_.size(); ++i) {
@@ -399,12 +432,12 @@ class MessageBoxDialog : public XamDialog {
         if (highlighted) {
           PopHighlight();
         }
-        if (clicked && !menu_open && !answered_) {
+        if (clicked && !buttons_off && !answered_) {
           Answer(static_cast<int>(i), "mouse");
         }
         ImGui::SameLine();
       }
-      if (menu_open) {
+      if (buttons_off) {
         ImGui::EndDisabled();
       }
       ImGui::Spacing();
@@ -414,9 +447,11 @@ class MessageBoxDialog : public XamDialog {
       // Another popup closed this one (the app's menu opened its own at level 0): never answer
       // (PB17). While the menu is open the box waits undrawn, still tracking edges (acting is gated
       // by the menu, PB8); on the first draw with the menu closed it reopens, and that step
-      // re-baselines (the menu went from open to closed).
+      // re-baselines (the menu went from open to closed). Not armed yet: no tick (R15).
       if (menu_open) {
-        session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+        if (armed_now) {
+          session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+        }
       } else {
         has_opened_ = false;
         if (!logged_reopened_) {
@@ -453,6 +488,7 @@ class MessageBoxDialog : public XamDialog {
   bool logged_open_ = false;
   bool logged_back_ignored_ = false;
   bool logged_reopened_ = false;
+  bool logged_armed_ = false;
 };
 
 // https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/
@@ -585,6 +621,13 @@ class KeyboardInputDialog : public XamDialog {
     rex::input::InputSystem* is = BoxInputSystem();
     session_.NextDraw(is);
     const bool menu_open = is && is->AppMenuOpen();
+    // R15: until armed the box draws (the field takes typing) but answers nothing: no tick, no
+    // button click, no field Enter.
+    const bool armed_now = armed();
+    if (armed_now && !logged_armed_) {
+      logged_armed_ = true;
+      REXKRNL_INFO("[xam][box] typing box armed \"{}\" at draw {}", title_, session_.frame());
+    }
     bool first_draw = false;
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
@@ -603,12 +646,13 @@ class KeyboardInputDialog : public XamDialog {
       // While the field is active its own Enter is the one confirm (PB13).
       const bool field_active = ImGui::IsItemActive();
       // An Enter held from before the box opened (stale, PB15) never answers through the field.
-      if (entered && !menu_open && !answered_ &&
+      if (entered && armed_now && !menu_open && !answered_ &&
           !imgui_drawer()->KeyStale(rex::ui::VirtualKey::kReturn)) {
         AnswerOk("key");
       }
       const box::Step step =
-          session_.Tick(is, imgui_drawer(), /*confirm_key=*/!field_active, menu_open);
+          armed_now ? session_.Tick(is, imgui_drawer(), /*confirm_key=*/!field_active, menu_open)
+                    : box::Step{};
       if (step.press >= 0 && !answered_) {
         if (step.route == box::Route::kPad && is) {
           // Before Close(): the hold is in place before the guest's input turns active (PB11).
@@ -621,8 +665,9 @@ class KeyboardInputDialog : public XamDialog {
         }
       }
       // While the app's menu is over the box, its buttons take neither its pad nav nor the mouse
-      // (PB18).
-      if (menu_open) {
+      // (PB18); before the box is armed they take nothing either (R15).
+      const bool buttons_off = menu_open || !armed_now;
+      if (buttons_off) {
         ImGui::BeginDisabled();
       }
       const int highlight = session_.highlight();
@@ -633,7 +678,7 @@ class KeyboardInputDialog : public XamDialog {
       if (highlight == 0) {
         PopHighlight();
       }
-      if (ok_clicked && !menu_open && !answered_) {
+      if (ok_clicked && !buttons_off && !answered_) {
         AnswerOk("mouse");
       }
       ImGui::SameLine();
@@ -644,19 +689,21 @@ class KeyboardInputDialog : public XamDialog {
       if (highlight == 1) {
         PopHighlight();
       }
-      if (cancel_clicked && !menu_open && !answered_) {
+      if (cancel_clicked && !buttons_off && !answered_) {
         AnswerCancel("mouse");
       }
-      if (menu_open) {
+      if (buttons_off) {
         ImGui::EndDisabled();
       }
       ImGui::Spacing();
       ImGui::EndPopup();
     } else if (!answered_) {
       // Another popup closed this one: never answer; wait while the app's menu is open, then
-      // reopen (PB17), as MessageBoxDialog does.
+      // reopen (PB17), as MessageBoxDialog does. Not armed yet: no tick (R15).
       if (menu_open) {
-        session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+        if (armed_now) {
+          session_.Tick(is, imgui_drawer(), /*confirm_key=*/true, menu_open);
+        }
       } else {
         has_opened_ = false;
         if (!logged_reopened_) {
@@ -701,6 +748,7 @@ class KeyboardInputDialog : public XamDialog {
   BoxSession session_;
   bool answered_ = false;
   bool logged_reopened_ = false;
+  bool logged_armed_ = false;
 };
 
 // https://www.se7ensins.com/forums/threads/release-how-to-use-xshowkeyboardui-release.906568/

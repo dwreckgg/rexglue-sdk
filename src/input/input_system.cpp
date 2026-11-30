@@ -278,9 +278,13 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
     }
     if (result == X_ERROR_SUCCESS) {
       // PB16: the driver has consumed its event; while input is inactive (a box or overlay) or the
-      // user is under the app hold or the box hold, the guest gets no keystroke.
-      if ((active_callback_ && !active_callback_()) ||
-          (guest_hold_ && guest_hold_(user_index)) || BoxHoldActive(user_index)) {
+      // user is under the app hold or the box hold, the guest gets no DOWN or REPEAT keystroke.
+      // A KEYUP always passes (R16): the driver sends one for each held button as input turns
+      // inactive and sends none again, and an UP cannot act in the game.
+      const bool key_up = (static_cast<uint16_t>(keystroke.flags) & X_INPUT_KEYSTROKE_KEYUP) != 0;
+      if (!key_up &&
+          ((active_callback_ && !active_callback_()) ||
+           (guest_hold_ && guest_hold_(user_index)) || BoxHoldActive(user_index))) {
         return X_ERROR_EMPTY;
       }
       if (out_keystroke) {
