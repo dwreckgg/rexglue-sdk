@@ -535,14 +535,15 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   input_buffer_.fill(0);
 
-  // Detect loop end frame before UpdateLoopStatus resets the offset.
+  // Each pass decodes the loop end frame (subframes 0..loop_subframe_end of it are output) before jumping back to
+  // loop_start, so UpdateLoopStatus runs after it is decoded (as Xenia Canary's xma_context_new.cc). Jumping first
+  // never played the loop end frame and gave the loop start frame both the end limit and the start skip: with
+  // loop_subframe_end 0 and loop_subframe_skip 1 that frame was dropped whole, a gap at every loop.
   bool is_loop_end_frame = false;
   if (data->loop_count > 0) {
     const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
     is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
   }
-
-  UpdateLoopStatus(data);
 
   if (!data->output_buffer_block_count) {
     REXAPU_ERROR("XmaContext {}: Error - Received 0 for output_buffer_block_count!", id());
@@ -672,6 +673,11 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       }
       loop_start_skip_pending_ = false;
     }
+  }
+
+  if (is_loop_end_frame) {
+    UpdateLoopStatus(data);
+    return;
   }
 
   // Compute where to go next.
