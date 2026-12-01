@@ -58,6 +58,27 @@ class XmaLoopSeam {
     active_ = true;
   }
 
+  // Called instead of Start when the loop end frame's decode failed (no output; the jump to loop_start still
+  // follows, review2 M2). The seam is started as if that frame's output were simply missing from the stream, counted
+  // from the NEXT successful decode's output start: what is left of the keep after a missing 512-sample output,
+  // max(0, lag + (loop_subframe_end + 1) * 128 - 512) samples, then a drop up to the resume point, lag +
+  // loop_subframe_skip * 128 samples, in output blocks with Start's rounding (mono both cuts 64 samples early). This
+  // relies on FFmpeg's XMA frame decoder keeping its held overlap tail across a failed frame (wmaprodec.c
+  // decode_frame returns before the copy-out and the copy-back, :1444-1447, :1494-1498, :1502-1511, and
+  // xmaframes_decode_packet does not read packet_loss, :2045-2096): the next good decode outputs the last good
+  // frame's held tail, then its own head, at the same lag; it is neither dropped nor zeroed.
+  void StartAfterLostEndFrame(uint32_t loop_subframe_end, uint32_t loop_subframe_skip, bool is_stereo) {
+    constexpr uint32_t kSamplesPerFrame = 4 * kXmaSamplesPerSubframe;
+    const uint32_t end = std::min<uint32_t>(loop_subframe_end, 3);
+    const uint32_t block_samples = is_stereo ? 64 : 128;
+    const uint32_t end_cut = kXmaDecoderLagSamples + (end + 1) * kXmaSamplesPerSubframe;
+    const uint32_t keep_samples = end_cut > kSamplesPerFrame ? end_cut - kSamplesPerFrame : 0;
+    const uint32_t resume = (kXmaDecoderLagSamples + loop_subframe_skip * kXmaSamplesPerSubframe) / block_samples;
+    keep_ = static_cast<uint8_t>(keep_samples / block_samples);
+    drop_ = static_cast<uint8_t>(resume - keep_);
+    active_ = true;
+  }
+
   void Reset() {
     keep_ = 0;
     drop_ = 0;
@@ -89,5 +110,27 @@ class XmaLoopSeam {
   uint8_t drop_ = 0;
   bool active_ = false;
 };
+
+// One XmaContext::Consume call's block arithmetic, here so the host test runs the product's own lines.
+struct XmaConsumePlan {
+  uint8_t discard;     // blocks dropped from the front of what was left of the frame
+  uint8_t write;       // then blocks written
+  int8_t read_offset;  // block index in the frame's decoded output where the write starts (after the discard)
+  uint8_t remaining;   // blocks left in the frame after this call
+};
+
+// remaining: the frame's blocks not yet consumed; max_write: effective_sdc; frame_blocks: all of the frame's blocks
+// ((kBytesPerFrameChannel / kOutputBytesPerBlock) << is_stereo). The caller writes `write` blocks from block
+// `read_offset` of the frame and keeps `remaining`.
+inline XmaConsumePlan PlanXmaConsume(XmaLoopSeam& seam, uint8_t remaining, uint8_t max_write, uint8_t frame_blocks) {
+  const XmaLoopSeam::Step step = seam.Next(remaining, max_write);
+  remaining = static_cast<uint8_t>(remaining - step.discard);
+  XmaConsumePlan plan;
+  plan.discard = step.discard;
+  plan.write = step.write;
+  plan.read_offset = static_cast<int8_t>(frame_blocks - remaining);
+  plan.remaining = static_cast<uint8_t>(remaining - step.write);
+  return plan;
+}
 
 }  // namespace rex::audio

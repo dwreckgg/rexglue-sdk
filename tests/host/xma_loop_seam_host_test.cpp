@@ -25,6 +25,7 @@
 
 #include <rex/audio/xma/loop_seam.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -63,7 +64,12 @@ static void CheckEq(const char* row, const char* what, int got, int want) {
 
 // Drives the sequencer the way XmaContext::Decode and Consume do: one frame decoded at a time; at the loop end
 // frame's decode Start() is called (the jump follows it); then Consume is called until the frame's blocks are gone,
-// each call taking one Next() step that discards `discard` blocks and writes `write` blocks, at most `sdc` per call.
+// each call taking the product's own PlanXmaConsume step (loop_seam.h): discard `discard` blocks, then write `write`
+// blocks (at most `sdc`) from block `read_offset` of the frame, leaving `remaining`.
+// fail_at: the index in decode_order of a decode that fails (no output, review2 M2). The decoder model then keeps
+// its held tail (the next good decode outputs units 5-7 of the last frame decoded WELL, then its own 0-4: FFmpeg's
+// decode_frame returns before its copy-out and copy-back, wmaprodec.c:1494-1511), and a failed loop end frame calls
+// StartAfterLostEndFrame instead of Start, as XmaContext::Decode does.
 struct Run {
   std::vector<int> played;  // one entry per 64-sample unit written
   int max_write = 0;
@@ -71,12 +77,17 @@ struct Run {
 
 // prev_frame: the frame decoded before decode_order[0] (-1: none, its units are the empty window, label -1).
 static Run Drive(const std::vector<int>& decode_order, int prev_frame, int loop_end_frame, int sfe, int sfs,
-                 bool stereo, int sdc, bool loop_active) {
+                 bool stereo, int sdc, bool loop_active, int fail_at = -1) {
   rex::audio::XmaLoopSeam seam;
   Run run;
   const int units_per_block = stereo ? 1 : 2;
   int prev = prev_frame;
-  for (int frame : decode_order) {
+  for (size_t i = 0; i < decode_order.size(); ++i) {
+    const int frame = decode_order[i];
+    if (static_cast<int>(i) == fail_at) {
+      if (loop_active && frame == loop_end_frame) seam.StartAfterLostEndFrame(sfe, sfs, stereo);
+      continue;  // no output; prev (the held tail) stays
+    }
     std::vector<int> units;  // decoder output of this decode, per 64-sample unit
     for (int u = 5; u < 8; ++u) units.push_back(prev < 0 ? -1 : Label(prev, u));
     for (int u = 0; u < 5; ++u) units.push_back(Label(frame, u));
@@ -85,19 +96,23 @@ static Run Drive(const std::vector<int>& decode_order, int prev_frame, int loop_
     int remaining = blocks;
     int guard = 0;
     while (remaining > 0 && ++guard < 64) {
-      const auto step = seam.Next(static_cast<uint8_t>(remaining), static_cast<uint8_t>(sdc));
-      if (step.discard > remaining || step.write > remaining - step.discard || step.write > sdc) {
-        std::printf("FAIL step out of range: remaining %d discard %d write %d sdc %d\n", remaining, step.discard,
-                    step.write, sdc);
+      const auto plan = rex::audio::PlanXmaConsume(seam, static_cast<uint8_t>(remaining), static_cast<uint8_t>(sdc),
+                                                   static_cast<uint8_t>(blocks));
+      // The plan must stay inside the frame: discard then write within what was left, the write at the block the
+      // discard leaves (blocks - (remaining - discard)), and remaining shrinking by exactly discard + write.
+      if (plan.discard > remaining || plan.write > remaining - plan.discard || plan.write > sdc ||
+          plan.read_offset != blocks - (remaining - plan.discard) ||
+          plan.remaining != remaining - plan.discard - plan.write) {
+        std::printf("FAIL plan out of range: remaining %d discard %d write %d read_offset %d left %d sdc %d\n",
+                    remaining, plan.discard, plan.write, plan.read_offset, plan.remaining, sdc);
         ++g_failures;
         return run;
       }
-      remaining -= step.discard;
-      const int read_at = blocks - remaining;
-      for (int b = read_at; b < read_at + step.write; ++b)
+      const int read_at = plan.read_offset;
+      for (int b = read_at; b < read_at + plan.write; ++b)
         for (int u = 0; u < units_per_block; ++u) run.played.push_back(units[b * units_per_block + u]);
-      if (step.write > run.max_write) run.max_write = step.write;
-      remaining -= step.write;
+      if (plan.write > run.max_write) run.max_write = plan.write;
+      remaining = plan.remaining;
     }
     if (guard >= 64) {
       std::printf("FAIL no progress on frame %d\n", frame);
@@ -185,6 +200,32 @@ static void LoopRow(const char* row, int ls, int le, int sfe, int sfs, bool ster
   CheckSeq(row, run.played, ExpectedPasses(ls, le, sfe, sfs, stereo, passes, extra));
 }
 
+// A failed decode of the loop end frame (review2 M2): loop 10-15, decode order 13, 14, 15 (fails: no output), then
+// the jump: 10, 11, 12. Expected from the decided rule, not from the code: the pass continues as if frame 15's output
+// were missing, counted from the next good decode's output start (the decode of 10, whose output is the held tail
+// 14.5 14.6 14.7, then 10.0-10.4): keep what is left of the keep after a missing 512-sample output,
+// max(0, 192 + (sfe + 1) * 128 - 512) samples, then resume at 192 + sfs * 128 samples (stereo exact; mono both cuts
+// rounded down to its 128-sample block). In units of that output: keep max(0, 2 * sfe - 3), resume 3 + 2 * sfs.
+static void LostEndRow(int sfe, int sfs, bool stereo, int sdc) {
+  const std::vector<int> order = {13, 14, 15, 10, 11, 12};
+  const Run run = Drive(order, 12, 15, sfe, sfs, stereo, sdc, true, 2);
+  int keep_u = std::max(0, 2 * sfe - 3);
+  int resume_u = 3 + 2 * sfs;
+  if (!stereo) {
+    keep_u -= keep_u % 2;
+    resume_u -= resume_u % 2;
+  }
+  // Unit i of the output from the decode of 10 on: the held tail, then the loop start's coded units.
+  auto out_unit = [](int i) { return i < 3 ? Label(14, 5 + i) : Label(10 + (i - 3) / 8, (i - 3) % 8); };
+  std::vector<int> want;
+  Seg(want, 12, 5, 14, 4);  // the decodes of 13 and 14
+  for (int i = 0; i < keep_u; ++i) want.push_back(out_unit(i));
+  for (int i = resume_u; i < 24; ++i) want.push_back(out_unit(i));  // the decodes of 10, 11, 12 (24 units)
+  char row[96];
+  std::snprintf(row, sizeof(row), "lost_end sfe=%d sfs=%d %s sdc=%d", sfe, sfs, stereo ? "stereo" : "mono", sdc);
+  CheckSeq(row, run.played, want);
+}
+
 int main() {
   // DOA4's loops: Seaside Market A (sfe 2, sfs 4: a whole frame skipped) and B (0, 3), Kyoto in Bloom (1, 3) and
   // (0, 1), all stereo.
@@ -225,6 +266,15 @@ int main() {
           {Label(10, 5), Label(10, 6)});
   // The same over 3 frames (12 blocks): exact.
   LoopRow("short_loop mono 3 frames sfs=4 exact", 10, 12, 1, 4, false, 2, {});
+
+  // A failed decode of the loop end frame keeps the pass's start skip (review2 M2). Exclude: no seam started (today's
+  // behaviour before the fix: 14.5-14.7 and the skipped units play), the keep counted without the missing frame's
+  // 512 samples (sfe 0 keeps 5 units, sfe 3 a keep longer than the resume point), Start's own drop.
+  std::printf("row lost_end\n");
+  LostEndRow(0, 1, true, 2);
+  LostEndRow(2, 1, true, 2);
+  LostEndRow(3, 3, true, 2);
+  LostEndRow(3, 3, false, 2);
 
   // A voice with no loop: every block is written, in order, at most sdc per call.
   std::printf("row no_loop\n");
