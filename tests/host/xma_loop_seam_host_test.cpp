@@ -68,7 +68,9 @@ static void CheckEq(const char* row, const char* what, int got, int want) {
 // blocks (at most `sdc`) from block `read_offset` of the frame, leaving `remaining`.
 // fail_at: the index in decode_order of a decode that fails (no output, review2 M2). The decoder model then keeps
 // its held tail (the next good decode outputs units 5-7 of the last frame decoded WELL, then its own 0-4: FFmpeg's
-// decode_frame returns before its copy-out and copy-back, wmaprodec.c:1494-1511), and a failed loop end frame calls
+// decode_frame returns before its copy-out and copy-back, wmaprodec.c:1494-1511; in content, the tail's last W/2
+// samples carry the failed frame's windowed head when the failure follows an already-windowed subframe, :1408 before
+// :1413-1416, which moves no count), and a failed loop end frame calls
 // StartAfterLostEndFrame instead of Start, as XmaContext::Decode does.
 struct Run {
   std::vector<int> played;  // one entry per 64-sample unit written
@@ -204,12 +206,14 @@ static void LoopRow(const char* row, int ls, int le, int sfe, int sfs, bool ster
 // the jump: 10, 11, 12. Expected from the decided rule, not from the code: the pass continues as if frame 15's output
 // were missing, counted from the next good decode's output start (the decode of 10, whose output is the held tail
 // 14.5 14.6 14.7, then 10.0-10.4): keep what is left of the keep after a missing 512-sample output,
-// max(0, 192 + (sfe + 1) * 128 - 512) samples, then resume at 192 + sfs * 128 samples (stereo exact; mono both cuts
-// rounded down to its 128-sample block). In units of that output: keep max(0, 2 * sfe - 3), resume 3 + 2 * sfs.
+// max(0, 192 + (min(sfe, 3) + 1) * 128 - 512) samples (a loop_subframe_end above 3 plays the whole frame, as in
+// Start), then resume at 192 + sfs * 128 samples (stereo exact; mono rounds both cuts down to its 128-sample block:
+// the resume falls 64 samples early, the keep's cut too for sfe 2-3, while for sfe 0-1 the keep is 0 anyway).
+// In units of that output: keep max(0, 2 * min(sfe, 3) - 3), resume 3 + 2 * sfs.
 static void LostEndRow(int sfe, int sfs, bool stereo, int sdc) {
   const std::vector<int> order = {13, 14, 15, 10, 11, 12};
   const Run run = Drive(order, 12, 15, sfe, sfs, stereo, sdc, true, 2);
-  int keep_u = std::max(0, 2 * sfe - 3);
+  int keep_u = std::max(0, 2 * std::min(sfe, 3) - 3);
   int resume_u = 3 + 2 * sfs;
   if (!stereo) {
     keep_u -= keep_u % 2;
@@ -257,14 +261,15 @@ int main() {
   // each pass 11.6 .. 12.3 (no 11.5). Today: 11.5 11.6 .. 12.3. Excludes "Start leaves a running seam alone".
   std::printf("row short_loop\n");
   LoopRow("short_loop stereo 3 frames sfs=7 (known limit, review2 M1)", 10, 12, 1, 7, true, 2, {Label(11, 5)});
-  // The same end and skip over 4 frames (32 blocks): exact.
+  // The same end and skip over 4 frames (32 blocks): exact. A boundary pin for a future queue fix (it kills no
+  // mutant of today's code): such a fix must leave this row as it is.
   LoopRow("short_loop stereo 4 frames sfs=7 exact", 10, 13, 1, 7, true, 2, {});
   // Mono, sfe 1, sfs 4: span 3 keep + 6 drop = 9 blocks of 128. Known limit, review2 M1: a 2-frame loop (8 blocks)
   // plays the drop's last block (10.5 10.6) at every pass. Ideal output: each pass 10.7 .. 11.2. Today: 10.5 10.6
   // 10.7 .. 11.2.
   LoopRow("short_loop mono 2 frames sfs=4 (known limit, review2 M1)", 10, 11, 1, 4, false, 2,
           {Label(10, 5), Label(10, 6)});
-  // The same over 3 frames (12 blocks): exact.
+  // The same over 3 frames (12 blocks): exact. A boundary pin for a future queue fix (kills no current mutant).
   LoopRow("short_loop mono 3 frames sfs=4 exact", 10, 12, 1, 4, false, 2, {});
 
   // A failed decode of the loop end frame keeps the pass's start skip (review2 M2). Exclude: no seam started (today's
@@ -272,9 +277,14 @@ int main() {
   // 512 samples (sfe 0 keeps 5 units, sfe 3 a keep longer than the resume point), Start's own drop.
   std::printf("row lost_end\n");
   LostEndRow(0, 1, true, 2);
+  LostEndRow(1, 1, true, 2);  // with sfe 0, separates Start's drop (6 blocks here) from the lost path's (5)
   LostEndRow(2, 1, true, 2);
   LostEndRow(3, 3, true, 2);
   LostEndRow(3, 3, false, 2);
+  // loop_subframe_end above 3 is clamped to 3 (plays the whole frame). Excludes the unclamped end, whose keep (11
+  // stereo / 5 mono blocks) passes the resume point and wraps the drop.
+  LostEndRow(7, 1, true, 2);
+  LostEndRow(7, 3, false, 2);
 
   // A voice with no loop: every block is written, in order, at most sdc per call.
   std::printf("row no_loop\n");

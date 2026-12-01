@@ -62,11 +62,14 @@ class XmaLoopSeam {
   // follows, review2 M2). The seam is started as if that frame's output were simply missing from the stream, counted
   // from the NEXT successful decode's output start: what is left of the keep after a missing 512-sample output,
   // max(0, lag + (loop_subframe_end + 1) * 128 - 512) samples, then a drop up to the resume point, lag +
-  // loop_subframe_skip * 128 samples, in output blocks with Start's rounding (mono both cuts 64 samples early). This
-  // relies on FFmpeg's XMA frame decoder keeping its held overlap tail across a failed frame (wmaprodec.c
-  // decode_frame returns before the copy-out and the copy-back, :1444-1447, :1494-1498, :1502-1511, and
-  // xmaframes_decode_packet does not read packet_loss, :2045-2096): the next good decode outputs the last good
-  // frame's held tail, then its own head, at the same lag; it is neither dropped nor zeroed.
+  // loop_subframe_skip * 128 samples, in output blocks with Start's rounding (mono: the resume falls 64 samples
+  // early; the keep's cut does too for loop_subframe_end 2-3, while for 0-1 the keep clamps to 0). This relies on
+  // FFmpeg's XMA frame decoder keeping its held overlap tail across a failed frame (wmaprodec.c decode_frame returns
+  // before the copy-out and the copy-back, :1444-1447, :1494-1498, :1502-1511, and xmaframes_decode_packet does not
+  // read packet_loss, :2045-2096): the next good decode outputs the last good frame's held tail, then its own head,
+  // at the same lag; it is neither dropped nor zeroed. One exception in content, not in counts: when the failure
+  // comes after a subframe was already windowed (wmapro_window :1408 runs before the broken-subframe check
+  // :1413-1416), the held tail's last W/2 samples (W the window length) carry the failed frame's windowed head.
   void StartAfterLostEndFrame(uint32_t loop_subframe_end, uint32_t loop_subframe_skip, bool is_stereo) {
     constexpr uint32_t kSamplesPerFrame = 4 * kXmaSamplesPerSubframe;
     const uint32_t end = std::min<uint32_t>(loop_subframe_end, 3);
