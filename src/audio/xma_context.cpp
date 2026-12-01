@@ -244,8 +244,7 @@ void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
   data->output_buffer_write_offset = 0;
 
   current_frame_remaining_subframes_ = 0;
-  loop_frame_output_limit_ = 0;
-  loop_start_skip_pending_ = false;
+  loop_seam_.Reset();
 }
 
 void XmaContext::Disable() {
@@ -308,7 +307,6 @@ void XmaContext::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
   }
 
   data->input_buffer_read_offset = loop_start;
-  loop_start_skip_pending_ = true;
 
   if (data->loop_count < 255) {
     data->loop_count--;
@@ -492,45 +490,24 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
     return;
   }
 
-  if (loop_frame_output_limit_ > 0) {
-    const uint8_t total_subframes = (kBytesPerFrameChannel / kOutputBytesPerBlock)
-                                    << data->is_stereo;
-    const uint8_t consumed = total_subframes - current_frame_remaining_subframes_;
-    if (consumed >= loop_frame_output_limit_) {
-      remaining_subframe_blocks_in_output_buffer_ -= data->output_buffer_padding;
-      current_frame_remaining_subframes_ = 0;
-      loop_frame_output_limit_ = 0;
-      return;
-    }
-  }
-
-  const uint8_t effective_sdc = std::max(static_cast<uint32_t>(1), data->subframe_decode_count);
-  int8_t subframes_to_write = std::min(static_cast<int8_t>(current_frame_remaining_subframes_),
-                                       static_cast<int8_t>(effective_sdc));
-
-  if (loop_frame_output_limit_ > 0) {
-    const uint8_t total_subframes = (kBytesPerFrameChannel / kOutputBytesPerBlock)
-                                    << data->is_stereo;
-    const uint8_t consumed = total_subframes - current_frame_remaining_subframes_;
-    const int8_t remaining_until_limit = static_cast<int8_t>(loop_frame_output_limit_ - consumed);
-    if (subframes_to_write > remaining_until_limit) {
-      subframes_to_write = remaining_until_limit;
-    }
-  }
-
-  const int8_t raw_frame_read_offset =
-      ((kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo) -
-      current_frame_remaining_subframes_;
+  const uint8_t effective_sdc =
+      static_cast<uint8_t>(std::max(static_cast<uint32_t>(1), data->subframe_decode_count));
+  // Outside a loop seam: write up to effective_sdc blocks. Around one: blocks the seam drops are discarded first.
+  // The block arithmetic is PlanXmaConsume (loop_seam.h), which the host test runs; the lines below only apply it.
+  const uint8_t frame_blocks =
+      static_cast<uint8_t>((kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo);
+  const XmaConsumePlan plan =
+      PlanXmaConsume(loop_seam_, current_frame_remaining_subframes_, effective_sdc, frame_blocks);
+  const int8_t subframes_to_write = static_cast<int8_t>(plan.write);
+  const int8_t raw_frame_read_offset = plan.read_offset;
 
   output_rb->Write(raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset),
                    subframes_to_write * kOutputBytesPerBlock);
 
-  const int8_t headroom = (current_frame_remaining_subframes_ - subframes_to_write == 0)
-                              ? data->output_buffer_padding
-                              : 0;
+  const int8_t headroom = (plan.remaining == 0) ? data->output_buffer_padding : 0;
 
   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write + headroom;
-  current_frame_remaining_subframes_ -= subframes_to_write;
+  current_frame_remaining_subframes_ = plan.remaining;
 }
 
 int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
@@ -612,14 +589,16 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   input_buffer_.fill(0);
 
-  // Detect loop end frame before UpdateLoopStatus resets the offset.
+  // Each pass decodes the loop end frame (its coded subframes 0..loop_subframe_end are output, see XmaLoopSeam)
+  // before jumping back to loop_start, so UpdateLoopStatus runs after it is decoded (as Xenia Canary's
+  // xma_context_new.cc). Jumping first never played the loop end frame and gave the loop start frame both the end
+  // limit and the start skip: with loop_subframe_end 0 and loop_subframe_skip 1 that frame was dropped whole, a gap
+  // at every loop.
   bool is_loop_end_frame = false;
   if (data->loop_count > 0) {
     const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
     is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
   }
-
-  UpdateLoopStatus(data);
 
   if (!data->output_buffer_block_count) {
     REXAPU_ERROR("XmaContext {}: Error - Received 0 for output_buffer_block_count!", id());
@@ -737,21 +716,21 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       ++xma_trace_frames_;  // one frame decoded into this context's output (the out line's count)
     }
 
-    // Loop end: limit output to subframes 0..loop_subframe_end.
+    // Loop end: from this frame's output, Consume keeps up to coded subframe loop_subframe_end of it, then drops
+    // through coded subframe loop_subframe_skip - 1 of the loop start frame (the decoder's output runs 192 samples
+    // behind the coded frames, so the cut falls partly in the frames decoded after the jump).
     if (is_loop_end_frame) {
-      loop_frame_output_limit_ = (data->loop_subframe_end + 1) << data->is_stereo;
-    } else {
-      loop_frame_output_limit_ = 0;
+      loop_seam_.Start(data->loop_subframe_end, data->loop_subframe_skip, bool(data->is_stereo));
     }
+  } else if (is_loop_end_frame) {
+    // The loop end frame's decode failed (no output) but the jump below still happens: keep this pass's start skip,
+    // counted from the next good decode's output as if this frame's output were missing (review2 M2).
+    loop_seam_.StartAfterLostEndFrame(data->loop_subframe_end, data->loop_subframe_skip, bool(data->is_stereo));
+  }
 
-    // Loop start: skip leading subframes per loop_subframe_skip.
-    if (loop_start_skip_pending_) {
-      const uint8_t skip = data->loop_subframe_skip << data->is_stereo;
-      if (skip < current_frame_remaining_subframes_) {
-        current_frame_remaining_subframes_ -= skip;
-      }
-      loop_start_skip_pending_ = false;
-    }
+  if (is_loop_end_frame) {
+    UpdateLoopStatus(data);
+    return;
   }
 
   // Compute where to go next.

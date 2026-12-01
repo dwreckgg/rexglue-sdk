@@ -16,6 +16,7 @@
 #include <chrono>
 #include <mutex>
 
+#include <rex/audio/xma/loop_seam.h>
 #include <rex/kernel.h>
 #include <rex/memory.h>
 #include <rex/thread.h>
@@ -282,9 +283,8 @@ class XmaContext {
   int32_t remaining_subframe_blocks_in_output_buffer_ = 0;
   uint8_t current_frame_remaining_subframes_ = 0;
 
-  // Loop subframe precision state
-  uint8_t loop_frame_output_limit_ = 0;
-  bool loop_start_skip_pending_ = false;
+  // Which output blocks play around a loop jump (loop_subframe_end / loop_subframe_skip, in decoder output terms).
+  XmaLoopSeam loop_seam_;
 
   // cvar xma_trace only (touched only when it is on, always under lock_): the once-a-second "out" line's
   // clock (time of this context's last out line; zero = not seen yet), the frames decoded, kicks (Enable)
