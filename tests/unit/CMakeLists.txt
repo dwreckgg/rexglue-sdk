@@ -57,6 +57,32 @@ if(UNIX AND NOT APPLE)
     )
 endif()
 
+# Thread Suspend/Resume tests, kept out of unit_tests so they can run alone
+add_executable(thread_unit_tests
+    core/thread_suspend_test.cpp
+)
+
+target_include_directories(thread_unit_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(thread_unit_tests PRIVATE
+    rexcore
+    Catch2::Catch2WithMain
+)
+
+target_compile_options(thread_unit_tests PRIVATE
+    -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+    -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS
+)
+
+# In the build folder rather than the SDK's out/ folder, so a runner finds it
+# under the folder it configured. It needs no shared library next to it.
+set_target_properties(thread_unit_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+
 # Discover tests
 include(Catch)
 catch_discover_tests(unit_tests
@@ -64,4 +90,10 @@ catch_discover_tests(unit_tests
     PROPERTIES
         LABELS "unit"
         TIMEOUT 60
+)
+catch_discover_tests(thread_unit_tests
+    TEST_PREFIX "thread."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 120
 )
