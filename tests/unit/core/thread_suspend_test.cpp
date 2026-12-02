@@ -150,6 +150,31 @@ class Running {
   // would join the thread a second time). The other cases never call this.
   void Disarm() { ended_ = true; }
 
+  // For a thread whose Wait did not return within its FinishesWithin limit:
+  // that detached Wait still owns the join (it joins the thread when the
+  // thread ends), so the guard must never Wait on it again, or the thread
+  // would be joined twice. Resumes it (so a pause cannot keep it from
+  // ending) and leaks it, with no Wait.
+  void Abandon() {
+    if (!thread_ || ended_) {
+      return;
+    }
+    state_->stop.store(true);
+    Thread* const thread = thread_.get();
+    FinishesWithin(deadline_->Remaining(), [thread] {
+      for (int i = 0; i < 8; ++i) {
+        if (!thread->Resume()) {
+          break;
+        }
+      }
+    });
+    std::printf("thread_suspend_test: %s: a Wait on the thread timed out and still owns its "
+                "join; leaked\n",
+                case_name_);
+    std::fflush(stdout);
+    thread_.release();
+  }
+
   Thread* get() const { return thread_.get(); }
   Thread* operator->() const { return thread_.get(); }
 
@@ -625,6 +650,8 @@ TEST_CASE("a finished thread refuses Suspend and Resume", "[thread][lt23-K]") {
   const WaitCall end = WaitWithin(thread.get(), 5000ms);
   if (end.success) {
     thread.Disarm();  // the successful Wait joined it
+  } else if (!end.finished) {
+    thread.Abandon();  // the timed-out Wait still owns the join
   }
   REQUIRE(end.finished);
   REQUIRE(end.success);
@@ -650,6 +677,8 @@ TEST_CASE("Terminate of a thread waiting on an Event ends it", "[thread][lt23-L0
   const WaitCall end = WaitWithin(thread.get(), 5000ms);
   if (end.success) {
     thread.Disarm();  // the successful Wait joined it
+  } else if (!end.finished) {
+    thread.Abandon();  // the timed-out Wait still owns the join
   }
   REQUIRE(end.finished);
   REQUIRE(end.success);
@@ -685,6 +714,8 @@ TEST_CASE("Terminate of a thread paused while it waits on an Event ends it", "[t
   const WaitCall end = WaitWithin(thread.get(), 5000ms);
   if (end.success) {
     thread.Disarm();  // the successful Wait joined it
+  } else if (!end.finished) {
+    thread.Abandon();  // the timed-out Wait still owns the join
   }
   REQUIRE(end.finished);
   REQUIRE(end.success);
