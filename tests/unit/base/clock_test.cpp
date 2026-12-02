@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <rex/chrono.h>
+#include <rex/netplay/lockstep.h>
 
 #include "benchmark_pool.h"
 
@@ -273,4 +274,87 @@ REX_TEST_CASE("guest clock cost", "[base][clock][benchmark]") {
                                                                 << " percent of the round");
   WARN("8 thread QueryGuestTickCount rounds ran together for " << tick_eight->GetOverlap() * 100.0
                                                                << " percent of the round");
+}
+
+namespace {
+
+constexpr rex::u64 kGuestFrequency = 50000000;
+/** 3050 ms at kGuestFrequency. */
+constexpr rex::u64 kOverrideTicks = 152500000;
+/** 2009-01-01, years from the host time, so a read of the host clock cannot give it. */
+constexpr rex::u64 kOverrideFileTime = 0x01C96BA3E3A74000;
+
+bool AnswerGuestTime(int kind, rex::u64* value) {
+  *value = kind == 0 ? kOverrideTicks : kOverrideFileTime;
+  return true;
+}
+
+/** Writes values that must not be used, then declines. */
+bool DeclineGuestTime(int kind, rex::u64* value) {
+  *value = kind == 0 ? kOverrideTicks : kOverrideFileTime;
+  return false;
+}
+
+/** Sets the console tick frequency, and restores the clock and the override. */
+struct OverrideScope {
+  OverrideScope()
+      : frequency(rex::Clock::GetGuestTickFrequency()),
+        base(rex::Clock::GetGuestSystemTimeBase()),
+        scalar(rex::Clock::GetGuestTimeScalar()) {
+    rex::Clock::SetGuestTickFrequency(kGuestFrequency);
+    rex::Clock::SetGuestSystemTime(rex::Clock::QueryHostSystemTime());
+  }
+  ~OverrideScope() {
+    rex_set_guest_time_override(nullptr);
+    rex::Clock::SetGuestTimeScalar(scalar);
+    rex::Clock::SetGuestTickFrequency(frequency);
+    rex::Clock::SetGuestSystemTimeBase(base);
+  }
+
+  rex::u64 frequency;
+  rex::u64 base;
+  rex::f64 scalar;
+};
+
+/** Checks that the guest clocks run on the host clock. */
+void CheckHostClock() {
+  constexpr rex::u64 kWindow = 10000000;
+  const rex::u64 guest = rex::Clock::QueryGuestSystemTime();
+  const rex::u64 host = rex::Clock::QueryHostSystemTime();
+  CHECK(guest + kWindow > host);
+  CHECK(guest < host + kWindow);
+  const rex::u64 ticks = rex::Clock::QueryGuestTickCount();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(rex::Clock::QueryGuestTickCount() > ticks);
+}
+
+}  // namespace
+
+// Red when any of the reads skips the override.
+REX_TEST_CASE("A guest time override answers every guest time read", "[base][clock][lockstep]") {
+  OverrideScope scope;
+  rex_set_guest_time_override(&AnswerGuestTime);
+  CHECK(rex::Clock::QueryGuestTickCount() == kOverrideTicks);
+  CHECK(rex::Clock::QueryGuestSystemTime() == kOverrideFileTime);
+  CHECK(rex::XSystemClock::ToFileTime(rex::XSystemClock::now()) == kOverrideFileTime);
+  CHECK(rex::Clock::GetGuestUptimeMillis() == 3050);
+  if (!rex::Clock::IsNoScaling()) {
+    rex::Clock::SetGuestTimeScalar(2.0);
+    // 1000 ticks after the guest time, twice as far at double speed.
+    CHECK(rex::Clock::ScaleGuestDurationFileTime(static_cast<rex::i64>(kOverrideFileTime) + 1000) ==
+          static_cast<rex::i64>(kOverrideFileTime) + 2000);
+  }
+}
+
+// Red when a declined or a cleared override still answers.
+REX_TEST_CASE("The guest clocks follow the host without an answering override",
+              "[base][clock][lockstep]") {
+  OverrideScope scope;
+  CheckHostClock();
+  rex_set_guest_time_override(&DeclineGuestTime);
+  CheckHostClock();
+  rex_set_guest_time_override(&AnswerGuestTime);
+  REQUIRE(rex::Clock::QueryGuestTickCount() == kOverrideTicks);
+  rex_set_guest_time_override(nullptr);
+  CheckHostClock();
 }

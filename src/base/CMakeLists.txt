@@ -57,6 +57,7 @@ rex_target_headers(
   DIRS
   logging
   memory
+  netplay
   platform
   string
   GENERATED

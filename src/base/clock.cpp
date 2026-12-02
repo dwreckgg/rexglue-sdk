@@ -19,6 +19,7 @@
 
 #include <rex/chrono.h>
 #include <rex/math.h>
+#include <rex/netplay/lockstep.h>
 #include <rex/platform.h>
 #include <rex/settings_registry.h>
 
@@ -54,6 +55,13 @@ constinit std::atomic<f64> g_guest_time_scalar{1.0};
 constinit std::atomic<u64> g_guest_tick_frequency{0};
 constinit std::atomic<u64> g_resolved_tick_frequency{0};
 constinit std::atomic<u64> g_guest_system_time_base{0};
+constinit std::atomic<RexGuestTimeOverride> g_guest_time_override{nullptr};
+
+/** Asks the lockstep override for a guest time. False without one or when it declines. */
+bool ReadGuestTimeOverride(int kind, u64* value) {
+  const RexGuestTimeOverride fn = g_guest_time_override.load(std::memory_order_acquire);
+  return fn && fn(kind, value);
+}
 
 /** The point the guest tick count is computed from, and the ratios that convert from it. */
 struct TickState {
@@ -292,6 +300,9 @@ void Clock::SetGuestSystemTimeBase(u64 time_base) {
 }
 
 u64 Clock::QueryGuestTickCount() {
+  if (u64 value = 0; ReadGuestTimeOverride(0, &value)) {
+    return value;
+  }
   if (GetClockSettings().no_scaling.Get()) {
     const u64 host_tick_count = GetHostTickCount();
     const TickState state = ReadTickState();
@@ -303,6 +314,9 @@ u64 Clock::QueryGuestTickCount() {
 }
 
 u64 Clock::QueryGuestSystemTime() {
+  if (u64 value = 0; ReadGuestTimeOverride(1, &value)) {
+    return value;
+  }
   if (GetClockSettings().no_scaling.Get()) {
     return Clock::QueryHostSystemTime();
   }
@@ -313,8 +327,12 @@ u64 Clock::QueryGuestSystemTime() {
 }
 
 u32 Clock::GetGuestUptimeMillis() {
-  return static_cast<u32>(
-      std::min<u64>(QueryGuestSystemTimeOffset() / 10000, std::numeric_limits<u32>::max()));
+  // From the ticks, the system time base is the host time of the launch.
+  u64 ticks = 0;
+  const u64 uptime = ReadGuestTimeOverride(0, &ticks)
+                         ? mul_div(ticks, 1000, GuestTickFrequency())
+                         : QueryGuestSystemTimeOffset() / 10000;
+  return static_cast<u32>(std::min<u64>(uptime, std::numeric_limits<u32>::max()));
 }
 
 void Clock::SetGuestSystemTime(u64 system_time) {
@@ -352,9 +370,7 @@ i64 Clock::ScaleGuestDurationFileTime(i64 guest_file_time) {
   if (!guest_file_time) {
     return 0;
   } else if (guest_file_time > 0) {
-    TickState state;
-    const u64 guest_tick_count = LoadGuestTick(state);
-    const u64 guest_time = GuestSystemTimeBase() + GuestSystemTimeOffset(state, guest_tick_count);
+    const u64 guest_time = QueryGuestSystemTime();
     i64 relative_time = guest_file_time - static_cast<i64>(guest_time);
     i64 scaled_time = static_cast<i64>(static_cast<f64>(relative_time) * GetGuestTimeScalar());
     return static_cast<i64>(guest_time) + scaled_time;
@@ -384,3 +400,7 @@ void Clock::ScaleGuestDurationTimeval(i32* tv_sec, i32* tv_usec) {
 }
 
 }  // namespace rex
+
+extern "C" void rex_set_guest_time_override(RexGuestTimeOverride fn) {
+  rex::g_guest_time_override.store(fn, std::memory_order_release);
+}
