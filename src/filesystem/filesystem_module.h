@@ -10,9 +10,11 @@
 #include <rex/logging/logger.h>
 #include <rex/memory/host.h>
 #include <rex/module.h>
+#include <rex/netplay/lockstep.h>
 
 #include "filesystem/container.h"
 #include "filesystem/file_system.h"
+#include "filesystem/node.h"
 #include "filesystem/xdbf_title_data.h"
 #include "filesystem/xex_image.h"
 #include <rex/kernel/types/xex.h>
@@ -21,9 +23,11 @@ REXLOG_TABLE(kFileSystemLog, filesystem)
 
 namespace rex::filesystem {
 
-class FileSystemModule final : public IModule, public IFileSystemFactory {
+class FileSystemModule final : public IModule,
+                               public IFileSystemFactory,
+                               public netplay::IFileTimes {
  public:
-  REX_MODULE_SERVES(::rex::filesystem::IFileSystemFactory)
+  REX_MODULE_SERVES(::rex::filesystem::IFileSystemFactory, ::rex::netplay::IFileTimes)
 
   std::string_view GetName() const override { return "rexfilesystem"; }
 
@@ -48,7 +52,7 @@ class FileSystemModule final : public IModule, public IFileSystemFactory {
   void Shutdown() override {}
 
   IInterface* QueryInterface(std::string_view name, u32 version) override {
-    return FindModuleInterface<IFileSystemFactory>(*this, name, version);
+    return FindModuleInterface<IFileSystemFactory, netplay::IFileTimes>(*this, name, version);
   }
 
   std::unique_ptr<IFileSystem> Create() override { return std::make_unique<FileSystem>(); }
@@ -88,6 +92,10 @@ class FileSystemModule final : public IModule, public IFileSystemFactory {
   Result<XContentPackageHeader> ReadPackageHeader(const std::filesystem::path& path) override {
     return ReadSTFSHeader(path);
   }
+
+  void SetFixedTimestamp(u64 filetime) override { Node::SetFixedTimestamp(filetime); }
+
+  u64 GetFixedTimestamp() const override { return Node::GetFixedTimestamp(); }
 
  private:
   ILogger* logger_ = nullptr;

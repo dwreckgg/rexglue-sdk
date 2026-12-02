@@ -1,6 +1,7 @@
 #include "filesystem/node.h"
 
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <mutex>
 
@@ -17,6 +18,12 @@
 #include "filesystem/wildcard.h"
 
 namespace rex::filesystem {
+
+namespace {
+
+std::atomic<u64> g_fixed_timestamp{0};
+
+}  // namespace
 
 bool CanRead(Access access) {
   return (access & (Access::kReadAccess | Access::kReadData)) != Access::kNone;
@@ -70,8 +77,24 @@ void Node::SetDeleteOnClose(bool delete_on_close) {
 }
 
 FileStat Node::GetInfo() const {
+  const u64 fixed = GetFixedTimestamp();
   std::lock_guard lock(provider_->GetMutex());
-  return info_;
+  if (fixed == 0) {
+    return info_;
+  }
+  FileStat info = info_;
+  info.create_time = fixed;
+  info.access_time = fixed;
+  info.write_time = fixed;
+  return info;
+}
+
+void Node::SetFixedTimestamp(u64 filetime) {
+  g_fixed_timestamp.store(filetime, std::memory_order_release);
+}
+
+u64 Node::GetFixedTimestamp() {
+  return g_fixed_timestamp.load(std::memory_order_acquire);
 }
 
 Node* Node::GetChild(std::string_view name) {

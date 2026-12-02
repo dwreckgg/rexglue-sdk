@@ -124,6 +124,7 @@ add_executable(
   base/xex_test.cpp
   filesystem/file_system_test.cpp
   filesystem/filesystem_module_test.cpp
+  filesystem/fixed_timestamp_test.cpp
   filesystem/host_file_test.cpp
   filesystem/open_node_test.cpp
   filesystem/overwrite_test.cpp

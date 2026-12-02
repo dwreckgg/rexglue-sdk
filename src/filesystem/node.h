@@ -129,6 +129,15 @@ class Node : public NonCopyable {
 
   [[nodiscard]] FileStat GetInfo() const;
 
+  /**
+   * Sets the FILETIME that GetInfo of every node reports as its create, access and write time, 0
+   * for the own times.
+   */
+  static void SetFixedTimestamp(u64 filetime);
+
+  /** Returns the FILETIME every node reports, 0 when each reports its own. */
+  [[nodiscard]] static u64 GetFixedTimestamp();
+
   /** Returns the children in insertion order. */
   [[nodiscard]] const std::vector<std::unique_ptr<Node>>& GetChildren() const { return children_; }
 

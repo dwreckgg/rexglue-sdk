@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <rex/module.h>
 #include <rex/platform.h>
 #include <rex/types.h>
 
@@ -74,3 +75,25 @@ REX_KERNEL_API void rex_notify_frame();
 REX_KERNEL_API rex::u32 rex_notify_delivered();
 
 }  // extern "C"
+
+// rexfilesystem: file times (src/filesystem/node.cpp). A title does not link rexfilesystem, so this
+// is an interface of its module, found with REX_INTERFACE(rex::netplay::IFileTimes).
+
+namespace rex::netplay {
+
+/** Sets the times that every file and directory reports to the title. */
+REX_DECLARE_INTERFACE(IFileTimes, 1)
+  /**
+   * Makes every file and directory report one time as its create, access and write time. The host
+   * times differ between two installs of the same game folder. It is read at every query, and the
+   * nodes keep their own times.
+   *
+   * @param filetime The FILETIME to report, 0 for the own times.
+   */
+  virtual void SetFixedTimestamp(u64 filetime) = 0;
+
+  /** Returns the time every node reports, 0 when each reports its own. */
+  virtual u64 GetFixedTimestamp() const = 0;
+};
+
+}  // namespace rex::netplay
