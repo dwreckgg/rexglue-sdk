@@ -11,7 +11,7 @@ namespace rex::kernel {
 
 namespace {
 
-/** Broadcast from a host thread when a host controller connects or leaves. */
+/** Broadcast when a host controller connects or leaves, on the thread that noticed it. */
 constexpr XNotificationID kInputDevicesChanged = 0x00000012;
 
 }  // namespace
