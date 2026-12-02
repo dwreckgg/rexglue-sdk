@@ -77,6 +77,8 @@ struct NotifyListenerObject : INotifyListenerQueue {
   std::mutex notifications_lock;
   /** Queued notifications in arrival order, each with its ID and data. */
   std::vector<std::pair<XNotificationID, u32>> notifications;
+  /** The lockstep number of each entry of notifications, see rex_notify_lockstep. */
+  std::vector<u64> sequences;
   u64 mask = 0; /**< Bit mask of notification areas, bit N admits IDs whose mask_index is N. */
   u32 max_version = 0; /**< Highest notification version admitted, a higher version is discarded. */
 

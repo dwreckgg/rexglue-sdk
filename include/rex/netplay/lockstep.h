@@ -53,3 +53,24 @@ extern "C" {
 REX_KERNEL_API void rex_overlapped_inline(int on);
 
 }  // extern "C"
+
+// rexkernel: notifications (src/kernel/object/notify_listener_object.cpp)
+
+extern "C" {
+
+/**
+ * Starts or ends the notification lockstep. While on, a notification becomes visible to the title
+ * at the first rex_notify_frame after it was queued. Notifications queued before the start are
+ * visible, and a host controller that connects or leaves posts none.
+ *
+ * @param on 1 to start, 0 to end and show every queued notification.
+ */
+REX_KERNEL_API void rex_notify_lockstep(int on);
+
+/** Marks a frame boundary. Every notification queued so far becomes visible. */
+REX_KERNEL_API void rex_notify_frame();
+
+/** Returns how many notifications the title dequeued in the lockstep since the program started. */
+REX_KERNEL_API rex::u32 rex_notify_delivered();
+
+}  // extern "C"

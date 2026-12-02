@@ -19,6 +19,9 @@
 
 namespace rex::kernel {
 
+/** Reports whether the notification lockstep is on, see rex_notify_lockstep. */
+bool IsNotifyLockstep();
+
 class NotificationBroadcaster final : public INotificationBroadcaster {
  public:
   explicit NotificationBroadcaster(ObjectTable& table);

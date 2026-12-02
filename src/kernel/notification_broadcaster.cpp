@@ -9,6 +9,13 @@
 
 namespace rex::kernel {
 
+namespace {
+
+/** Broadcast from a host thread when a host controller connects or leaves. */
+constexpr XNotificationID kInputDevicesChanged = 0x00000012;
+
+}  // namespace
+
 NotificationBroadcaster::NotificationBroadcaster(ObjectTable& table) : table_(table) {}
 
 Result<X_HANDLE> NotificationBroadcaster::AddNotifyListener(u64 mask, u32 max_version) {
@@ -44,6 +51,9 @@ void NotificationBroadcaster::RegisterNotifyListener(u32 address, NotifyListener
 }
 
 void NotificationBroadcaster::BroadcastNotification(XNotificationID id, u32 data) {
+  if (id == kInputDevicesChanged && IsNotifyLockstep()) {
+    return;
+  }
   std::vector<u32> snapshot;
   {
     std::lock_guard lock(mutex_);

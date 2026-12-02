@@ -21,6 +21,9 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/object/notify_listener_object.h>
+#include <rex/netplay/lockstep.h>
+#include <rex/platform/sync.h>
 
 #include "kernel_fixture.h"
 #include "kernel/title_state.h"
@@ -367,6 +370,156 @@ REX_TEST_CASE("notifications: mask filters", "[kernel][notify]") {
     c.GetRuntime().GetNotificationBroadcaster().BroadcastNotification(0x11, 5);
     CHECK(c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 1);
     CHECK(c.Load32(id_ptr) == 0x11);
+    CHECK(c.Kernel("NtClose", {listener}) == 0);
+  });
+}
+
+namespace {
+
+using rex::kernel::NotifyListenerObject;
+
+struct NotifyLockstepOff {
+  ~NotifyLockstepOff() { rex_notify_lockstep(0); }
+};
+
+/** Takes the oldest visible notification and returns its ID, or 0. */
+u32 Next(NotifyListenerObject& listener) {
+  rex::kernel::XNotificationID id = 0;
+  u32 data = 0;
+  return listener.Dequeue(&id, &data) ? static_cast<u32>(id) : 0;
+}
+
+bool IsSignaled(NotifyListenerObject& listener) {
+  return rex::platform::Wait(listener.wait_handle.get(), false, std::chrono::milliseconds(0)) ==
+         rex::platform::WaitResult::kSuccess;
+}
+
+/** Takes every notification of a listener through XNotifyGetNext and returns the IDs. */
+std::vector<u32> TakeAll(Caller& c, u32 listener) {
+  const u32 id_ptr = c.Alloc(4);
+  const u32 param_ptr = c.Alloc(4);
+  std::vector<u32> ids;
+  while (ids.size() < 64 && c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 1) {
+    ids.push_back(c.Load32(id_ptr));
+  }
+  return ids;
+}
+
+}  // namespace
+
+// Red when the frame gate or the count runs with the switch off.
+REX_TEST_CASE("notifications: visible at once with the lockstep off",
+              "[kernel][notify][lockstep]") {
+  NotifyListenerObject listener(~0ull, 10);
+  const u32 delivered = rex_notify_delivered();
+  listener.Enqueue(0x11, 5);
+  listener.Enqueue(0x09, 6);
+  u32 data = 0;
+  CHECK(listener.DequeueByID(0x09, &data));
+  CHECK(data == 6);
+  CHECK(Next(listener) == 0x11);
+  CHECK(Next(listener) == 0);
+  CHECK(rex_notify_delivered() == delivered);
+}
+
+// Red when a dequeue ignores the frame gate, when a frame opens it for later notifications, or
+// when a gated one is lost.
+REX_TEST_CASE("notifications: the lockstep shows them from the next frame",
+              "[kernel][notify][lockstep]") {
+  NotifyListenerObject listener(~0ull, 10);
+  NotifyLockstepOff off;
+  listener.Enqueue(0x09, 1);
+  rex_notify_lockstep(1);
+  const u32 delivered = rex_notify_delivered();
+  listener.Enqueue(0x11, 5);
+  // Queued before the start.
+  CHECK(Next(listener) == 0x09);
+  CHECK(Next(listener) == 0);
+  u32 data = 0;
+  CHECK_FALSE(listener.DequeueByID(0x11, &data));
+  CHECK(rex_notify_delivered() == delivered + 1);
+
+  rex_notify_frame();
+  listener.Enqueue(0x0A, 7);
+  CHECK_FALSE(listener.DequeueByID(0x0A, &data));
+  CHECK(listener.DequeueByID(0x11, &data));
+  CHECK(data == 5);
+  CHECK(Next(listener) == 0);
+  CHECK(rex_notify_delivered() == delivered + 2);
+
+  rex_notify_frame();
+  CHECK(Next(listener) == 0x0A);
+  CHECK(rex_notify_delivered() == delivered + 3);
+
+  listener.Enqueue(0x11, 8);
+  rex_notify_lockstep(0);
+  CHECK(Next(listener) == 0x11);
+  CHECK(rex_notify_delivered() == delivered + 3);
+}
+
+// Red when the empty queue reset runs offline, is missing in the lockstep, or drops the signal of a
+// notification that waits for its frame.
+REX_TEST_CASE("notifications: a dequeue of an empty queue resets the event in the lockstep only",
+              "[kernel][notify][lockstep]") {
+  NotifyListenerObject listener(~0ull, 10);
+  NotifyLockstepOff off;
+  listener.wait_handle->Set();
+  CHECK(Next(listener) == 0);
+  CHECK(IsSignaled(listener));
+
+  rex_notify_lockstep(1);
+  listener.Enqueue(0x11, 5);
+  CHECK(Next(listener) == 0);
+  CHECK(IsSignaled(listener));
+  rex_notify_frame();
+  CHECK(Next(listener) == 0x11);
+  CHECK_FALSE(IsSignaled(listener));
+  listener.wait_handle->Set();
+  CHECK(Next(listener) == 0);
+  CHECK_FALSE(IsSignaled(listener));
+}
+
+// Red when the lockstep delivers a controller notification or drops another one, or when one is
+// dropped with the switch off.
+REX_TEST_CASE("notifications: the lockstep drops the controller notifications of the host",
+              "[kernel][notify][lockstep]") {
+  KernelFixture fixture;
+  NotifyLockstepOff off;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 listener = c.XAM("XamNotifyCreateListener", {~0ull, 0});
+    CHECKED_ELSE(listener != 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    TakeAll(c, listener);
+    auto& notifier = c.GetRuntime().GetNotificationBroadcaster();
+    notifier.BroadcastNotification(0x12, 0);
+    CHECK(TakeAll(c, listener) == std::vector<u32>{0x12});
+    rex_notify_lockstep(1);
+    notifier.BroadcastNotification(0x12, 0);
+    notifier.BroadcastNotification(0x11, 5);
+    rex_notify_frame();
+    CHECK(TakeAll(c, listener) == std::vector<u32>{0x11});
+    CHECK(c.Kernel("NtClose", {listener}) == 0);
+  });
+}
+
+// Red when the drop also takes the startup burst, which is the same on every PC.
+REX_TEST_CASE("notifications: the lockstep keeps the startup burst of the first listener",
+              "[kernel][notify][lockstep]") {
+  KernelFixture fixture;
+  NotifyLockstepOff off;
+  fixture.RunOnGuestThread([](Caller& c) {
+    rex_notify_lockstep(1);
+    const u32 listener = c.XAM("XamNotifyCreateListener", {~0ull, 0});
+    CHECKED_ELSE(listener != 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    CHECK(TakeAll(c, listener).empty());
+    rex_notify_frame();
+    CHECK(TakeAll(c, listener) ==
+          std::vector<u32>{0x09, 0x09, 0x0A, 0x0A, 0x12, 0x12, 0x13, 0x13});
     CHECK(c.Kernel("NtClose", {listener}) == 0);
   });
 }
