@@ -41,14 +41,46 @@ struct State {
   std::array<std::atomic<bool>, kManyThreads> started{};
 };
 
+// A teardown time budget shared by the guards that hold it. The first guard to
+// end starts the clock, so N guards together wait at most the budget, not the
+// budget each. Guards end on the test thread only.
+class TeardownDeadline {
+ public:
+  explicit TeardownDeadline(std::chrono::milliseconds budget) : budget_(budget) {}
+
+  std::chrono::milliseconds budget() const { return budget_; }
+
+  std::chrono::milliseconds Remaining() {
+    const auto now = std::chrono::steady_clock::now();
+    if (!started_) {
+      deadline_ = now + budget_;
+      started_ = true;
+    }
+    if (now >= deadline_) {
+      return 0ms;
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - now);
+  }
+
+ private:
+  const std::chrono::milliseconds budget_;
+  bool started_ = false;
+  std::chrono::steady_clock::time_point deadline_{};
+};
+
 // Ends one worker on every exit path of a test case, a failed REQUIRE included:
-// sets stop, resumes until the suspend count is zero, then waits for the thread.
+// sets stop, resumes until the suspend count is zero, then waits for the thread
+// until the teardown deadline (its own 5 s, or one shared with other guards).
 // A thread that does not end in time is leaked, never destroyed, because
 // destroying it while it runs would free state the thread still uses.
 class Running {
  public:
-  Running(std::unique_ptr<Thread> thread, std::shared_ptr<State> state, const char* case_name)
-      : thread_(std::move(thread)), state_(std::move(state)), case_name_(case_name) {}
+  Running(std::unique_ptr<Thread> thread, std::shared_ptr<State> state, const char* case_name,
+          std::shared_ptr<TeardownDeadline> deadline = nullptr)
+      : thread_(std::move(thread)),
+        state_(std::move(state)),
+        case_name_(case_name),
+        deadline_(deadline ? std::move(deadline) : std::make_shared<TeardownDeadline>(5000ms)) {}
   Running(const Running&) = delete;
   Running& operator=(const Running&) = delete;
   Running(Running&&) = default;
@@ -63,9 +95,10 @@ class Running {
         break;
       }
     }
-    if (rex::thread::Wait(thread_.get(), false, 5000ms) != WaitResult::kSuccess) {
-      std::printf("thread_suspend_test: %s: a thread did not end within 5 s; leaked\n",
-                  case_name_);
+    if (rex::thread::Wait(thread_.get(), false, deadline_->Remaining()) != WaitResult::kSuccess) {
+      std::printf("thread_suspend_test: %s: a thread did not end within the %lld ms teardown "
+                  "deadline; leaked\n",
+                  case_name_, static_cast<long long>(deadline_->budget().count()));
       std::fflush(stdout);
       thread_.release();
     }
@@ -78,17 +111,72 @@ class Running {
   std::unique_ptr<Thread> thread_;
   std::shared_ptr<State> state_;
   const char* case_name_;
+  std::shared_ptr<TeardownDeadline> deadline_;
 };
 
-// True when the counter does not move over 200 ms, read 50 ms after the call
-// so that a Suspend's signal has landed.
-bool StaysStill(const std::atomic<uint64_t>& counter) {
+// A never-suspended counter on a plain std::thread (not rex::thread, so it does
+// not depend on the code under test). It runs from construction to destruction,
+// and the destructor stops and joins it, so every exit path joins it.
+class Sibling {
+ public:
+  Sibling() : thread_([this] {
+      while (!stop_.load(std::memory_order_relaxed)) {
+        counter_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }) {}
+  Sibling(const Sibling&) = delete;
+  Sibling& operator=(const Sibling&) = delete;
+  ~Sibling() {
+    stop_.store(true);
+    thread_.join();
+  }
+
+  uint64_t count() const { return counter_.load(); }
+
+ private:
+  std::atomic<uint64_t> counter_{0};
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+// The readings of one StaysStill window: the worker's counter and the sibling's,
+// each read at the window's start and end.
+struct Window {
+  uint64_t first;
+  uint64_t second;
+  uint64_t sibling_first;
+  uint64_t sibling_second;
+};
+
+// Reads the counter 50 ms after the call (so that a Suspend's signal has
+// landed) and again 200 ms later, with a Sibling counting through the window.
+// Raises nothing, so the sibling is joined before any check runs.
+Window ReadWindow(const std::atomic<uint64_t>& counter) {
+  Sibling sibling;
   std::this_thread::sleep_for(50ms);
-  const uint64_t first = counter.load();
+  Window w{};
+  w.first = counter.load();
+  w.sibling_first = sibling.count();
   std::this_thread::sleep_for(200ms);
-  const uint64_t second = counter.load();
-  return first == second;
+  w.second = counter.load();
+  w.sibling_second = sibling.count();
+  return w;
 }
+
+// The counter does not move over a 200 ms window. Both readings are printed on
+// a failure. If the never-suspended sibling did not move in the same window,
+// the window was starved: it proves nothing, and the check fails rather than
+// passes. A macro, so a failure reports the calling line.
+#define REQUIRE_STAYS_STILL(counter)                                                         \
+  do {                                                                                       \
+    const Window window_ = ReadWindow(counter);                                              \
+    CAPTURE(window_.first, window_.second, window_.sibling_first, window_.sibling_second);   \
+    if (window_.sibling_second == window_.sibling_first) {                                   \
+      FAIL("window starved: the never-suspended sibling thread did not move in the 200 ms " \
+           "window, so the window proves nothing");                                          \
+    }                                                                                        \
+    REQUIRE(window_.first == window_.second);                                                \
+  } while (false)
 
 // True when the counter moves within the given time, polled every 5 ms.
 bool MovesWithin(const std::atomic<uint64_t>& counter, std::chrono::milliseconds limit) {
@@ -138,7 +226,7 @@ TEST_CASE("created suspended: Suspend from another thread pauses it", "[thread]"
   for (int cycle = 1; cycle <= 3; ++cycle) {
     INFO("cycle " << cycle);
     REQUIRE(thread->Suspend());
-    REQUIRE(StaysStill(s->counter));
+    REQUIRE_STAYS_STILL(s->counter);
     REQUIRE(thread->Resume());
     REQUIRE(MovesWithin(s->counter, 2000ms));
   }
@@ -175,7 +263,7 @@ TEST_CASE("created running: Suspend pauses it (control)", "[thread]") {
 
   REQUIRE(MovesWithin(s->counter, 2000ms));
   REQUIRE(thread->Suspend());
-  REQUIRE(StaysStill(s->counter));
+  REQUIRE_STAYS_STILL(s->counter);
   REQUIRE(thread->Resume());
   REQUIRE(MovesWithin(s->counter, 2000ms));
 }
@@ -192,13 +280,16 @@ TEST_CASE("Suspend during the start wait does not strand the thread", "[thread]"
   REQUIRE(thread->Resume());
   REQUIRE(MovesWithin(s->counter, 2000ms));
   REQUIRE(thread->Suspend());
-  REQUIRE(StaysStill(s->counter));
+  REQUIRE_STAYS_STILL(s->counter);
   REQUIRE(thread->Resume());
   REQUIRE(MovesWithin(s->counter, 2000ms));
 }
 
 TEST_CASE("64 threads created suspended and resumed at once all start", "[thread]") {
   auto s = std::make_shared<State>();
+  // One 10 s teardown deadline for all 64 guards, so a failure here ends as a
+  // REQUIRE failure, not as a runner timeout after 64 waits of 5 s each.
+  auto teardown = std::make_shared<TeardownDeadline>(10000ms);
   std::vector<Running> threads;
   threads.reserve(kManyThreads);
   for (size_t i = 0; i < kManyThreads; ++i) {
@@ -206,7 +297,7 @@ TEST_CASE("64 threads created suspended and resumed at once all start", "[thread
     params.create_suspended = true;
     auto created = Thread::Create(params, [s, i] { s->started[i] = true; });
     REQUIRE(created);
-    threads.emplace_back(std::move(created), s, "D 64 threads created suspended");
+    threads.emplace_back(std::move(created), s, "D 64 threads created suspended", teardown);
     REQUIRE(threads.back()->Resume());
   }
 
