@@ -20,6 +20,8 @@
 #include <rex/kernel/object/object_table.h>
 
 #include "kernel/object_table.h"
+#include "kernel/title_state.h"
+#include "kernel_fixture.h"
 
 using rex::kernel::AddOptions;
 using rex::kernel::EventObject;
@@ -320,4 +322,71 @@ REX_TEST_CASE("ObjectTable Reset closes everything", "[kernel][object_table]") {
   const rex::kernel::X_HANDLE handle = AddEvent(table);
   table.Reset();
   CHECK_FALSE(table.Get(handle));
+}
+
+namespace {
+
+/** Makes a guest event and returns its address. */
+rex::u32 GuestEvent(rex::test::Caller& c) {
+  const rex::u32 event = c.Alloc(0x10);
+  c.Kernel("KeInitializeEvent", {event, 0, 0});
+  return event;
+}
+
+}  // namespace
+
+// Red when a lazily made object takes a handle slot.
+REX_TEST_CASE("ObjectTable gives a lazily made object no handle slot",
+              "[kernel][object_table][lockstep]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    ObjectTable table(StateOf(c.GetRuntime()).GetAddressSpace());
+    const rex::u32 event = GuestEvent(c);
+    const X_HANDLE first = AddEvent(table);
+    CHECK(static_cast<bool>(table.ResolveObject(event, -1)));
+    CHECK(static_cast<bool>(table.GetByAddress(event)));
+    CHECK(AddEvent(table) == first + 4);
+  });
+}
+
+// Red when a handle depends on how many objects were made lazily before it, or on their order.
+REX_TEST_CASE("ObjectTable handles are the same after a host timed lazy object",
+              "[kernel][object_table][lockstep]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto* memory = StateOf(c.GetRuntime()).GetAddressSpace();
+    const rex::u32 x = GuestEvent(c);
+    const rex::u32 y = GuestEvent(c);
+    const rex::u32 z = GuestEvent(c);
+    ObjectTable one(memory);
+    ObjectTable two(memory);
+    CHECK(static_cast<bool>(one.ResolveObject(x, -1)));
+    CHECK(static_cast<bool>(one.ResolveObject(y, -1)));
+    CHECK(static_cast<bool>(two.ResolveObject(z, -1)));
+    CHECK(static_cast<bool>(two.ResolveObject(y, -1)));
+    CHECK(static_cast<bool>(two.ResolveObject(x, -1)));
+    const X_HANDLE first = AddEvent(one);
+    CHECK(first == 0xF8000004);
+    CHECK(AddEvent(two) == first);
+  });
+}
+
+// Red when a header that is initialized again moves the next handle or keeps its old object.
+REX_TEST_CASE("ObjectTable replaces the object of a header initialized again without a handle",
+              "[kernel][object_table][lockstep]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    ObjectTable table(StateOf(c.GetRuntime()).GetAddressSpace());
+    const rex::u32 header = c.Alloc(0x14);
+    c.Kernel("KeInitializeEvent", {header, 0, 0});
+    const X_HANDLE first = AddEvent(table);
+    for (int i = 0; i < 3; ++i) {
+      CHECK(static_cast<bool>(rex::kernel::Pinned<EventObject>(table.ResolveObject(header, -1))));
+      c.Kernel("KeInitializeSemaphore", {header, 1, 4});
+      CHECK(static_cast<bool>(
+          rex::kernel::Pinned<SemaphoreObject>(table.ResolveObject(header, -1))));
+      c.Kernel("KeInitializeEvent", {header, 0, 0});
+    }
+    CHECK(AddEvent(table) == first + 4);
+  });
 }
