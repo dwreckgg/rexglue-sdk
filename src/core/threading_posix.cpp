@@ -830,7 +830,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
     if (suspend_count_ == 0 && state_ == State::kSuspended) {
       state_ = State::kRunning;
       // Async-signal-safe wakeup for WaitSuspended() from signal handler path.
-      sem_post(&suspend_sem_);
+      // A thread created suspended sleeps in its start wait on state_signal_,
+      // not on suspend_sem_, so a post made there is taken by nobody, and the
+      // next Suspend's handler (or a self-Suspend) would return at once. So no
+      // post for the start wait, unless a suspend signal is in flight: that
+      // signal still gets its token, including one whose pthread_kill lands
+      // after this Resume, because Suspend counts it before it unlocks.
+      if (!in_start_wait_ || suspend_signals_in_flight_.load(std::memory_order_acquire) != 0) {
+        sem_post(&suspend_sem_);
+      }
     }
     state_signal_.notify_all();
     return true;
@@ -849,6 +857,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
       }
       state_ = State::kSuspended;
       ++suspend_count_;
+      if (!is_current_thread) {
+        // Counted before the unlock, so a Resume that runs before the signal
+        // lands still posts the token its handler will take.
+        suspend_signals_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+      }
     }
 
     if (is_current_thread) {
@@ -857,7 +870,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
     }
 
     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend));
-    return result == 0;
+    if (result != 0) {
+      suspend_signals_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+      return false;
+    }
+    return true;
   }
 
   void Terminate(int exit_code) {
@@ -913,6 +930,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
     } while (ret == -1 && errno == EINTR);
   }
 
+  /// Called only from signal_handler for the suspend signal: waits for the
+  /// token, then retires this signal from the in-flight count.
+  void HandleSuspendSignal() {
+    WaitSuspended();
+    suspend_signals_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+  }
+
   void* native_handle() const override { return reinterpret_cast<void*>(thread_); }
 
  private:
@@ -929,6 +953,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
   int exit_code_;
   State state_;             // Protected by state_mutex_
   uint32_t suspend_count_;  // Protected by state_mutex_
+  bool in_start_wait_ = false;  // Protected by state_mutex_
+  // Suspend signals sent and not yet through HandleSuspendSignal(). Read and
+  // written from the signal handler, so it must be lock-free.
+  std::atomic<uint32_t> suspend_signals_in_flight_{0};
+  static_assert(std::atomic<uint32_t>::is_always_lock_free);
   sem_t suspend_sem_;
   mutable std::mutex state_mutex_;
   mutable std::mutex callback_mutex_;
@@ -1285,7 +1314,7 @@ class PosixThread : public PosixConditionHandle<Thread> {
 
   void Terminate(int exit_code) override { handle_.Terminate(exit_code); }
 
-  void WaitSuspended() { handle_.WaitSuspended(); }
+  void HandleSuspendSignal() { handle_.HandleSuspendSignal(); }
 };
 
 thread_local PosixThread* current_thread_ = nullptr;
@@ -1321,10 +1350,13 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     if (create_suspended) {
       thread->handle_.suspend_count_ = 1;
     }
+    // While set, Resume() does not post suspend_sem_ for this wait (thread bug 1).
+    thread->handle_.in_start_wait_ = create_suspended;
     thread->handle_.state_signal_.notify_all();
     if (create_suspended) {
       thread->handle_.state_signal_.wait(lock,
                                          [thread] { return thread->handle_.suspend_count_ == 0; });
+      thread->handle_.in_start_wait_ = false;
     }
   }
 
@@ -1414,7 +1446,7 @@ static void signal_handler(int signal, siginfo_t* /*info*/, void* /*context*/) {
       if (!current_thread_) {
         return;
       }
-      current_thread_->WaitSuspended();
+      current_thread_->HandleSuspendSignal();
     } break;
     case SignalType::kThreadUserCallback: {
       // Callbacks are drained from alertable waits in normal thread context.
