@@ -10,7 +10,9 @@
  */
 
 #include <bit>
+#include <chrono>
 
+#include "kernel/apu.h"
 #include "kernel/xma/context.h"
 #include "kernel/xma/decoder.h"
 #include <rex/platform/perf.h>
@@ -100,7 +102,18 @@ X_STATUS XMADecoder::Setup() {
 }
 
 void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
+  constexpr std::chrono::milliseconds kLockstepPoll{100};
   while (!stop.stop_requested()) {
+    if (IsAudioLockstep()) {
+      // A kick decodes inline. A sweep that takes the context first would let the title read it
+      // while the decode runs.
+      if (paused_) {
+        pause_fence_.Signal();
+        resume_fence_.Wait();
+      }
+      rex::platform::Wait(work_event_.get(), false, kLockstepPoll);
+      continue;
+    }
     bool did_work = false;
     for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {
       XMAContext& context = contexts_[n];

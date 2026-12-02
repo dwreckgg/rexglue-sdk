@@ -393,6 +393,7 @@ void kernel::TitleState::TerminateTitle() {
 void kernel::TitleState::StopGuestThreads(std::chrono::milliseconds timeout,
                                           bool include_dispatch) {
   terminating_title_.store(true, std::memory_order_release);
+  CloseAudioLockstep();
   if (!thread_registry_) {
     return;
   }

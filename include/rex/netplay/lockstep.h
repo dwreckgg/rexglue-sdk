@@ -97,3 +97,39 @@ REX_DECLARE_INTERFACE(IFileTimes, 1)
 };
 
 }  // namespace rex::netplay
+
+// rexkernel: audio (src/kernel/apu.cpp, src/kernel/xma/decoder.cpp)
+
+extern "C" {
+
+/**
+ * Starts or ends the audio lockstep. While on, the audio worker runs a render callback of the title
+ * only within the budget that rex_audio_advance grants, and the XMA worker decodes nothing, a kick
+ * decodes inline. Starting or ending sets the budget to the callbacks done so far.
+ *
+ * @param on 1 to start, 0 to end.
+ */
+REX_KERNEL_API void rex_audio_lockstep(int on);
+
+/**
+ * Grants callbacks and waits until every granted callback ran. From the moment the title is being
+ * stopped it grants, and returns 0 without a wait. A wait in flight then ends at once.
+ *
+ * @param n The callbacks to grant, 0 to wait only.
+ * @param timeout_ms The longest wait in milliseconds.
+ * @return 1 when every granted callback ran, else 0.
+ */
+REX_KERNEL_API int rex_audio_advance(rex::u32 n, int timeout_ms);
+
+/**
+ * Reports the callback the calling thread runs.
+ *
+ * @param index Receives the number of the callback since rex_audio_lockstep, from 0.
+ * @return 1 on the audio worker in the lockstep, else 0.
+ */
+REX_KERNEL_API int rex_audio_worker_callback(rex::u64* index);
+
+/** Returns how many audio clients the title registered since the program started. */
+REX_KERNEL_API rex::u32 rex_audio_registrations();
+
+}  // extern "C"

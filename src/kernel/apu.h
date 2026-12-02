@@ -35,6 +35,15 @@ namespace rex::kernel {
 
 class XMADecoder;
 
+/** Reports whether the audio lockstep is on, see rex_audio_lockstep. */
+bool IsAudioLockstep();
+
+/**
+ * Ends the wait of rex_audio_advance in flight and refuses later ones until an APU starts. Called
+ * when the threads of the title are stopped.
+ */
+void CloseAudioLockstep();
+
 /** Owns 8 render client slots, the "Audio Worker" thread and the XMA decoder. */
 class APU : public NonCopyable {
  public:
@@ -122,6 +131,13 @@ class APU : public NonCopyable {
   };
 
   void WorkerMain();
+
+  /**
+   * Holds the worker in the audio lockstep until the budget allows a callback. Parks it on a pause.
+   *
+   * @return False when the worker is to stop.
+   */
+  bool WaitForLockstepBudget();
 
   TitleRuntime& runtime_;
   rex::apu::IAudioSystem* audio_;

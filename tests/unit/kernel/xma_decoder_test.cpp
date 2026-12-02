@@ -24,6 +24,7 @@
 #include <rex/logging/logger.h>
 #include <rex/ppc/mmio.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/netplay/lockstep.h>
 
 #include "../kernel/kernel_fixture.h"
 #include "kernel/title_state.h"
@@ -144,4 +145,74 @@ REX_TEST_CASE("An XMA loop end inside the packet header is no loop end", "[kerne
 
   data.loop_count = 0;
   CHECK_FALSE(rex::kernel::XMAContext::IsAtLoopEnd(data));
+}
+
+namespace {
+
+class SweepDecoder final : public rex::kernel::XMADecoder {
+ public:
+  using XMADecoder::XMADecoder;
+
+  /** Allocates a context of the title and returns it. */
+  rex::kernel::XMAContext& AllocatedContext() {
+    const rex::u32 address = AllocateContext();
+    REQUIRE(address != 0);
+    return contexts_[GetContextID(address)];
+  }
+  void Wake() { work_event_->Set(); }
+};
+
+struct XMALockstepOff {
+  ~XMALockstepOff() { rex_audio_lockstep(0); }
+};
+
+/** Waits until the decoder took the work of a context. */
+bool WaitForDecode(rex::kernel::XMAContext& context) {
+  for (int i = 0; i < 1500 && context.IsEnabled(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return !context.IsEnabled();
+}
+
+constexpr rex::u32 kKickRegister = 0x1940;
+
+}  // namespace
+
+// Red when the worker sweep is gated with the lockstep off.
+REX_TEST_CASE("The XMA worker decodes an enabled context with the audio lockstep off",
+              "[kernel][xma][lockstep]") {
+  rex::test::KernelFixture fixture;
+  SweepDecoder decoder(StateOf(fixture.GetRuntime()).GetFunctionDispatcher());
+  REQUIRE(decoder.Setup() == rex::kernel::X_STATUS_SUCCESS);
+  rex::kernel::XMAContext& context = decoder.AllocatedContext();
+  REQUIRE(context.IsAllocated());
+  context.Enable();
+  decoder.Wake();
+  CHECK(WaitForDecode(context));
+}
+
+// Red when the worker sweep runs in the lockstep, when a kick does not decode inline there, or when
+// the worker stays off after it.
+REX_TEST_CASE("The XMA worker decodes nothing in the audio lockstep and a kick decodes inline",
+              "[kernel][xma][lockstep]") {
+  rex::test::KernelFixture fixture;
+  XMALockstepOff off;
+  SweepDecoder decoder(StateOf(fixture.GetRuntime()).GetFunctionDispatcher());
+  REQUIRE(decoder.Setup() == rex::kernel::X_STATUS_SUCCESS);
+  rex::kernel::XMAContext& context = decoder.AllocatedContext();
+  REQUIRE(context.IsAllocated());
+  rex_audio_lockstep(1);
+  context.Enable();
+  decoder.Wake();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK(context.IsEnabled());
+
+  REQUIRE(decoder.SignalContext(
+      kKickRegister, decoder.GetContextArrayAddress() + context.GetID() * 64));
+  CHECK_FALSE(context.IsEnabled());
+
+  context.Enable();
+  rex_audio_lockstep(0);
+  decoder.Wake();
+  CHECK(WaitForDecode(context));
 }

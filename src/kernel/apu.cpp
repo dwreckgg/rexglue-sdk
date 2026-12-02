@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <mutex>
 
 #include <rex/platform/perf.h>
 #include <rex/logging/log_category.h>
@@ -16,6 +19,7 @@
 #include <rex/kernel/heap.h>
 #include <rex/kernel/object/object.h>
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/netplay/lockstep.h>
 #include <rex/platform/sync.h>
 
 #include "kernel/thread_wait.h"
@@ -29,7 +33,56 @@ namespace {
 constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
 constexpr u32 kDefaultQueuedFrames = 8;
 
+constexpr std::chrono::milliseconds kIdlePause{500};
+/** The longest the worker sleeps at the lockstep gate before it looks again. */
+constexpr std::chrono::milliseconds kLockstepPoll{100};
+
+std::atomic<bool> g_lockstep{false};
+/** True from the stop of the title threads until an APU starts. */
+std::atomic<bool> g_lockstep_closing{false};
+std::atomic<u64> g_callback_budget{0};
+std::atomic<u64> g_callbacks_done{0};
+/** g_callbacks_done when the lockstep was last switched. */
+std::atomic<u64> g_callback_base{0};
+std::atomic<u32> g_registrations{0};
+thread_local bool t_audio_worker = false;
+
+struct LockstepWait {
+  std::mutex mutex;
+  std::condition_variable changed;
+};
+
+LockstepWait& GetLockstepWait() {
+  static LockstepWait wait;
+  return wait;
+}
+
+/** Wakes every lockstep waiter. A waiter that read an old state before it sleeps sees the new. */
+void WakeLockstep() {
+  LockstepWait& wait = GetLockstepWait();
+  { std::lock_guard lock(wait.mutex); }
+  wait.changed.notify_all();
+}
+
+void CountCallback() {
+  LockstepWait& wait = GetLockstepWait();
+  {
+    std::lock_guard lock(wait.mutex);
+    ++g_callbacks_done;
+  }
+  wait.changed.notify_all();
+}
+
 }  // namespace
+
+bool IsAudioLockstep() {
+  return g_lockstep.load(std::memory_order_acquire);
+}
+
+void CloseAudioLockstep() {
+  g_lockstep_closing.store(true, std::memory_order_release);
+  WakeLockstep();
+}
 
 APU::APU(TitleRuntime& runtime, rex::apu::IAudioSystem* audio)
     : runtime_(runtime),
@@ -53,6 +106,7 @@ Result<void> APU::Setup() {
   if (X_STATUS status = xma_decoder_->Setup(); status != X_STATUS_SUCCESS) {
     return Err(StatusError(status));
   }
+  g_lockstep_closing.store(false, std::memory_order_release);
   worker_running_ = true;
   auto thread = std::make_unique<KernelThread>(runtime_, 128 * 1024, 0, [this]() {
     WorkerMain();
@@ -68,8 +122,39 @@ Result<void> APU::Setup() {
   return Ok();
 }
 
+bool APU::WaitForLockstepBudget() {
+  LockstepWait& wait = GetLockstepWait();
+  while (IsAudioLockstep()) {
+    if (!worker_running_) {
+      return false;
+    }
+    if (paused_) {
+      // SetPaused sets the event after paused_ and waits for the fence.
+      platform::Wait(shutdown_event_.get(), false);
+      if (paused_) {
+        pause_fence_.Signal();
+        platform::Wait(resume_event_.get(), false);
+      }
+      continue;
+    }
+    std::unique_lock lock(wait.mutex);
+    const bool changed = wait.changed.wait_for(lock, kLockstepPoll, [this] {
+      return !IsAudioLockstep() || g_callbacks_done < g_callback_budget || !worker_running_ ||
+             paused_;
+    });
+    if (changed && worker_running_ && !paused_) {
+      return true;
+    }
+  }
+  return true;
+}
+
 void APU::WorkerMain() {
+  t_audio_worker = true;
   while (worker_running_) {
+    if (!WaitForLockstepBudget()) {
+      break;
+    }
     auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
                                     std::chrono::milliseconds(500));
     if (result.first == platform::WaitResult::kFailed) {
@@ -87,6 +172,10 @@ void APU::WorkerMain() {
 
     bool pumped = false;
     if (result.first == platform::WaitResult::kSuccess) {
+      // The lockstep may have started inside the wait. The credit is held until the budget allows.
+      if (!WaitForLockstepBudget()) {
+        break;
+      }
       const auto index = result.second;
       u32 client_callback;
       u32 client_callback_arg;
@@ -101,6 +190,7 @@ void APU::WorkerMain() {
         StateOf(runtime_).GetFunctionDispatcher()->Execute(
             KernelThread::GetCallingThread()->GetThreadState(), client_callback, args,
             std::size(args));
+        CountCallback();
       }
       pumped = true;
     }
@@ -111,7 +201,10 @@ void APU::WorkerMain() {
 
     if (!pumped) {
       REX_PROFILE_SCOPE_TEXT("apu", "Sleep");
-      platform::SleepFor(std::chrono::milliseconds(500));
+      // A start of the lockstep ends the pause, the title waits for its callbacks then.
+      LockstepWait& wait = GetLockstepWait();
+      std::unique_lock lock(wait.mutex);
+      wait.changed.wait_for(lock, kIdlePause, [] { return IsAudioLockstep(); });
     }
   }
   worker_running_ = false;
@@ -124,6 +217,7 @@ void APU::StopWorker() {
       xma_decoder_->Shutdown();
       worker_running_ = false;
       shutdown_event_->Set();
+      WakeLockstep();
     }
     paused_ = false;
     if (parked_) {
@@ -182,6 +276,7 @@ Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg) {
   const u32 ptr = StateOf(runtime_).GetAddressSpace()->SystemHeapAlloc(0x4);
   *StateOf(runtime_).GetAddressSpace()->TranslateVirtual<be_u32*>(ptr) = callback_arg;
   *free = {*stream, callback, callback_arg, ptr, true};
+  g_registrations.fetch_add(1, std::memory_order_release);
   return index;
 }
 
@@ -232,6 +327,7 @@ void APU::SetPaused(bool paused) {
   if (paused) {
     if (worker_running_) {
       shutdown_event_->Set();
+      WakeLockstep();
       pause_fence_.Wait();
       parked_ = true;
     }
@@ -264,3 +360,46 @@ bool APU::TakeCredit(u32 index) {
 }
 
 }  // namespace rex::kernel
+
+extern "C" void rex_audio_lockstep(int on) {
+  rex::kernel::LockstepWait& wait = rex::kernel::GetLockstepWait();
+  {
+    std::lock_guard lock(wait.mutex);
+    const rex::u64 done = rex::kernel::g_callbacks_done.load();
+    rex::kernel::g_callback_budget = done;
+    rex::kernel::g_callback_base = done;
+    rex::kernel::g_lockstep.store(on != 0, std::memory_order_release);
+  }
+  wait.changed.notify_all();
+}
+
+extern "C" int rex_audio_advance(rex::u32 n, int timeout_ms) {
+  // Before the lock, so a close never waits behind it.
+  if (rex::kernel::g_lockstep_closing.load(std::memory_order_acquire)) {
+    rex::kernel::g_callback_budget += n;
+    return 0;
+  }
+  rex::kernel::LockstepWait& wait = rex::kernel::GetLockstepWait();
+  std::unique_lock lock(wait.mutex);
+  rex::kernel::g_callback_budget += n;
+  wait.changed.notify_all();
+  const auto is_done = [] {
+    return rex::kernel::g_callbacks_done >= rex::kernel::g_callback_budget;
+  };
+  wait.changed.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&is_done] {
+    return rex::kernel::g_lockstep_closing.load(std::memory_order_acquire) || is_done();
+  });
+  return !rex::kernel::g_lockstep_closing.load(std::memory_order_acquire) && is_done() ? 1 : 0;
+}
+
+extern "C" int rex_audio_worker_callback(rex::u64* index) {
+  if (!rex::kernel::t_audio_worker || !rex::kernel::IsAudioLockstep()) {
+    return 0;
+  }
+  *index = rex::kernel::g_callbacks_done - rex::kernel::g_callback_base;
+  return 1;
+}
+
+extern "C" rex::u32 rex_audio_registrations() {
+  return rex::kernel::g_registrations.load(std::memory_order_acquire);
+}
