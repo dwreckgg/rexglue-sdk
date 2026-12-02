@@ -89,6 +89,9 @@ class Running {
     if (!thread_) {
       return;
     }
+    if (ended_) {
+      return;  // already ended and waited for; the thread object is destroyed
+    }
     state_->stop.store(true);
     for (int i = 0; i < 8; ++i) {
       if (!thread_->Resume()) {
@@ -104,6 +107,11 @@ class Running {
     }
   }
 
+  // For a thread the test has ended itself and waited for with a kSuccess
+  // result: the destructor then neither resumes nor waits again (a second Wait
+  // would join the thread a second time). The other cases never call this.
+  void Disarm() { ended_ = true; }
+
   Thread* get() const { return thread_.get(); }
   Thread* operator->() const { return thread_.get(); }
 
@@ -112,6 +120,7 @@ class Running {
   std::shared_ptr<State> state_;
   const char* case_name_;
   std::shared_ptr<TeardownDeadline> deadline_;
+  bool ended_ = false;
 };
 
 // A never-suspended counter on a plain std::thread (not rex::thread, so it does
@@ -320,4 +329,22 @@ TEST_CASE("64 threads created suspended and resumed at once all start", "[thread
   INFO("started " << started_count << " of " << kManyThreads);
   REQUIRE(all_started());
   // Each Running guard waits for its thread when the vector is destroyed.
+}
+
+// What TerminateTitle does at shutdown: another thread terminates a thread that
+// is frozen in the suspend handler's sem_wait. The Wait below must end it; a
+// Terminate that does not reach a thread frozen there hangs in that Wait.
+TEST_CASE("Terminate of a thread suspended from another thread ends it", "[thread]") {
+  auto s = std::make_shared<State>();
+  auto created = CreateCounting(true, s);
+  REQUIRE(created);
+  Running thread(std::move(created), s, "F Terminate of a suspended thread");
+
+  REQUIRE(thread->Resume());
+  REQUIRE(MovesWithin(s->counter, 2000ms));
+  REQUIRE(thread->Suspend());
+  REQUIRE_STAYS_STILL(s->counter);  // frozen in the suspend handler
+  thread->Terminate(7);
+  REQUIRE(rex::thread::Wait(thread.get(), false, 5000ms) == WaitResult::kSuccess);
+  thread.Disarm();
 }

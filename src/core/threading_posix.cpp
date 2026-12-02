@@ -934,6 +934,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
   /// token, then retires this signal from the in-flight count.
   void HandleSuspendSignal() {
     WaitSuspended();
+    // Resume() reads the count only while the thread is in its start wait.
+    // This decrement matters only on the pthread_kill-failure path and while
+    // in the start wait: every later 0-transition inside the start wait comes
+    // with a new counted Suspend, so it is not load-bearing elsewhere.
     suspend_signals_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
   }
 
@@ -954,8 +958,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
   State state_;             // Protected by state_mutex_
   uint32_t suspend_count_;  // Protected by state_mutex_
   bool in_start_wait_ = false;  // Protected by state_mutex_
-  // Suspend signals sent and not yet through HandleSuspendSignal(). Read and
-  // written from the signal handler, so it must be lock-free.
+  // Suspend signals sent and not yet through HandleSuspendSignal(). The signal
+  // handler only decrements it, so it must be lock-free.
   std::atomic<uint32_t> suspend_signals_in_flight_{0};
   static_assert(std::atomic<uint32_t>::is_always_lock_free);
   sem_t suspend_sem_;
