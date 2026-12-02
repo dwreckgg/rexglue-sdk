@@ -117,7 +117,9 @@ template <typename Close>
 kernel::X_RESULT XAMDispatchPrompt(ui::PromptConfig config, Close close, u32 overlapped) {
   auto pre = []() { CurrentTitle().notifier.BroadcastNotification(0x9, true); };
   auto post = []() {
-    CurrentTitle().threads.SleepCurrentThread(std::chrono::milliseconds(100));
+    if (!CurrentTitle().overlapped_dispatcher.IsInline()) {
+      CurrentTitle().threads.SleepCurrentThread(std::chrono::milliseconds(100));
+    }
     CurrentTitle().notifier.BroadcastNotification(0x9, false);
   };
   if constexpr (std::is_invocable_r_v<kernel::X_RESULT, Close&, const ui::PromptResult&, u32&,
@@ -175,7 +177,9 @@ kernel::X_RESULT XAMDispatchHeadless(const std::function<kernel::X_RESULT()>& ru
     CurrentTitle().notifier.BroadcastNotification(0x9, true);
   };
   auto post = []() {
-    CurrentTitle().threads.SleepCurrentThread(std::chrono::milliseconds(100));
+    if (!CurrentTitle().overlapped_dispatcher.IsInline()) {
+      CurrentTitle().threads.SleepCurrentThread(std::chrono::milliseconds(100));
+    }
     REXXAM_DEBUG("XAMDispatchHeadless: Broadcasting XN_SYS_UI = false");
     CurrentTitle().notifier.BroadcastNotification(0x9, false);
   };

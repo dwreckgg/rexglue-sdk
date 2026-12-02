@@ -21,6 +21,7 @@
 #include <rex/kernel/types/io.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/netplay/lockstep.h>
 #include <rex/string/text.h>
 #include <rex/ui/window.h>
 #include <rex/ui/ui_event.h>
@@ -198,6 +199,36 @@ REX_TEST_CASE("XamShowMessageBoxUIEx without a UI returns the focused button", "
     rex::u32 status = 0xFFFFFFFF;
     CHECK(CallMessageBoxEx(caller, fixture.GetRuntime(), u"Body", 1, result_ptr, &status) == 1);
     CHECK(status == 0);
+  });
+}
+
+namespace {
+
+/** Shows 5 message boxes without a UI and returns how long they took. */
+std::chrono::steady_clock::duration ShowFiveBoxes(rex::test::Caller& caller,
+                                                  rex::kernel::TitleRuntime& runtime) {
+  const rex::u32 result_ptr = caller.Alloc(4);
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 5; ++i) {
+    rex::u32 status = 0xFFFFFFFF;
+    CHECK(CallMessageBox(caller, runtime, u"Pick", u"Body", 1, result_ptr, &status) == 1);
+    CHECK(status == 0);
+  }
+  return std::chrono::steady_clock::now() - start;
+}
+
+}  // namespace
+
+// Red when a closing dialog sleeps with the switch on, or does not with it off.
+REX_TEST_CASE("XAM dialogs close without a sleep with rex_overlapped_inline",
+              "[ui][xam][lockstep]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([&](rex::test::Caller& caller) {
+    CHECK(ShowFiveBoxes(caller, fixture.GetRuntime()) >= std::chrono::milliseconds(490));
+    rex_overlapped_inline(1);
+    const auto took = ShowFiveBoxes(caller, fixture.GetRuntime());
+    rex_overlapped_inline(0);
+    CHECK(took < std::chrono::milliseconds(400));
   });
 }
 

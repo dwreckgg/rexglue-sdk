@@ -38,3 +38,18 @@ using RexGuestTimeOverride = bool (*)(int kind, rex::u64* value);
 REX_API void rex_set_guest_time_override(RexGuestTimeOverride fn);
 
 }  // extern "C"
+
+// rexkernel: overlapped completions (src/kernel/dispatcher.cpp)
+
+extern "C" {
+
+/**
+ * Switches deferred overlapped completions inline. While on, a deferred completion runs on the
+ * calling thread before the call returns, with no delay, and the XAM dialogs do not sleep before
+ * they report that they closed.
+ *
+ * @param on 1 for inline, 0 for the dispatch thread and its delay.
+ */
+REX_KERNEL_API void rex_overlapped_inline(int on);
+
+}  // extern "C"

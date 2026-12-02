@@ -14,6 +14,7 @@
 #include "kernel/thread_wait.h"
 #include "kernel/guest_stack.h"
 
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -24,6 +25,7 @@
 #include <rex/kernel/types/thread.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
+#include <rex/netplay/lockstep.h>
 #include <rex/ppc/seh.h>
 #include <rex/platform/thread.h>
 #include <rex/platform/timer.h>
@@ -49,6 +51,8 @@ constexpr u32 kDeferredOverlappedDelayMillis = 100;
 constexpr u32 kDPCStackSize = 64 * 1024;
 constexpr u32 kDPCStackTopReserve = 0x100;
 constexpr u32 kDPCListEntryOffset = 4;
+
+std::atomic<bool> g_overlapped_inline{false};
 
 thread_local u32 t_interrupt_depth = 0;
 thread_local bool t_draining = false;
@@ -138,13 +142,31 @@ void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<void()> 
       std::move(pre), std::move(post));
 }
 
+bool Dispatcher::IsInline() const {
+  return g_overlapped_inline.load(std::memory_order_acquire);
+}
+
 void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<CompletionOptions()> work,
                                   rex::MoveOnlyFunction<void()> pre,
                                   rex::MoveOnlyFunction<void()> post) {
-  REXSYS_DEBUG("CompleteDeferred: queuing for overlapped {:08X}", overlapped);
+  REXSYS_DEBUG("CompleteDeferred: overlapped {:08X}", overlapped);
   auto ptr = StateOf(runtime_).GetAddressSpace()->TranslateVirtual(overlapped);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
   XOverlappedSetContext(ptr, KernelThread::GetCurrentThreadHandle());
+  if (IsInline()) {
+    // The frame in which the title sees the result then follows from its own calls.
+    if (pre) {
+      pre();
+    }
+    const CompletionOptions options = work();
+    REXSYS_DEBUG("Inline overlapped {:08X}: completing with result {:08X}", overlapped,
+                 options.result);
+    CompleteOverlappedEx(overlapped, options.result, ExtendedError(options), Length(options));
+    if (post) {
+      post();
+    }
+    return;
+  }
   std::lock_guard lock(dispatch_mutex_);
   dispatch_queue_.push_back([this, work = std::move(work), overlapped, pre = std::move(pre),
                              post = std::move(post)]() mutable {
@@ -398,3 +420,7 @@ void Dispatcher::Stop(std::chrono::milliseconds interval) {
 }
 
 }  // namespace rex::kernel
+
+extern "C" void rex_overlapped_inline(int on) {
+  rex::kernel::g_overlapped_inline.store(on != 0, std::memory_order_release);
+}

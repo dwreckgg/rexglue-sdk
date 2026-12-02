@@ -237,7 +237,7 @@ struct CompletionOptions {
 };
 
 /** Completes overlapped operations. */
-REX_DECLARE_INTERFACE(IOverlappedDispatcher, 1)
+REX_DECLARE_INTERFACE(IOverlappedDispatcher, 2)
   virtual ~IOverlappedDispatcher() = default;
 
   /**
@@ -289,6 +289,12 @@ REX_DECLARE_INTERFACE(IOverlappedDispatcher, 1)
   virtual void CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<CompletionOptions()> work,
                                 rex::MoveOnlyFunction<void()> pre = {},
                                 rex::MoveOnlyFunction<void()> post = {}) = 0;
+
+  /**
+   * Reports whether deferred completions run inline on the calling thread, see
+   * rex_overlapped_inline.
+   */
+  virtual bool IsInline() const = 0;
 };
 
 /** Queues DPCs and runs them one at a time. */
