@@ -33,6 +33,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <rex/assert.h>
 #include <rex/chrono/chrono_steady_cast.h>
 #include <rex/logging.h>
+#include <rex/thread/pause_safe_region.h>
 #include <rex/thread/timer_queue.h>
 
 #include <sched.h>
@@ -118,6 +119,22 @@ int GetSystemSignal(SignalType num) {
 SignalType GetSystemSignalType(int num) {
   return static_cast<SignalType>(num - SIGRTMIN);
 }
+
+// While set, Suspend of another thread takes its suspend signal as failed
+// (ESRCH) without sending it. Only tests set it.
+static std::atomic<bool> suspend_signal_fails_{false};
+
+namespace test_seam {
+
+void SetSuspendSignalFails(bool fails) noexcept {
+  suspend_signal_fails_.store(fails, std::memory_order_relaxed);
+}
+
+int SuspendSignal() noexcept {
+  return GetSystemSignal(SignalType::kThreadSuspend);
+}
+
+}  // namespace test_seam
 
 std::array<std::atomic<bool>, static_cast<size_t>(SignalType::k_Count)> signal_handler_installed =
     {};
@@ -827,16 +844,20 @@ class PosixCondition<Thread> : public PosixConditionBase {
       *out_previous_suspend_count = suspend_count_;
     }
     --suspend_count_;
-    if (suspend_count_ == 0 && state_ == State::kSuspended) {
-      state_ = State::kRunning;
-      // Async-signal-safe wakeup for WaitSuspended() from signal handler path.
-      // A thread created suspended sleeps in its start wait on state_signal_,
-      // not on suspend_sem_, so a post made there is taken by nobody, and the
-      // next Suspend's handler (or a self-Suspend) would return at once. So no
-      // post for the start wait, unless a suspend signal is in flight: that
-      // signal still gets its token, including one whose pthread_kill lands
-      // after this Resume, because Suspend counts it before it unlocks.
-      if (!in_start_wait_ || suspend_signals_in_flight_.load(std::memory_order_acquire) != 0) {
+    if (suspend_count_ == 0) {
+      // Spec "Counting": on 1 -> 0, back to kRunning only from kSuspended, so
+      // a Resume never un-finishes a thread.
+      if (state_ == State::kSuspended) {
+        state_ = State::kRunning;
+      }
+      // Post if and only if a waiter (a handler, a deferred pause or a
+      // self-wait) is owed a token, whatever the state, then clear the debt.
+      // The start wait of a thread created suspended owes none: it sleeps on
+      // state_signal_, and a post there would be taken by the next pause's
+      // handler, which would then return at once (thread bug 1).
+      // sem_post is the async-signal-safe wakeup for WaitSuspended().
+      if (token_owed_) {
+        token_owed_ = false;
         sem_post(&suspend_sem_);
       }
     }
@@ -850,29 +871,55 @@ class PosixCondition<Thread> : public PosixConditionBase {
     }
     WaitStarted();
     bool is_current_thread = pthread_self() == thread_;
+    bool wait_here = false;
     {
       std::unique_lock<std::mutex> lock(state_mutex_);
-      if (out_previous_suspend_count) {
-        *out_previous_suspend_count = suspend_count_;
+      // Spec "Counting": a finished thread refuses the pause. Suspend returns
+      // false, *out_previous_suspend_count stays 0, and nothing changes.
+      const bool finished = state_ == State::kFinished;
+      if (finished) {
+        return false;
       }
+      const uint32_t previous_count = suspend_count_;
+      const State previous_state = state_;
+      const bool previous_token_owed = token_owed_;
       state_ = State::kSuspended;
       ++suspend_count_;
-      if (!is_current_thread) {
-        // Counted before the unlock, so a Resume that runs before the signal
-        // lands still posts the token its handler will take.
-        suspend_signals_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+      // Every pause that has a waiter (a handler, a deferred pause or a
+      // self-wait) is made on a 0 -> 1 transition, which marks one token owed;
+      // the matching 1 -> 0 Resume posts it.
+      const bool first_pause = previous_count == 0;
+      if (first_pause) {
+        token_owed_ = true;
+      }
+      if (is_current_thread) {
+        // Self: only the 0 -> 1 Suspend waits, after the unlock. At a higher
+        // count another thread's pause was already sent under this lock, and
+        // it takes the token, so this call does not wait a second time.
+        wait_here = first_pause;
+      } else if (first_pause) {
+        // Another thread: one signal per pause, sent while state_mutex_ is
+        // held. On 1 -> 2 and up no signal: the thread is already paused,
+        // deferred or about to be.
+        const int result = suspend_signal_fails_.load(std::memory_order_relaxed)
+                               ? ESRCH
+                               : pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend));
+        if (result != 0) {
+          // The signal failed: the count, the state and the token debt go
+          // back to their values before this call, and Suspend fails.
+          suspend_count_ = previous_count;
+          state_ = previous_state;
+          token_owed_ = previous_token_owed;
+          return false;
+        }
+      }
+      if (out_previous_suspend_count) {
+        *out_previous_suspend_count = previous_count;
       }
     }
 
-    if (is_current_thread) {
+    if (wait_here) {
       WaitSuspended();
-      return true;
-    }
-
-    int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend));
-    if (result != 0) {
-      suspend_signals_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
-      return false;
     }
     return true;
   }
@@ -931,15 +978,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
   }
 
   /// Called only from signal_handler for the suspend signal: waits for the
-  /// token, then retires this signal from the in-flight count.
-  void HandleSuspendSignal() {
-    WaitSuspended();
-    // Resume() reads the count only while the thread is in its start wait.
-    // This decrement matters only on the pthread_kill-failure path and while
-    // in the start wait: every later 0-transition inside the start wait comes
-    // with a new counted Suspend, so it is not load-bearing elsewhere.
-    suspend_signals_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
-  }
+  /// token the matching 1 -> 0 Resume posts.
+  void HandleSuspendSignal() { WaitSuspended(); }
 
   void* native_handle() const override { return reinterpret_cast<void*>(thread_); }
 
@@ -957,11 +997,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
   int exit_code_;
   State state_;             // Protected by state_mutex_
   uint32_t suspend_count_;  // Protected by state_mutex_
-  bool in_start_wait_ = false;  // Protected by state_mutex_
-  // Suspend signals sent and not yet through HandleSuspendSignal(). The signal
-  // handler only decrements it, so it must be lock-free.
-  std::atomic<uint32_t> suspend_signals_in_flight_{0};
-  static_assert(std::atomic<uint32_t>::is_always_lock_free);
+  // A waiter (handler, deferred pause or self-wait) will take one
+  // suspend_sem_ token at the next 1 -> 0 Resume.
+  bool token_owed_ = false;  // Protected by state_mutex_
   sem_t suspend_sem_;
   mutable std::mutex state_mutex_;
   mutable std::mutex callback_mutex_;
@@ -1354,13 +1392,13 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     if (create_suspended) {
       thread->handle_.suspend_count_ = 1;
     }
-    // While set, Resume() does not post suspend_sem_ for this wait (thread bug 1).
-    thread->handle_.in_start_wait_ = create_suspended;
+    // The start wait's pause has no token consumer (nothing waits on
+    // suspend_sem_ here), so it owes no token (thread bug 1).
+    thread->handle_.token_owed_ = false;
     thread->handle_.state_signal_.notify_all();
     if (create_suspended) {
       thread->handle_.state_signal_.wait(lock,
                                          [thread] { return thread->handle_.suspend_count_ == 0; });
-      thread->handle_.in_start_wait_ = false;
     }
   }
 

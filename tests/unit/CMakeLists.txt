@@ -61,6 +61,10 @@ endif()
 add_executable(thread_unit_tests
     core/thread_suspend_test.cpp
 )
+# POSIX-only cases: they use the test seams of rex/thread/pause_safe_region.h.
+if(NOT WIN32)
+    target_sources(thread_unit_tests PRIVATE core/thread_pause_region_test.cpp)
+endif()
 
 target_include_directories(thread_unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/include
