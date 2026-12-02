@@ -185,7 +185,8 @@ void DeferSteps(Caller& c, u32 overlapped, DeferredSteps& steps) {
             return rex::kernel::CompletionOptions{.result = rex::kernel::X_ERROR_SUCCESS,
                                                   .length = 64};
           },
-          [&steps, caller] { steps.Add('<', caller); }, [&steps, caller] { steps.Add('>', caller); });
+          [&steps, caller] { steps.Add('<', caller); },
+          [&steps, caller] { steps.Add('>', caller); });
 }
 
 }  // namespace
