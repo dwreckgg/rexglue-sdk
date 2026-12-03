@@ -21,6 +21,10 @@
 #include <rex/thread.h>
 #include <rex/thread/timer_queue.h>
 
+#if !REX_PLATFORM_WIN32
+#include <rex/thread/pause_safe_region.h>
+#endif
+
 namespace dp = disruptorplus;
 
 namespace rex::thread {
@@ -129,9 +133,16 @@ class TimerQueue {
     // Mitigate callback flooding
     wait_item->due_ = std::max(clock::now() - wait_item->interval_, wait_item->due_);
 
-    auto sequence = claim_strategy_.claim_one();
-    buffer_[sequence] = std::move(wait_item);
-    claim_strategy_.publish(sequence);
+    {
+#if !REX_PLATFORM_WIN32
+      // A thread paused between claim_one and publish would leave the dispatch
+      // thread spinning in wait_until_published and stall every timer.
+      rex::thread::PauseSafeRegion region;
+#endif
+      auto sequence = claim_strategy_.claim_one();
+      buffer_[sequence] = std::move(wait_item);
+      claim_strategy_.publish(sequence);
+    }
 
     return wait_item_weak;
   }

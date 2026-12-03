@@ -35,6 +35,9 @@
 #include <rex/system/xmutant.h>
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
+#if REX_PLATFORM_LINUX
+#include <rex/thread/pause_safe_region.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
                     "Ignores game-specified thread priorities");
@@ -923,6 +926,9 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
 #elif REX_PLATFORM_LINUX
   bool should_resume_host = false;
   {
+    // The region is declared before the lock, so the lock is released before
+    // the region's exit takes a recorded pause.
+    rex::thread::PauseSafeRegion region;
     std::lock_guard<std::mutex> lock(suspend_mutex_);
     uint8_t previous = guest_thread->suspend_count;
     if (previous > 0) {
@@ -931,13 +937,18 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
     if (out_suspend_count) {
       *out_suspend_count = previous;
     }
-    should_resume_host = (guest_thread->suspend_count == 0);
+    // Only the guest 1 -> 0 transition resumes the host (G6).
+    should_resume_host = previous > 0 && guest_thread->suspend_count == 0;
     suspend_cv_.notify_all();
-  }
 
-  // Self-suspended threads are resumed via guest suspend count transitions.
-  if (should_resume_host) {
-    thread_->Resume(&unused_host_suspend_count);
+    // Self-suspended threads are resumed via guest suspend count transitions.
+    // The host Resume runs inside the hold, so the guest and host transitions
+    // are one step: a Suspend from another thread cannot land between them
+    // and have its pause taken back. Lock order: suspend_mutex_ ->
+    // state_mutex_ (host Resume waits only until the target has started).
+    if (should_resume_host) {
+      thread_->Resume(&unused_host_suspend_count);
+    }
   }
   return X_STATUS_SUCCESS;
 #else
@@ -953,6 +964,44 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
 }
 
 X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
+#if REX_PLATFORM_LINUX
+  // Self: wait in SelfSuspend until a guest Resume brings the count to 0, as
+  // NtSuspendThread does. IsInThread, not GetCurrentThread: a host caller must
+  // not assert.
+  if (IsInThread(this)) {
+    if (out_suspend_count) {
+      *out_suspend_count = SelfSuspend();
+    } else {
+      SelfSuspend();
+    }
+    return X_STATUS_SUCCESS;
+  }
+
+  // Another thread: nested guest suspends count like Windows (G6). Only the
+  // guest 0 -> 1 transition pauses the host, under suspend_mutex_ (lock order
+  // suspend_mutex_ -> state_mutex_). The region is declared before the lock,
+  // so the lock is released before the region's exit takes a recorded pause.
+  auto guest_thread = guest_object<X_KTHREAD>();
+  rex::thread::PauseSafeRegion region;
+  std::lock_guard<std::mutex> lock(suspend_mutex_);
+  const uint8_t previous = guest_thread->suspend_count;
+  guest_thread->suspend_count = static_cast<uint8_t>(previous + 1);
+  if (out_suspend_count) {
+    *out_suspend_count = previous;
+  }
+  // Wrapped to 0 - treat as not suspended.
+  if (guest_thread->suspend_count == 0) {
+    return X_STATUS_SUCCESS;
+  }
+  if (previous == 0) {
+    uint32_t unused_host_suspend_count = 0;
+    if (!thread_->Suspend(&unused_host_suspend_count)) {
+      guest_thread->suspend_count = previous;
+      return X_STATUS_UNSUCCESSFUL;
+    }
+  }
+  return X_STATUS_SUCCESS;
+#else
   auto guest_thread = guest_object<X_KTHREAD>();
   uint8_t previous_suspend_count =
       reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)->fetch_add(1);
@@ -966,11 +1015,16 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
     return X_STATUS_SUCCESS;
   }
   return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+#endif
 }
 
 #if REX_PLATFORM_LINUX
 uint32_t XThread::SelfSuspend() {
   auto guest_thread = guest_object<X_KTHREAD>();
+  // The region covers the whole hold, the cv wait included; it is declared
+  // before the lock, so the lock is released before the region's exit takes a
+  // recorded pause.
+  rex::thread::PauseSafeRegion region;
   std::unique_lock<std::mutex> lock(suspend_mutex_);
   uint32_t previous = guest_thread->suspend_count;
   guest_thread->suspend_count++;
