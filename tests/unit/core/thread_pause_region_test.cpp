@@ -370,3 +370,46 @@ TEST_CASE("Resume never un-finishes a thread", "[thread][lt23-R10]") {
   REQUIRE(end.finished);
   REQUIRE(end.success);
 }
+
+// Spec P1b, the handler's half (review I1). At shutdown a descheduled thread
+// can still have its suspend signal pending when another thread's Terminate
+// has set terminating_, dropped the token debt and sent the cancel. The
+// handler that then runs (at depth 0) must return, not wait for a token that
+// no Resume will post. Made deterministic: the worker blocks the suspend
+// signal and disables cancellation until the Terminate is done, then unblocks
+// the signal (the handler runs there) and lets the cancel act.
+TEST_CASE("a suspend signal still pending at Terminate does not hold the thread",
+          "[thread][lt23-R11]") {
+  auto s = std::make_shared<State>();
+  auto g = std::make_shared<Gates>();
+  auto created = Thread::Create(Thread::CreationParameters{}, [s, g] {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, seam::SuspendSignal());
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
+    s->reached = true;
+    while (!g->go.load() && !s->stop.load()) {
+      std::this_thread::yield();
+    }
+    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);  // the pending suspend signal lands here
+    s->after = true;
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, nullptr);
+    pthread_testcancel();
+  });
+  REQUIRE(created);
+  Running thread(std::move(created), s, "R11 a suspend signal pending at Terminate");
+
+  REQUIRE(BecomesTrue(s->reached, 2000ms));
+  REQUIRE(thread->Suspend());  // its signal stays pending (blocked)
+  thread->Terminate(3);        // terminating_ set; the cancel stays pending (disabled)
+  g->go = true;
+  const WaitCall end = WaitWithin(thread.get(), 5000ms);
+  if (end.success) {
+    thread.Disarm();  // the successful Wait joined it
+  } else if (!end.finished) {
+    thread.Abandon();  // the timed-out Wait still owns the join
+  }
+  REQUIRE(end.finished);
+  REQUIRE(end.success);
+}
