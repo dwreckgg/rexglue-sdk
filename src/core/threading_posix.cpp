@@ -136,6 +136,56 @@ int SuspendSignal() noexcept {
 
 }  // namespace test_seam
 
+// Test seam (plan D5): called by a thread whose start routine has returned,
+// inside its kFinished hold, when set. Only tests set it. One relaxed load per
+// thread exit.
+static std::atomic<void (*)()> exit_hold_hook_{nullptr};
+
+namespace test_seam {
+
+void SetExitHoldHook(void (*hook)()) noexcept {
+  exit_hold_hook_.store(hook, std::memory_order_relaxed);
+}
+
+}  // namespace test_seam
+
+// Records one pause on the current thread, to be taken when it leaves its
+// outermost pause-safe region. Defined beside current_thread_ below.
+static void DeferPause() noexcept;
+
+// A lock hold that is a pause-safe region (thread bug 3). The region is built
+// before the lock is taken and ends after the lock is released, so a pause that
+// lands anywhere in the hold is taken only once the lock is free. Every hold of
+// a thread-layer lock in this file goes through it, or through an explicit
+// PauseSafeRegion declared before the lock is taken (Wait, WaitMultiple).
+class RegionLock {
+ public:
+  explicit RegionLock(std::mutex& mutex) : lock_(mutex) {}
+  RegionLock(std::mutex& mutex, std::adopt_lock_t adopt) : lock_(mutex, adopt) {}
+  RegionLock(const RegionLock&) = delete;
+  RegionLock& operator=(const RegionLock&) = delete;
+
+  // For condition-variable waits; the wait stays inside the region.
+  std::unique_lock<std::mutex>& lock() { return lock_; }
+
+ private:
+  // Member order is the point: built first, destroyed last.
+  PauseSafeRegion region_;
+  std::unique_lock<std::mutex> lock_;
+};
+
+// The steady-clock deadline of a wait of `timeout` from now: max() for an
+// unbounded wait, and for a timeout too long to add to now.
+static std::chrono::steady_clock::time_point WaitDeadline(std::chrono::milliseconds timeout) {
+  const auto now = std::chrono::steady_clock::now();
+  if (timeout == std::chrono::milliseconds::max() ||
+      timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::time_point::max() - now)) {
+    return std::chrono::steady_clock::time_point::max();
+  }
+  return now + timeout;
+}
+
 std::array<std::atomic<bool>, static_cast<size_t>(SignalType::k_Count)> signal_handler_installed =
     {};
 
@@ -251,35 +301,46 @@ class PosixConditionBase {
   virtual bool Signal() = 0;
 
   WaitResult Wait(std::chrono::milliseconds timeout) {
-    bool executed;
     auto predicate = [this] { return this->signaled(); };
+    // One deadline for every pass, so a wait restarted after a pause uses the
+    // time left (plan D6).
+    const auto deadline = WaitDeadline(timeout);
+    while (true) {
+      // The region covers the lock, the condition-variable wait and
+      // post_execution (a Thread handle's pthread_join).
+      PauseSafeRegion region;
 #if REX_PLATFORM_LINUX
-    auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
-    int lock_result = pthread_mutex_lock(native_mutex);
-    if (lock_result == EOWNERDEAD) {
-      pthread_mutex_consistent(native_mutex);
-    } else if (lock_result != 0) {
-      return WaitResult::kFailed;
-    }
-    std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
+      auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
+      int lock_result = pthread_mutex_lock(native_mutex);
+      if (lock_result == EOWNERDEAD) {
+        pthread_mutex_consistent(native_mutex);
+      } else if (lock_result != 0) {
+        return WaitResult::kFailed;
+      }
+      std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
 #else
-    std::unique_lock<std::mutex> lock(mutex_);
+      std::unique_lock<std::mutex> lock(mutex_);
 #endif
-    if (predicate()) {
-      executed = true;
-    } else {
-      if (timeout == std::chrono::milliseconds::max()) {
+      bool executed;
+      if (predicate()) {
+        executed = true;
+      } else if (deadline == std::chrono::steady_clock::time_point::max()) {
         cond_.wait(lock, predicate);
         executed = true;  // Did not time out;
       } else {
-        executed = cond_.wait_for(lock, timeout, predicate);
+        executed = cond_.wait_until(lock, deadline, predicate);
       }
-    }
-    if (executed) {
+      if (!executed) {
+        return WaitResult::kTimeout;
+      }
+      // Spec P2: a waiter with a pause pending does not take its object. It
+      // releases the lock, leaves the region (which takes the pause) and, once
+      // resumed, waits again until the same deadline.
+      if (PauseSafeRegion::PausePending()) {
+        continue;
+      }
       post_execution();
       return WaitResult::kSuccess;
-    } else {
-      return WaitResult::kTimeout;
     }
   }
 
@@ -303,6 +364,9 @@ class PosixConditionBase {
       bool condition_met = false;
       bool all_locked = true;
 
+      // One region per pass, declared before locks: every lock of the pass is
+      // released (locks is destroyed first) before the region ends.
+      PauseSafeRegion region;
       std::vector<std::unique_lock<std::mutex>> locks;
       locks.reserve(handles.size());
 
@@ -354,6 +418,12 @@ class PosixConditionBase {
             break;
           }
         }
+      }
+
+      // Spec P2, as in Wait: with a pause pending, take nothing; the next pass
+      // starts after the pause, with the same end_time.
+      if (condition_met && PauseSafeRegion::PausePending()) {
+        continue;
       }
 
       if (condition_met) {
@@ -410,14 +480,14 @@ class PosixCondition<Event> : public PosixConditionBase {
   virtual ~PosixCondition() = default;
 
   bool Signal() override {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
+    RegionLock lock(mutex_);
     signal_ = true;
     cond_.notify_all();
     return true;
   }
 
   void Reset() {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
+    RegionLock lock(mutex_);
     signal_ = false;
   }
 
@@ -441,7 +511,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   bool Signal() override { return Release(1, nullptr); }
 
   bool Release(uint32_t release_count, int* out_previous_count) {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
+    RegionLock lock(mutex_);
     if (release_count > maximum_count_ - count_) {
       return false;
     }
@@ -477,7 +547,7 @@ class PosixCondition<Mutant> : public PosixConditionBase {
 
   bool Release() {
     if (owner_ == std::this_thread::get_id() && count_ > 0) {
-      auto lock = std::unique_lock<std::mutex>(mutex_);
+      RegionLock lock(mutex_);
       --count_;
       // Free to be acquired by another thread
       if (count_ == 0) {
@@ -511,7 +581,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
   virtual ~PosixCondition() { Cancel(); }
 
   bool Signal() override {
-    std::lock_guard<std::mutex> lock(mutex_);
+    RegionLock lock(mutex_);
     signal_ = true;
     cond_.notify_all();
     return true;
@@ -520,7 +590,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
   void SetOnce(std::chrono::steady_clock::time_point due_time, std::function<void()> opt_callback) {
     Cancel();
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    RegionLock lock(mutex_);
 
     callback_ = std::move(opt_callback);
     signal_ = false;
@@ -531,7 +601,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
                     std::chrono::milliseconds period, std::function<void()> opt_callback) {
     Cancel();
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    RegionLock lock(mutex_);
 
     callback_ = std::move(opt_callback);
     signal_ = false;
@@ -557,7 +627,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
     // As the callback may reset the timer, store local.
     std::function<void()> callback;
     {
-      std::lock_guard<std::mutex> lock(timer->mutex_);
+      RegionLock lock(timer->mutex_);
       callback = timer->callback_;
     }
     if (callback) {
@@ -659,7 +729,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
   std::string name() const {
     WaitStarted();
     auto result = std::array<char, 17>{'\0'};
-    std::unique_lock<std::mutex> lock(state_mutex_);
+    RegionLock lock(state_mutex_);
     if (state_ != State::kUninitialized && state_ != State::kFinished) {
 #if REX_PLATFORM_ANDROID
       // pthread_getname_np was added in API 26 - below that, store the name in
@@ -670,7 +740,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
           assert_always();
         }
       } else {
-        std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+        RegionLock lock(android_pre_api_26_name_mutex_);
         std::strcpy(result.data(), android_pre_api_26_name_);
       }
 #else
@@ -684,7 +754,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void set_name(const std::string& name) {
     WaitStarted();
-    std::unique_lock<std::mutex> lock(state_mutex_);
+    RegionLock lock(state_mutex_);
     if (state_ != State::kUninitialized && state_ != State::kFinished) {
       pthread_setname_np(thread_, std::string(name).c_str());
 #if REX_PLATFORM_ANDROID
@@ -698,7 +768,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
     if (android_pthread_getname_np_) {
       return;
     }
-    std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+    RegionLock lock(android_pre_api_26_name_mutex_);
     rex::string::util_copy_truncating(android_pre_api_26_name_, name,
                                       rex::countof(android_pre_api_26_name_));
   }
@@ -782,7 +852,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
   void QueueUserCallback(std::function<void()> callback) {
     WaitStarted();
     {
-      std::unique_lock<std::mutex> lock(callback_mutex_);
+      RegionLock lock(callback_mutex_);
       user_callbacks_.push_back(std::move(callback));
       has_pending_user_callbacks_.store(true, std::memory_order_release);
     }
@@ -816,7 +886,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
     std::function<void()> callback;
     {
-      std::unique_lock<std::mutex> lock(callback_mutex_);
+      RegionLock lock(callback_mutex_);
       if (user_callbacks_.empty()) {
         has_pending_user_callbacks_.store(false, std::memory_order_release);
         return false;
@@ -836,7 +906,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
       *out_previous_suspend_count = 0;
     }
     WaitStarted();
-    std::unique_lock<std::mutex> lock(state_mutex_);
+    RegionLock lock(state_mutex_);
     if (suspend_count_ == 0) {
       return false;
     }
@@ -869,11 +939,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
     if (out_previous_suspend_count) {
       *out_previous_suspend_count = 0;
     }
+    // Read before this call's own regions raise the depth: is the caller
+    // inside a pause-safe region? (plan D3)
+    const bool caller_in_region = PauseSafeRegion::Depth() > 0;
     WaitStarted();
     bool is_current_thread = pthread_self() == thread_;
     bool wait_here = false;
     {
-      std::unique_lock<std::mutex> lock(state_mutex_);
+      RegionLock lock(state_mutex_);
       // Spec "Counting": a finished thread refuses the pause. Suspend returns
       // false, *out_previous_suspend_count stays 0, and nothing changes.
       const bool finished = state_ == State::kFinished;
@@ -919,7 +992,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
     }
 
     if (wait_here) {
-      WaitSuspended();
+      if (caller_in_region) {
+        // Plan D3: a self-Suspend inside a region records the pause; the
+        // outermost region's exit takes it (and the token the next Resume
+        // posts), as for a signal that lands there.
+        DeferPause();
+      } else {
+        WaitSuspended();
+      }
     }
     return true;
   }
@@ -927,7 +1007,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
   void Terminate(int exit_code) {
     bool is_current_thread = pthread_self() == thread_;
     {
-      std::unique_lock<std::mutex> lock(state_mutex_);
+      RegionLock lock(state_mutex_);
       if (state_ == State::kFinished) {
         if (is_current_thread) {
           // This is really bad. Some thread must have called Terminate() on us
@@ -940,10 +1020,19 @@ class PosixCondition<Thread> : public PosixConditionBase {
         return;
       }
       state_ = State::kFinished;
+      if (!is_current_thread) {
+        // Spec P1b: from here on this thread never waits for a pause again (the
+        // handler returns and a region's exit drops its deferred pauses), so
+        // the pthread_cancel below always ends it. Ruling C4: nothing will
+        // take an owed token now, so the debt is dropped; a later Resume then
+        // posts nothing to a semaphore the join may already have destroyed.
+        terminating_.store(true, std::memory_order_release);
+        token_owed_ = false;
+      }
     }
 
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      RegionLock lock(mutex_);
 
       exit_code_ = exit_code;
       signaled_ = true;
@@ -965,8 +1054,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
   }
 
   void WaitStarted() const {
-    std::unique_lock<std::mutex> lock(state_mutex_);
-    state_signal_.wait(lock, [this] { return state_ != State::kUninitialized; });
+    RegionLock lock(state_mutex_);
+    state_signal_.wait(lock.lock(), [this] { return state_ != State::kUninitialized; });
   }
 
   /// Uses sem_wait because it may be called from signal handler context.
@@ -977,9 +1066,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
     } while (ret == -1 && errno == EINTR);
   }
 
-  /// Called only from signal_handler for the suspend signal: waits for the
-  /// token the matching 1 -> 0 Resume posts.
-  void HandleSuspendSignal() { WaitSuspended(); }
+  /// Called only from signal_handler for the suspend signal. Defined beside
+  /// current_thread_, with the region state it reads.
+  void HandleSuspendSignal();
 
   void* native_handle() const override { return reinterpret_cast<void*>(thread_); }
 
@@ -1000,6 +1089,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
   // A waiter (handler, deferred pause or self-wait) will take one
   // suspend_sem_ token at the next 1 -> 0 Resume.
   bool token_owed_ = false;  // Protected by state_mutex_
+  // Set by another thread's Terminate, inside its state_mutex_ hold, before
+  // pthread_cancel; read by this thread's suspend handler and region exits.
+  std::atomic<bool> terminating_{false};
+  // A region's exit reads terminating_ and waits on suspend_sem_.
+  friend class PauseSafeRegion;
   sem_t suspend_sem_;
   mutable std::mutex state_mutex_;
   mutable std::mutex callback_mutex_;
@@ -1361,6 +1455,70 @@ class PosixThread : public PosixConditionHandle<Thread> {
 
 thread_local PosixThread* current_thread_ = nullptr;
 
+// Pause-safe regions (thread bug 3). Per OS thread: how many regions the thread
+// is inside, and how many pauses landed inside them and are not taken yet.
+// Only the thread itself and its own suspend handler touch them, so relaxed
+// atomics with signal fences order them. constinit: no dynamic TLS initialiser
+// runs in the signal handler.
+constinit thread_local std::atomic<uint32_t> pause_region_depth_{0};
+constinit thread_local std::atomic<uint32_t> pause_deferred_count_{0};
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+
+static void DeferPause() noexcept {
+  pause_deferred_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
+PauseSafeRegion::PauseSafeRegion() noexcept {
+  pause_region_depth_.store(pause_region_depth_.load(std::memory_order_relaxed) + 1,
+                            std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
+PauseSafeRegion::~PauseSafeRegion() noexcept(false) {
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  const uint32_t depth = pause_region_depth_.load(std::memory_order_relaxed) - 1;
+  pause_region_depth_.store(depth, std::memory_order_relaxed);
+  if (depth != 0) {
+    return;
+  }
+  // Outermost exit. A suspend signal that lands from here on sees depth 0 and
+  // waits in its handler; the pauses that landed before are taken here, one
+  // token each, in normal thread context.
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  while (pause_deferred_count_.load(std::memory_order_relaxed) > 0) {
+    pause_deferred_count_.fetch_sub(1, std::memory_order_relaxed);
+    PosixCondition<Thread>* const self = current_thread_condition_;
+    if (self == nullptr || self->terminating_.load(std::memory_order_acquire)) {
+      continue;
+    }
+    self->WaitSuspended();
+  }
+}
+
+bool PauseSafeRegion::PausePending() noexcept {
+  return pause_deferred_count_.load(std::memory_order_relaxed) > 0;
+}
+
+uint32_t PauseSafeRegion::Depth() noexcept {
+  return pause_region_depth_.load(std::memory_order_relaxed);
+}
+
+// Called only from signal_handler for the suspend signal.
+void PosixCondition<Thread>::HandleSuspendSignal() {
+  // Another thread's Terminate is under way: never wait (spec P1b).
+  if (terminating_.load(std::memory_order_acquire)) {
+    return;
+  }
+  // Inside a region the thread may hold a thread-layer lock: record the pause;
+  // the outermost region's exit takes it.
+  if (pause_region_depth_.load(std::memory_order_relaxed) > 0) {
+    DeferPause();
+    return;
+  }
+  // Wait for the token the matching 1 -> 0 Resume posts.
+  WaitSuspended();
+}
+
 void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
 #if !REX_PLATFORM_ANDROID
   if (pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr) != 0) {
@@ -1387,7 +1545,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     // between would see a count of 0, do nothing, and leave this thread
     // waiting forever, and a Suspend() there would lose its increment.
     // Suspected cause of issue #26 (start-up freeze on CPUs with few cores).
-    std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+    RegionLock lock(thread->handle_.state_mutex_);
     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
     if (create_suspended) {
       thread->handle_.suspend_count_ = 1;
@@ -1397,20 +1555,29 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     thread->handle_.token_owed_ = false;
     thread->handle_.state_signal_.notify_all();
     if (create_suspended) {
-      thread->handle_.state_signal_.wait(lock,
+      thread->handle_.state_signal_.wait(lock.lock(),
                                          [thread] { return thread->handle_.suspend_count_ == 0; });
     }
   }
 
+  // The kFinished hold and the signaled_ hold below are separate regions (and
+  // separate from the start hold above): a pause deferred into the kFinished
+  // hold (sent before Suspend began refusing) is taken at that hold's exit,
+  // before signaled_ is set, so a Wait on this thread still times out while it
+  // is paused (spec P3). The exit-hold hook (test seam) runs inside the
+  // kFinished hold.
   start_routine();
 
   {
-    std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+    RegionLock lock(thread->handle_.state_mutex_);
     thread->handle_.state_ = State::kFinished;
+    if (void (*const hook)() = exit_hold_hook_.load(std::memory_order_relaxed)) {
+      hook();
+    }
   }
 
   {
-    std::unique_lock<std::mutex> lock(thread->handle_.mutex_);
+    RegionLock lock(thread->handle_.mutex_);
     thread->handle_.exit_code_ = 0;
     thread->handle_.signaled_ = true;
     thread->handle_.cond_.notify_all();
