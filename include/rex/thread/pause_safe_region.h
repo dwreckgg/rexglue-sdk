@@ -23,7 +23,10 @@ namespace rex::thread {
 // taken when the thread leaves its outermost region. The thread layer takes
 // every one of its internal locks inside a region, so a paused thread never
 // holds one. Regions nest; entering and leaving one makes no system call.
-// A region must never enclose guest code or a user callback.
+// A region must never enclose guest code or a user callback. Nor may it enclose
+// a Wait or WaitMultiple on a thread-layer object: while a pause is pending,
+// their restart (spec P2) would retry without end. XThread::SelfSuspend's
+// condition-variable wait is not such a Wait.
 class PauseSafeRegion {
  public:
   PauseSafeRegion() noexcept;

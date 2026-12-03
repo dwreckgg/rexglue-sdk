@@ -1564,8 +1564,10 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   // separate from the start hold above): a pause deferred into the kFinished
   // hold (sent before Suspend began refusing) is taken at that hold's exit,
   // before signaled_ is set, so a Wait on this thread still times out while it
-  // is paused (spec P3). The exit-hold hook (test seam) runs inside the
-  // kFinished hold.
+  // is paused (spec P3). A pause deferred into the signaled_ hold is taken
+  // after signaled_ is set, so another thread's Wait on this thread then waits
+  // in the join until a Resume; self-Terminate's mutex_ hold has the same
+  // window (U6). The exit-hold hook (test seam) runs inside the kFinished hold.
   start_routine();
 
   {
