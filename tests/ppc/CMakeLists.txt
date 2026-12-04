@@ -95,6 +95,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 target_compile_options(ppc_tests PRIVATE
+    -ffp-model=strict
     -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
     -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS
     -msse4.1 -mssse3

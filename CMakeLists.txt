@@ -100,9 +100,15 @@ if(NOT WIN32)
 endif()
 
 # Global compile options
+# Host runtime subsystems (graphics/D3D12/Vulkan, UI, core, filesystem, input,
+# runtime) use IEEE-754 precise floating-point without FMA contraction or
+# math-errno so the compiler is not serialized by FENV access barriers.
+# Guest-visible PPC instruction tests (tests/ppc) and XMA/FFmpeg audio decoding
+# explicitly opt into -ffp-model=strict on their own targets.
 add_compile_options(
     -fno-strict-aliasing
-    -ffp-model=strict
+    -ffp-contract=off
+    -fno-math-errno
     $<$<CONFIG:DEBUG>:-g>
     $<$<CONFIG:DEBUG>:-O0>
     $<$<CONFIG:RELEASE>:-O3>

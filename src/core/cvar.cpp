@@ -103,6 +103,16 @@ std::unordered_map<std::string, std::vector<ChangeCallback>>& GetCallbackStorage
   return callbacks;
 }
 
+void NotifyChangeCallbacksLocked(std::string_view name, std::string_view value) {
+  auto& callbacks = GetCallbackStorage();
+  auto it = callbacks.find(std::string(name));
+  if (it != callbacks.end()) {
+    for (const auto& callback : it->second) {
+      callback(name, value);
+    }
+  }
+}
+
 void MarkPendingRestart(std::string_view name) {
   auto& pending = GetPendingRestartStorage();
   std::string name_str(name);
@@ -256,13 +266,7 @@ bool SetFlagByName(std::string_view name, std::string_view value) {
 
   // Invoke registered callbacks
   if (success) {
-    auto& callbacks = GetCallbackStorage();
-    auto it = callbacks.find(std::string(name));
-    if (it != callbacks.end()) {
-      for (const auto& callback : it->second) {
-        callback(name, value);
-      }
-    }
+    NotifyChangeCallbacksLocked(name, value);
   }
 
   return success;
@@ -391,13 +395,17 @@ void ResetToDefault(std::string_view name) {
     return;
   }
   const auto& entry = GetRegistryStorage()[it->second];
-  entry.setter(entry.default_value);
+  if (entry.setter(entry.default_value)) {
+    NotifyChangeCallbacksLocked(entry.name, entry.default_value);
+  }
 }
 
 void ResetAllToDefaults() {
   std::lock_guard lock(GetRegistryMutex());
   for (const auto& entry : GetRegistryStorage()) {
-    entry.setter(entry.default_value);
+    if (entry.setter(entry.default_value)) {
+      NotifyChangeCallbacksLocked(entry.name, entry.default_value);
+    }
   }
 }
 

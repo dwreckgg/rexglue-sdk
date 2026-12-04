@@ -15,6 +15,10 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
 #include <fmt/format.h>
 
 #include <rex/cvar.h>
@@ -106,6 +110,14 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
   return ReadbackResolveMode::kDisabled;
 }
 
+inline void CpuPause() noexcept {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  asm volatile("yield" ::: "memory");
+#endif
+}
+
 }  // namespace
 
 CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
@@ -121,9 +133,57 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       write_ptr_index_(0) {
   assert_not_null(write_ptr_index_event_);
   assert_not_null(register_wait_wake_event_);
+  RefreshReadbackCvarCache();
 }
 
-CommandProcessor::~CommandProcessor() = default;
+CommandProcessor::~CommandProcessor() {
+  UnregisterReadbackCvarCallbacks();
+}
+
+void CommandProcessor::RefreshReadbackCvarCache() {
+  const std::string& resolve_val = REXCVAR_GET(readback_resolve);
+  cached_readback_resolve_mode_.store(ParseReadbackResolveMode(resolve_val),
+                                      std::memory_order_release);
+  cached_readback_resolve_non_default_.store(rex::cvar::HasNonDefaultValue("readback_resolve"),
+                                             std::memory_order_release);
+  const bool legacy_memexport_non_default =
+      legacy_readback_memexport_cvar_name_ &&
+      rex::cvar::HasNonDefaultValue(legacy_readback_memexport_cvar_name_);
+  cached_legacy_readback_memexport_non_default_.store(legacy_memexport_non_default,
+                                                      std::memory_order_release);
+}
+
+void CommandProcessor::RegisterReadbackCvarCallbacks() {
+  RefreshReadbackCvarCache();
+  if (readback_callbacks_registered_) {
+    return;
+  }
+  readback_callbacks_registered_ = true;
+  rex::cvar::RegisterChangeCallback(
+      "readback_resolve", [this](std::string_view, std::string_view value) {
+        cached_readback_resolve_mode_.store(ParseReadbackResolveMode(value),
+                                            std::memory_order_release);
+        cached_readback_resolve_non_default_.store(value != "none", std::memory_order_release);
+      });
+  if (legacy_readback_memexport_cvar_name_) {
+    rex::cvar::RegisterChangeCallback(
+        legacy_readback_memexport_cvar_name_, [this](std::string_view, std::string_view value) {
+          const bool enabled = (value == "true" || value == "1" || value == "yes");
+          cached_legacy_readback_memexport_non_default_.store(enabled, std::memory_order_release);
+        });
+  }
+}
+
+void CommandProcessor::UnregisterReadbackCvarCallbacks() {
+  if (!readback_callbacks_registered_) {
+    return;
+  }
+  readback_callbacks_registered_ = false;
+  rex::cvar::UnregisterChangeCallbacks("readback_resolve");
+  if (legacy_readback_memexport_cvar_name_) {
+    rex::cvar::UnregisterChangeCallbacks(legacy_readback_memexport_cvar_name_);
+  }
+}
 
 void CommandProcessor::NoteGuestWrite() {
   guest_write_progress_.fetch_add(1);  // seq_cst: ordered before the waiter count read below
@@ -175,7 +235,9 @@ bool CommandProcessor::Initialize() {
     }
   }
 
-  worker_running_ = true;
+  RegisterReadbackCvarCallbacks();
+
+  worker_running_.store(true, std::memory_order_seq_cst);
   worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
         WorkerThreadMain();
@@ -190,13 +252,14 @@ bool CommandProcessor::Initialize() {
 void CommandProcessor::Shutdown() {
   EndTracing();
 
-  worker_running_ = false;
+  worker_running_.store(false, std::memory_order_seq_cst);
   write_ptr_index_event_->Set();
   // Vblanks have stopped by now (GraphicsSystem::Shutdown stops them first),
   // so a WAIT_REG_MEM poll would otherwise sleep out its whole interval.
   register_wait_wake_event_->Set();
   worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
+  UnregisterReadbackCvarCallbacks();
 }
 
 void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
@@ -274,10 +337,18 @@ void CommandProcessor::RestoreGammaRamp(const reg::DC_LUT_30_COLOR* new_gamma_ra
 }
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
-  if (pending_fns_.empty() && system::XThread::IsInThread(worker_thread_.get())) {
+  if (!has_pending_fns_.load(std::memory_order_acquire) &&
+      system::XThread::IsInThread(worker_thread_.get())) {
     fn();
-  } else {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(pending_fns_mutex_);
     pending_fns_.push(std::move(fn));
+    has_pending_fns_.store(true, std::memory_order_seq_cst);
+  }
+  if (worker_waiting_.load(std::memory_order_seq_cst)) {
+    write_ptr_index_event_->Set();
   }
 }
 
@@ -287,10 +358,10 @@ void CommandProcessor::InvalidateGpuMemory() {}
 
 ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
     bool legacy_readback_resolve_enabled) const {
-  ReadbackResolveMode shared_mode = ParseReadbackResolveMode(REXCVAR_GET(readback_resolve));
-  bool shared_mode_overrides_legacy = shared_mode != ReadbackResolveMode::kDisabled ||
-                                      rex::cvar::HasNonDefaultValue("readback_resolve");
-  if (shared_mode_overrides_legacy) {
+  const ReadbackResolveMode shared_mode =
+      cached_readback_resolve_mode_.load(std::memory_order_acquire);
+  if (shared_mode != ReadbackResolveMode::kDisabled ||
+      cached_readback_resolve_non_default_.load(std::memory_order_acquire)) {
     return shared_mode;
   }
   return legacy_readback_resolve_enabled ? ReadbackResolveMode::kFast
@@ -298,8 +369,7 @@ ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
 }
 
 bool CommandProcessor::IsReadbackMemexportEnabled(bool legacy_backend_flag) const {
-  if (legacy_readback_memexport_cvar_name_ &&
-      rex::cvar::HasNonDefaultValue(legacy_readback_memexport_cvar_name_)) {
+  if (cached_legacy_readback_memexport_non_default_.load(std::memory_order_acquire)) {
     return legacy_backend_flag;
   }
   return REXCVAR_GET(readback_memexport);
@@ -319,36 +389,58 @@ void CommandProcessor::WorkerThreadMain() {
     return;
   }
 
-  while (worker_running_) {
-    while (!pending_fns_.empty()) {
-      auto fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
+  while (worker_running_.load(std::memory_order_acquire)) {
+    while (has_pending_fns_.load(std::memory_order_acquire)) {
+      std::function<void()> fn;
+      {
+        std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+        if (pending_fns_.empty()) {
+          has_pending_fns_.store(false, std::memory_order_release);
+          break;
+        }
+        fn = std::move(pending_fns_.front());
+        pending_fns_.pop();
+        if (pending_fns_.empty()) {
+          has_pending_fns_.store(false, std::memory_order_release);
+        }
+      }
       fn();
     }
 
-    uint32_t write_ptr_index = write_ptr_index_.load();
+    uint32_t write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       SCOPE_profile_cpu_i("gpu", "rex::graphics::CommandProcessor::Stall");
-      // We've run out of commands to execute.
-      // We spin here waiting for new ones, as the overhead of waiting on our
-      // event is too high.
+      // We've run out of commands to execute. Briefly spin with PAUSE to catch
+      // back-to-back kicks without a kernel transition, then park on the event.
       PrepareForWait();
-      uint32_t loop_count = 0;
-      do {
-        // If we spin around too much, revert to a "low-power" state.
-        if (loop_count > 500) {
-          const int wait_time_ms = 5;
-          rex::thread::Wait(write_ptr_index_event_.get(), true,
-                            std::chrono::milliseconds(wait_time_ms));
+      constexpr uint32_t kIdlePauseSpins = 128;
+      uint32_t spin_count = 0;
+      while (worker_running_.load(std::memory_order_acquire) &&
+             !has_pending_fns_.load(std::memory_order_acquire) &&
+             (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
+        if (spin_count < kIdlePauseSpins) {
+          CpuPause();
+          ++spin_count;
+          write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
+          continue;
         }
-
-        rex::thread::MaybeYield();
-        loop_count++;
-        write_ptr_index = write_ptr_index_.load();
-      } while (worker_running_ && pending_fns_.empty() &&
-               (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
+        worker_waiting_.store(true, std::memory_order_seq_cst);
+        write_ptr_index = write_ptr_index_.load(std::memory_order_seq_cst);
+        if (!worker_running_.load(std::memory_order_seq_cst) ||
+            has_pending_fns_.load(std::memory_order_seq_cst) ||
+            (write_ptr_index != 0xBAADF00D && read_ptr_index_ != write_ptr_index)) {
+          worker_waiting_.store(false, std::memory_order_release);
+          break;
+        }
+        constexpr int kWaitTimeMs = 5;
+        rex::thread::Wait(write_ptr_index_event_.get(), true,
+                          std::chrono::milliseconds(kWaitTimeMs));
+        worker_waiting_.store(false, std::memory_order_release);
+        write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
+      }
       ReturnFromWait();
-      if (!worker_running_ || !pending_fns_.empty()) {
+      if (!worker_running_.load(std::memory_order_acquire) ||
+          has_pending_fns_.load(std::memory_order_acquire)) {
         continue;
       }
     }
@@ -445,8 +537,10 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 }
 
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
-  write_ptr_index_ = value;
-  write_ptr_index_event_->Set();
+  write_ptr_index_.store(value, std::memory_order_seq_cst);
+  if (worker_waiting_.load(std::memory_order_seq_cst)) {
+    write_ptr_index_event_->Set();
+  }
 }
 
 uint32_t CommandProcessor::ReadRegisterValue(uint32_t index) const {

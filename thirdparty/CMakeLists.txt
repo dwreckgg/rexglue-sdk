@@ -678,7 +678,8 @@ target_include_directories(libavcodec
     PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
 )
 target_compile_definitions(libavcodec PRIVATE ${FFMPEG_COMMON_DEFINES})
-target_compile_options(libavcodec PRIVATE -w)  # Suppress warnings in third-party code
+target_compile_options(libavcodec PRIVATE -w -ffp-model=strict)  # Suppress warnings; keep strict FP for XMA
+target_compile_options(libavutil PRIVATE -ffp-model=strict)
 target_link_libraries(libavcodec PUBLIC libavutil)
 if(WIN32)
     target_link_libraries(libavcodec PRIVATE bcrypt)
