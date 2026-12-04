@@ -38,6 +38,7 @@ void SharedMemory::InitializeCommon() {
   num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
   system_page_flags_valid_.assign(num_system_page_flags_, 0);
   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
+  dirty_blocks_ = 0;
 
   write_listener_ = write_watch_.AddWriteListener(*this);
   write_listener_registered_ = true;
@@ -90,6 +91,7 @@ void SharedMemory::ShutdownCommon() {
   }
   upload_prefetch_recording_ = false;
   num_system_page_flags_ = 0;
+  dirty_blocks_ = 0;
 }
 
 void SharedMemory::InvalidateAllPages() {
@@ -98,12 +100,35 @@ void SharedMemory::InvalidateAllPages() {
   std::fill(system_page_flags_valid_.begin(), system_page_flags_valid_.end(), static_cast<u64>(0));
   std::fill(system_page_flags_valid_and_gpu_written_.begin(),
             system_page_flags_valid_and_gpu_written_.end(), static_cast<u64>(0));
+  dirty_blocks_ = 0;
 }
 
 void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
   auto lock = AcquireLock();
 
-  system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
+  u32 dirty_mask = dirty_blocks_;
+  if (dirty_mask == 0) {
+    return;
+  }
+  dirty_blocks_ = 0;
+
+  if (std::popcount(dirty_mask) > 16 || num_system_page_flags_ > 32 * 64) {
+    system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
+    return;
+  }
+
+  while (dirty_mask) {
+    const u32 block_index = static_cast<u32>(std::countr_zero(dirty_mask));
+    dirty_mask &= ~(u32{1} << block_index);
+    const u32 entry_offset = block_index * 64;
+    if (entry_offset >= num_system_page_flags_) {
+      continue;
+    }
+    const u32 entry_count = std::min(u32{64}, num_system_page_flags_ - entry_offset);
+    std::memcpy(system_page_flags_valid_.data() + entry_offset,
+                system_page_flags_valid_and_gpu_written_.data() + entry_offset,
+                entry_count * sizeof(u64));
+  }
 }
 
 void SharedMemory::ClearCache() {
@@ -116,7 +141,11 @@ void SharedMemory::ClearCache() {
   watch_range_first_free_ = nullptr;
   watch_range_current_pool_allocated_ = 0;
   watch_range_pools_.clear();
-  SetSystemPageFlagsValidWithGPUDataWritten();
+  {
+    auto lock = AcquireLock();
+    system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
+    dirty_blocks_ = 0;
+  }
 }
 
 SharedMemory::GlobalWatchHandle SharedMemory::RegisterGlobalWatch(GlobalWatchCallback callback,
@@ -316,8 +345,17 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
         valid_bits &= (static_cast<u64>(1) << ((valid_page_last & 63) + 1)) - 1;
       }
       system_page_flags_valid_[i] |= valid_bits;
-      u64& gpu_written = system_page_flags_valid_and_gpu_written_[i];
-      gpu_written = written_by_gpu ? (gpu_written | valid_bits) : (gpu_written & ~valid_bits);
+      const u64 old_gpu_written = system_page_flags_valid_and_gpu_written_[i];
+      const u64 new_gpu_written =
+          written_by_gpu ? (old_gpu_written | valid_bits) : (old_gpu_written & ~valid_bits);
+      if (new_gpu_written != old_gpu_written) {
+        system_page_flags_valid_and_gpu_written_[i] = new_gpu_written;
+        if ((i >> 6) < 32) {
+          dirty_blocks_ |= (u32{1} << (i >> 6));
+        } else {
+          dirty_blocks_ = UINT32_MAX;
+        }
+      }
     }
   }
 
@@ -619,6 +657,11 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
     }
     system_page_flags_valid_[i] &= ~invalidate_bits;
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+    if ((i >> 6) < 32) {
+      dirty_blocks_ |= (u32{1} << (i >> 6));
+    } else {
+      dirty_blocks_ = UINT32_MAX;
+    }
   }
 
   FireWatchesLocked(page_first, page_last, false);

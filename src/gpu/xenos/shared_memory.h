@@ -228,6 +228,8 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   std::vector<u64> system_page_flags_valid_;
   std::vector<u64> system_page_flags_valid_and_gpu_written_;
   u32 num_system_page_flags_ = 0;
+  /** Bitmask of 64-word (16 MB on 4 KB pages) blocks touched by GPU writes or CPU write watches. */
+  u32 dirty_blocks_ = 0;
 
   struct GlobalWatch {
     GlobalWatchCallback callback;

@@ -697,3 +697,44 @@ REX_TEST_CASE_METHOD(Fixture, "a scratch register in a type 0 range is written b
   driver.DetachTitle();
   driver.Shutdown();
 }
+
+REX_TEST_CASE_METHOD(Fixture, "frame-end page refresh only resets dirty 16 MB blocks",
+                     "[gpu][xenos][shared_memory]") {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  TestSharedMemory shared(title);
+  REQUIRE(title.listeners.size() == 1);
+
+  // Two ranges in distinct 16 MB dirty blocks: block 0 (0x00100000) and block 2 (0x02100000).
+  constexpr rex::u32 kCleanAddr = 0x00100000;
+  constexpr rex::u32 kDirtyAddr = 0x02100000;
+  constexpr rex::u32 kDirtyPeer = 0x02200000;  // same 16 MB block as kDirtyAddr
+  constexpr rex::u32 kLen = 0x1000;
+
+  REQUIRE(shared.RequestRange(kCleanAddr, kLen));
+  REQUIRE(shared.RequestRange(kDirtyAddr, kLen));
+  REQUIRE(shared.RequestRange(kDirtyPeer, kLen));
+  CHECK(shared.uploads == 3);
+
+  // No GPU writes and no CPU write watches -> frame-end refresh keeps all CPU-uploaded pages valid.
+  shared.SetSystemPageFlagsValidWithGPUDataWritten();
+  REQUIRE(shared.RequestRange(kCleanAddr, kLen));
+  REQUIRE(shared.RequestRange(kDirtyAddr, kLen));
+  CHECK(shared.uploads == 3);
+
+  // A GPU write in block 2 dirties block 2 only: kCleanAddr (block 0) stays valid, kDirtyAddr
+  // (CPU-uploaded in block 2) is refreshed, and kDirtyPeer (GPU-written) remains valid.
+  shared.RangeWrittenByGPU(kDirtyPeer, kLen);
+  shared.SetSystemPageFlagsValidWithGPUDataWritten();
+  REQUIRE(shared.RequestRange(kCleanAddr, kLen));
+  CHECK(shared.uploads == 3);
+  REQUIRE(shared.RequestRange(kDirtyPeer, kLen));
+  CHECK(shared.uploads == 3);
+  REQUIRE(shared.RequestRange(kDirtyAddr, kLen));
+  CHECK(shared.uploads == 4);
+
+  // Explicit ClearCache still resets all non-GPU-written blocks.
+  shared.ClearCache();
+  REQUIRE(shared.RequestRange(kCleanAddr, kLen));
+  CHECK(shared.uploads == 5);
+}
