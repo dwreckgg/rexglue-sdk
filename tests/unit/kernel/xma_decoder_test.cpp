@@ -182,7 +182,9 @@ constexpr rex::u32 kKickRegister = 0x1940;
 REX_TEST_CASE("The XMA worker decodes an enabled context with the audio lockstep off",
               "[kernel][xma][lockstep]") {
   rex::test::KernelFixture fixture;
-  SweepDecoder decoder(StateOf(fixture.GetRuntime()).GetFunctionDispatcher());
+  // On the heap as in APU: 320 contexts overflow a test thread's stack.
+  auto owned = std::make_unique<SweepDecoder>(StateOf(fixture.GetRuntime()).GetFunctionDispatcher());
+  SweepDecoder& decoder = *owned;
   REQUIRE(decoder.Setup() == rex::kernel::X_STATUS_SUCCESS);
   rex::kernel::XMAContext& context = decoder.AllocatedContext();
   REQUIRE(context.IsAllocated());
@@ -197,7 +199,8 @@ REX_TEST_CASE("The XMA worker decodes nothing in the audio lockstep and a kick d
               "[kernel][xma][lockstep]") {
   rex::test::KernelFixture fixture;
   XMALockstepOff off;
-  SweepDecoder decoder(StateOf(fixture.GetRuntime()).GetFunctionDispatcher());
+  auto owned = std::make_unique<SweepDecoder>(StateOf(fixture.GetRuntime()).GetFunctionDispatcher());
+  SweepDecoder& decoder = *owned;
   REQUIRE(decoder.Setup() == rex::kernel::X_STATUS_SUCCESS);
   rex::kernel::XMAContext& context = decoder.AllocatedContext();
   REQUIRE(context.IsAllocated());
