@@ -21,6 +21,7 @@
 #include <rex/ui/overlay/debug_overlay.h>
 #include <rex/ui/overlay/settings_overlay.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/unlocked/scene.h>  // unlocked
 #if REX_HAS_VULKAN
 #include <rex/graphics/vulkan/graphics_system.h>
 #endif
@@ -445,6 +446,9 @@ void ReXApp::OnDestroy() {
   if (window_) {
     window_->LeaveFullscreenExclusiveNow("shutdown");
   }
+  // unlocked (Task 4 B3a): the unlocked unit's exit line, before OnShutdown arms the app's watchdog. It never waits: an
+  // atomic store, and at rate 60 one log line and a log flush (unlocked_frames.cpp WriteRate60Line).
+  rex::graphics::unlocked::NoteShutdownStarting();
   // Notify subclass before cleanup
   OnShutdown();
 

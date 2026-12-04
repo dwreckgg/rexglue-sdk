@@ -37,6 +37,7 @@ class D3D12SharedMemory : public SharedMemory {
   void ClearCache() override;
 
   ID3D12Resource* GetBuffer() const { return buffer_; }
+  D3D12_RESOURCE_STATES unlocked_buffer_state() const { return buffer_state_; }  // unlocked: the pass's saves
   D3D12_GPU_VIRTUAL_ADDRESS GetGPUAddress() const { return buffer_gpu_address_; }
 
   void CompletedSubmissionUpdated();

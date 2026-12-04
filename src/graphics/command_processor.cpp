@@ -31,6 +31,7 @@
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/sampler_info.h>
+#include <rex/graphics/unlocked/scene.h>  // unlocked
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -1285,6 +1286,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     }
     early_swap_.valid = false;
   }
+  if (unlocked::Instrumented()) unlocked::ClaimWait(presented_early);  // unlocked: the waited loop's stamps, this swap's
   // One swap_count per guest swap on every path (an early swap counted itself when it refreshed the guest output).
   const early_swap::PacketAction action = early_swap::AtSwapPacket(presented_early, matches);
   if (action.issue_swap) {
@@ -1416,6 +1418,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   // Lag marks (pace_stats.h): QPC time of the first unmet check, 0 while the condition held at once.
   int64_t lag_wait_enter = 0;
   bool early_tried = false;  // present_before_vblank_wait: tried at this packet's first sleep
+  bool uf_early = false;  // unlocked: PresentBeforeVblankWait's return in this loop (design 7 `early`)
   bool matched = false;
   do {
     uint32_t value = 0;
@@ -1461,6 +1464,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       if (!lag_wait_enter && pace_stats::LagOn()) {
         lag_wait_enter = int64_t(rex::chrono::Clock::host_tick_count_platform());
       }
+      if (unlocked::Instrumented()) unlocked::NoteWaitEnter();  // unlocked: the first unmet check's stamp
       // Wait.
       if (wait >= 0x100) {
         static bool early_logged = false;
@@ -1472,7 +1476,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         if (!early_tried && REXCVAR_GET(vsync) && REXCVAR_GET(present_before_vblank_wait) &&
             !early_swap_.valid) {
           early_tried = true;
-          PresentBeforeVblankWait(*reader, lag_wait_enter, poll_reg_addr, ref, wait_info);
+          uf_early = PresentBeforeVblankWait(*reader, lag_wait_enter, poll_reg_addr, ref, wait_info);  // unlocked
         }
         PrepareForWait();
         if (!REXCVAR_GET(vsync)) {
@@ -1502,6 +1506,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       }
     }
   } while (!matched);
+  if (unlocked::Instrumented()) unlocked::NoteWake(uf_early);  // unlocked: the wake, when this loop waited
 
   if (lag_wait_enter) {
     // Lag marks (pace_stats.h): this wait, for the next swap packet's record.

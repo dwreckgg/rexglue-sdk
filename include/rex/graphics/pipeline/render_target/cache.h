@@ -30,7 +30,13 @@
 
 namespace rex::graphics {
 
+namespace d3d12::unlocked {  // unlocked
+struct RtcAccess;            // unlocked: src/graphics/d3d12/unlocked_frames.cpp maps RT handles through it (Q3)
+}  // namespace d3d12::unlocked  // unlocked
+
 class RenderTargetCache {
+  friend struct d3d12::unlocked::RtcAccess;  // unlocked: render_targets_
+
  public:
   // High-level emulation logic implementation path.
   enum class Path {

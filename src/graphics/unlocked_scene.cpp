@@ -1,0 +1,127 @@
+// Unlocked frame rate, Stage 1: the platform-neutral part (include/rex/graphics/unlocked/scene.h; rulings V33 D-M8,
+// V35 Q7). Compiled on every platform.
+
+#include <rex/graphics/unlocked/scene.h>
+
+#include <cstdlib>
+#include <cstring>
+
+#include <rex/chrono/clock.h>
+
+namespace rex::graphics::unlocked {
+
+std::atomic<uint64_t> g_hooks{0};
+std::atomic<uint64_t> g_allocations{0};
+
+namespace {
+
+std::atomic<uint64_t> g_scene{kSceneWordDefault};
+
+// The DOA4_UF_DIR value, copied once (no allocation): "" when unset, empty, or longer than the buffer.
+struct InstrumentLatch {
+  bool on = false;
+  char dir[1024] = {};
+};
+
+const InstrumentLatch& Latch() {
+  static const InstrumentLatch latch = [] {
+    InstrumentLatch l;
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"  // std::getenv; read once, before any setenv
+#endif
+    const char* dir = std::getenv("DOA4_UF_DIR");
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+    if (dir && dir[0] && std::strlen(dir) < sizeof(l.dir)) {
+      std::memcpy(l.dir, dir, std::strlen(dir) + 1);
+      l.on = true;
+    }
+    return l;
+  }();
+  return latch;
+}
+
+std::atomic<int64_t> g_vblank{0};  // GPU vsync thread writes, GPU command thread reads
+WaitStamp g_pending;               // GPU command thread only
+int64_t g_wait_enter = 0;          // GPU command thread only: the current packet's first unmet check, 0 none
+uint32_t g_swaps = 0;              // GPU command thread only
+WaitSink g_sink = nullptr;         // set by the D3D12 dev unit on the GPU command thread
+
+}  // namespace
+
+// Task 4 Step 10 fix round 1 (review A I1, V70): relaxed order kept. The word is self-contained (no other memory is
+// published through it), and the CAS and the fetch_and are read-modify-writes on the one atomic, so they see every
+// earlier write of it in its modification order whatever the ordering: a false's bit cannot be lost between them.
+void SetSceneAllows(bool allows, uint32_t game_frame) {
+  uint64_t old = g_scene.load(std::memory_order_relaxed);
+  while (!g_scene.compare_exchange_weak(old, SceneWrite(old, allows, game_frame), std::memory_order_relaxed)) {
+  }
+}
+
+uint64_t ReadScene() { return g_scene.fetch_and(~kSceneFalseSeen, std::memory_order_relaxed); }
+
+bool Instrumented() { return Latch().on; }
+
+const char* InstrumentDir() { return Latch().dir; }
+
+int64_t StampNow() { return int64_t(rex::chrono::Clock::host_tick_count_platform()); }
+
+int64_t StampFrequency() { return int64_t(rex::chrono::Clock::host_tick_frequency_platform()); }
+
+void StoreVblankStamp() {
+  g_hooks.fetch_add(1, std::memory_order_relaxed);
+  g_vblank.store(StampNow(), std::memory_order_relaxed);
+}
+
+int64_t LastVblankStamp() { return g_vblank.load(std::memory_order_relaxed); }
+
+void NoteWaitEnter() {
+  g_hooks.fetch_add(1, std::memory_order_relaxed);
+  if (!g_wait_enter) g_wait_enter = StampNow();
+}
+
+void NoteWake(bool early) {
+  g_hooks.fetch_add(1, std::memory_order_relaxed);
+  if (!g_wait_enter) return;  // the packet's condition held at its first check: no wait
+  const int64_t wake = StampNow();
+  g_pending.valid = true;
+  g_pending.enter = g_wait_enter;
+  g_pending.wake = wake;
+  g_pending.vblank = g_vblank.load(std::memory_order_relaxed);  // the newest vblank, read right after the wake
+  g_pending.early = early;
+  g_wait_enter = 0;
+}
+
+uint32_t NoteSwapEntry() { return g_swaps++; }
+
+uint32_t SwapsEntered() { return g_swaps; }
+
+void ClaimWait(bool presented_early) {
+  g_hooks.fetch_add(1, std::memory_order_relaxed);
+  if (!g_pending.valid) return;
+  // Early: this packet's IssueSwap (number SwapsEntered() - 1) ran inside the wait; late: the IssueSwap this packet
+  // makes next is number SwapsEntered().
+  const uint32_t swap = presented_early && g_swaps ? g_swaps - 1 : g_swaps;
+  if (g_sink) g_sink(swap, g_pending);
+  g_pending = WaitStamp{};
+}
+
+void SetWaitSink(WaitSink sink) { g_sink = sink; }
+
+namespace {
+std::atomic<ShutdownWriter> g_shutdown_writer{nullptr};  // set by the GPU command thread (Start), run by the UI thread
+std::atomic<bool> g_shutdown_requested{false};
+}  // namespace
+
+void SetShutdownWriter(ShutdownWriter writer) { g_shutdown_writer.store(writer, std::memory_order_release); }
+
+void NoteShutdownStarting() {
+  g_shutdown_requested.store(true, std::memory_order_release);
+  if (ShutdownWriter writer = g_shutdown_writer.load(std::memory_order_acquire)) writer();
+}
+
+bool ShutdownRequested() { return g_shutdown_requested.load(std::memory_order_acquire); }
+
+}  // namespace rex::graphics::unlocked
