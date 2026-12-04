@@ -9,6 +9,7 @@
  */
 
 #include <rex/logging/log_category.h>
+#include <rex/kernel/types/status.h>
 #include <rex/ppc/hook.h>
 
 REX_EXPORT_STUB(__imp__CancelWaitableTimer);
@@ -1120,7 +1121,6 @@ REX_EXPORT_STUB(__imp__XamFormatMessage);
 REX_EXPORT_STUB(__imp__XamFormatSystemDateString);
 REX_EXPORT_STUB(__imp__XamGetCountry);
 REX_EXPORT_STUB(__imp__XamGetCurrencyFormat);
-REX_EXPORT_STUB(__imp__XamGetLanguage);
 REX_EXPORT_STUB(__imp__XamGetLanguageLocaleFallbackString);
 REX_EXPORT_STUB(__imp__XamGetLanguageTypeface);
 REX_EXPORT_STUB(__imp__XamGetLanguageTypefacePatch);
@@ -1471,7 +1471,7 @@ REX_EXPORT_STUB(__imp__XamUserCreatePlayerEnumerator);
 REX_EXPORT_STUB(__imp__XamUserCreateTitlesPlayedEnumerator);
 REX_EXPORT_STUB(__imp__XamUserFlushLogonQueue);
 REX_EXPORT_STUB(__imp__XamUserGetAge);
-REX_EXPORT_STUB(__imp__XamUserGetAgeGroup);
+REX_EXPORT_STUB_RETURN(__imp__XamUserGetAgeGroup, rex::kernel::X_ERROR_FUNCTION_FAILED);
 REX_EXPORT_STUB(__imp__XamUserGetCachedUserFlags);
 REX_EXPORT_STUB(__imp__XamUserGetDeviceId);
 REX_EXPORT_STUB(__imp__XamUserGetIndexFromXUID);

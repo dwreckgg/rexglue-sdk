@@ -103,6 +103,14 @@ class APU : public NonCopyable {
 
   bool IsPaused() const { return paused_.load(); }
 
+  /**
+   * Plays silence in place of every frame the clients submit from now on. The next frame of each
+   * client fades out, and every played frame still returns its credit.
+   */
+  void Silence();
+
+  bool IsSilenced() const { return silenced_.load(); }
+
   XMADecoder& GetXMADecoder() { return *xma_decoder_; }
 
   /**
@@ -128,6 +136,7 @@ class APU : public NonCopyable {
     u32 wrapped_callback_arg = 0;
     bool in_use = false;
     bool refused_logged = false;
+    bool faded = false;
   };
 
   void WorkerMain();
@@ -152,6 +161,7 @@ class APU : public NonCopyable {
   std::array<platform::WaitHandle*, kMaxClients + 1> wait_handles_{};
   std::mutex pause_mutex_;
   std::atomic<bool> paused_{false};
+  std::atomic<bool> silenced_{false};
   bool parked_ = false;
   platform::Fence pause_fence_;
   std::unique_ptr<platform::Event> resume_event_;

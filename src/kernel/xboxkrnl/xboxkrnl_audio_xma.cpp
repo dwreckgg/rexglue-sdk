@@ -24,7 +24,6 @@
 
 #include "kernel/apu.h"
 #include "kernel/xma/decoder.h"
-#include "kernel/xma/loop_data.h"
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
 
@@ -141,7 +140,7 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
   context.is_stereo = context_init->channel_count >= 1;
   context.sample_rate = context_init->sample_rate;
 
-  rex::kernel::ApplyXmaLoopData(context, context_init->loop_data);
+  context.SetLoopData(context_init->loop_data);
 
   context.Store(context_ptr);
 
@@ -150,9 +149,11 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
   return 0;
 }
 
-// The guest passes its 12-byte big-endian XMA_LOOP_DATA (not a full XMA_CONTEXT_DATA).
 u32 XMASetLoopData_entry(MappedVoid context_ptr, GuestPtrT<XMA_LOOP_DATA> loop_data) {
-  rex::kernel::StoreXmaLoopData(context_ptr, loop_data.GetHostPtr());
+  XMA_CONTEXT_DATA context(context_ptr);
+  context.SetLoopData(*loop_data);
+  context.Store(context_ptr);
+
   return 0;
 }
 
