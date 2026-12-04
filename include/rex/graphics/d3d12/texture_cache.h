@@ -168,7 +168,9 @@ class D3D12TextureCache final : public TextureCache {
                                      D3D12_SHADER_RESOURCE_VIEW_DESC& srv_desc_out,
                                      xenos::TextureFormat& format_out,
                                      uint32_t* width_unscaled_out = nullptr,
-                                     uint32_t* height_unscaled_out = nullptr);
+                                     uint32_t* height_unscaled_out = nullptr,
+                                     uint32_t* guest_base_address_out = nullptr,
+                                     uint32_t* guest_base_size_out = nullptr);
 
  protected:
   bool IsSignedVersionSeparateForFormat(TextureKey key) const override;

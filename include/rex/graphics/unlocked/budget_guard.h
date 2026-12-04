@@ -15,13 +15,14 @@ namespace rex::graphics::unlocked {
 
 struct BudgetConfig {
   double tick_ms = 1000.0 / 60.0;        // 16.6667 ms (60 Hz guest tick)
-  double margin_one_ms = 1.5;            // safety headroom for 1 extra pass (120 fps)
-  double margin_multi_ms = 2.0;          // safety headroom for 2+ extra passes (240 / unlocked)
+  double margin_one_ms = 0.8;            // safety headroom for 1 extra pass (120 fps; fits tight 4x scales)
+  double margin_multi_ms = 2.0;          // safety headroom for 2+ extra passes (180 / 240 / unlocked)
   double rise_alpha = 0.35;              // fast EWMA rise on load spikes
   double fall_alpha = 0.10;              // smooth EWMA fall on recovery
   double skip_decay = 0.99;              // gentle decay of pass estimate while skipped
-  double wait_bump_threshold_ms = 2.0;   // hold_wait above this triggers immediate cooldown + bump
-  uint32_t wait_cooldown_ticks = 4;      // ticks to skip immediately after a real hold_wait stall
+  double wait_bump_threshold_ms = 2.0;   // hold_wait above this triggers immediate cooldown or multi-pass step-down
+  uint32_t wait_cooldown_ticks = 4;      // ticks to skip immediately after a single-pass hold_wait stall
+  uint32_t multi_backoff_ticks = 60;     // ticks to cap multi-pass extra count after a multi-pass hold_wait
   uint32_t probe_interval = 60;          // re-probe once per 60 skipped ticks if real frame has room
 };
 
@@ -38,6 +39,9 @@ class BudgetGuard {
     replay_est_ms_ = 0.0;
     skipped_streak_ = 0;
     cooldown_ = 0;
+    last_extra_ = 1;
+    max_extra_cap_ = 3;
+    multi_backoff_ = 0;
   }
 
   void ObserveReal(double real_gpu_ms) {
@@ -51,25 +55,44 @@ class BudgetGuard {
     real_est_ms_ += a * (real_gpu_ms - real_est_ms_);
   }
 
+  // Record how many extra passes were just submitted (so a hold_wait on the next tick knows whether to step down
+  // multi-pass extra count rather than dropping all the way to 60 fps).
+  void NoteSubmittedExtra(uint32_t extra_count) {
+    last_extra_ = extra_count == 0 ? 1u : extra_count;
+    if (multi_backoff_ > 0) {
+      --multi_backoff_;
+      if (multi_backoff_ == 0) max_extra_cap_ = 3;
+    }
+  }
+
   // Observe a completed pass batch (`extra_count` >= 1 passes in one bracketed submission).
   // `pass_gpu_ms` is the total GPU time of that batch; `start_save_ms` is the tick's start save.
   void ObservePass(double pass_gpu_ms, double start_save_ms, uint32_t extra_count = 1) {
     if (!(pass_gpu_ms >= 0.0) || !std::isfinite(pass_gpu_ms)) return;
     if (!(start_save_ms >= 0.0) || !std::isfinite(start_save_ms)) start_save_ms = 0.0;
     const uint32_t count = extra_count == 0 ? 1u : extra_count;
-    // Normalize single-pass cost and marginal per-extra-pass cost.
-    const double per_pass = pass_gpu_ms / double(count);
-    const double single_est = count == 1 ? pass_gpu_ms : per_pass;
     if (!have_pass_) {
-      pass_est_ms_ = single_est;
-      replay_est_ms_ = per_pass;
+      const double per_pass = pass_gpu_ms / double(count);
+      pass_est_ms_ = count == 1 ? pass_gpu_ms : per_pass;
+      replay_est_ms_ = count == 1 ? pass_gpu_ms * 0.85 : per_pass;
       start_est_ms_ = start_save_ms;
       have_pass_ = true;
     } else {
-      const double ap = single_est > pass_est_ms_ ? cfg_.rise_alpha : cfg_.fall_alpha;
-      pass_est_ms_ += ap * (single_est - pass_est_ms_);
-      const double ar = per_pass > replay_est_ms_ ? cfg_.rise_alpha : cfg_.fall_alpha;
-      replay_est_ms_ += ar * (per_pass - replay_est_ms_);
+      if (count == 1) {
+        const double ap = pass_gpu_ms > pass_est_ms_ ? cfg_.rise_alpha : cfg_.fall_alpha;
+        pass_est_ms_ += ap * (pass_gpu_ms - pass_est_ms_);
+        // Keep marginal replay estimate grounded relative to single-pass cost if never measured multi-pass.
+        const double implied = pass_gpu_ms * 0.85;
+        const double ar = implied > replay_est_ms_ ? cfg_.rise_alpha : cfg_.fall_alpha;
+        replay_est_ms_ += ar * (implied - replay_est_ms_);
+      } else {
+        // Multi-pass batch: keep pass_est_ms_ intact (do not dilute it downward) and measure true marginal cost.
+        const double avg = pass_gpu_ms / double(count);
+        const double raw_marginal = (pass_gpu_ms - pass_est_ms_) / double(count - 1);
+        const double marginal = std::clamp(raw_marginal, avg * 0.70, avg);
+        const double ar = marginal > replay_est_ms_ ? cfg_.rise_alpha : cfg_.fall_alpha;
+        replay_est_ms_ += ar * (marginal - replay_est_ms_);
+      }
       const double as = start_save_ms > start_est_ms_ ? cfg_.rise_alpha : cfg_.fall_alpha;
       start_est_ms_ += as * (start_save_ms - start_est_ms_);
     }
@@ -80,6 +103,15 @@ class BudgetGuard {
   void NoteHoldWait(double wait_ms) {
     if (!(wait_ms >= cfg_.wait_bump_threshold_ms) || !std::isfinite(wait_ms)) return;
     ++hold_wait_bumps_;
+    if (last_extra_ > 1) {
+      // Multi-pass overran: step down max_extra_cap_ (e.g. 3->2 or 2->1) instead of dropping to 60 fps.
+      max_extra_cap_ = std::min(max_extra_cap_, last_extra_ - 1u);
+      multi_backoff_ = std::max(multi_backoff_, cfg_.multi_backoff_ticks);
+      if (have_pass_) {
+        replay_est_ms_ += wait_ms * 0.5;
+      }
+      return;
+    }
     cooldown_ = std::max(cooldown_, cfg_.wait_cooldown_ticks);
     // Reflect the overrun in pass_est_ms_ so we don't immediately re-enter a stall loop.
     if (have_pass_) {
@@ -99,13 +131,14 @@ class BudgetGuard {
 
     const double avail_one = cfg_.tick_ms - cfg_.margin_one_ms - real_est_ms_ - start_est_ms_;
     if (pass_est_ms_ <= avail_one) {
-      if (target_extra == 1) return 1;
+      const uint32_t capped_target = std::min(target_extra, max_extra_cap_);
+      if (capped_target <= 1) return 1;
       const double avail_multi = cfg_.tick_ms - cfg_.margin_multi_ms - real_est_ms_ - start_est_ms_;
       const double marginal = std::max(replay_est_ms_, 0.25);
       if (pass_est_ms_ > avail_multi) return 1;
       const double extra_after_first = std::floor((avail_multi - pass_est_ms_) / marginal);
       const uint32_t total = 1u + (extra_after_first > 0.0 ? uint32_t(extra_after_first) : 0u);
-      return std::min(target_extra, total);
+      return std::min(capped_target, total);
     }
 
     // Over budget: allow a periodic probe only if the real frame itself leaves plausible room.
@@ -140,6 +173,7 @@ class BudgetGuard {
   double pass_est_ms() const { return pass_est_ms_; }
   double start_est_ms() const { return start_est_ms_; }
   uint32_t cooldown() const { return cooldown_; }
+  uint32_t max_extra_cap() const { return max_extra_cap_; }
   uint32_t skipped_streak() const { return skipped_streak_; }
   uint64_t skips() const { return skips_; }
   uint64_t hold_wait_bumps() const { return hold_wait_bumps_; }
@@ -154,6 +188,9 @@ class BudgetGuard {
   double replay_est_ms_ = 0.0;
   uint32_t skipped_streak_ = 0;
   uint32_t cooldown_ = 0;
+  uint32_t last_extra_ = 1;
+  uint32_t max_extra_cap_ = 3;
+  uint32_t multi_backoff_ = 0;
   uint64_t skips_ = 0;
   uint64_t hold_wait_bumps_ = 0;
 };

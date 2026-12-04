@@ -352,6 +352,10 @@ class D3D12Presenter final : public Presenter {
   // references) and the paint one (for presenting it via the
   // paint_context_.guest_output_resource_paint_refs references taken from
   // guest_output_resources_).
+  // Unlocked frame rate (D8): preserves the latest real 60 Hz frame for CaptureGuestOutput without
+  // copying (swapped lazily into real_backup_resource_ only if a predicted refresh would reuse its slot).
+  std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>> real_backup_resource_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> last_real_guest_output_;
   D3D12SubmissionTracker guest_output_resource_refresher_submission_tracker_;
 
   // UI submission tracker with the submission index that can be given to UI

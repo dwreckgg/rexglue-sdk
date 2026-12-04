@@ -121,4 +121,12 @@ void SetShutdownWriter(ShutdownWriter writer);
 void NoteShutdownStarting();
 bool ShutdownRequested();
 
+// ---- UI/FPS telemetry (Task 8 Step 5; platform-neutral) ----
+// Total predicted pictures handed to the presenter since start (always 0 at rate 60).
+uint64_t PresentedCount();
+void AddPresentedCount(uint64_t delta);
+// Latched active rate: 60 (default/off), 120, 240, or 0 (unlocked).
+int32_t ActiveRate();
+void SetActiveRate(int32_t rate);
+
 }  // namespace rex::graphics::unlocked

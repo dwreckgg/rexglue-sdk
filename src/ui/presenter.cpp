@@ -566,6 +566,22 @@ bool Presenter::RefreshGuestOutput(
     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
     uint32_t display_aspect_ratio_y,
     std::function<bool(GuestOutputRefreshContext& context)> refresher) {
+  return RefreshGuestOutputInternal(frontbuffer_width, frontbuffer_height, display_aspect_ratio_x,
+                                    display_aspect_ratio_y, std::move(refresher), false);
+}
+
+bool Presenter::RefreshPredictedGuestOutput(
+    uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+    uint32_t display_aspect_ratio_y,
+    std::function<bool(GuestOutputRefreshContext& context)> refresher) {
+  return RefreshGuestOutputInternal(frontbuffer_width, frontbuffer_height, display_aspect_ratio_x,
+                                    display_aspect_ratio_y, std::move(refresher), true);
+}
+
+bool Presenter::RefreshGuestOutputInternal(
+    uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+    uint32_t display_aspect_ratio_y,
+    std::function<bool(GuestOutputRefreshContext& context)> refresher, bool is_predicted) {
   GuestOutputProperties& writable_properties =
       guest_output_properties_[guest_output_mailbox_writable_];
   writable_properties.frontbuffer_width = frontbuffer_width;
@@ -574,12 +590,19 @@ bool Presenter::RefreshGuestOutput(
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
   // Lag marks (rex/pace_stats.h): the swap packet's ordinal, set by the GPU thread that calls this from IssueSwap.
-  writable_properties.lag_swap_index = pace_stats::LagOn() ? pace_stats::LagGpuSwapIndex() : 0;
-  writable_properties.lag_gpu = pace_stats::LagOn() ? pace_stats::LagGpuLastSwap() : pace_stats::LagGpuSwap{};
+  // Predicted refreshes carry swap index 0 so lag traces still count one real present per swap.
+  writable_properties.lag_swap_index =
+      (!is_predicted && pace_stats::LagOn()) ? pace_stats::LagGpuSwapIndex() : 0;
+  writable_properties.lag_gpu =
+      (!is_predicted && pace_stats::LagOn()) ? pace_stats::LagGpuLastSwap() : pace_stats::LagGpuSwap{};
   bool is_active = writable_properties.IsActive();
   if (is_active) {
-    if (!RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
-                                frontbuffer_height, refresher, writable_properties.is_8bpc)) {
+    is_predicted_refresh_ = is_predicted;
+    const bool refreshed = RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
+                                                  frontbuffer_height, refresher,
+                                                  writable_properties.is_8bpc);
+    is_predicted_refresh_ = false;
+    if (!refreshed) {
       // If failed to refresh, don't send the currently writable image to the
       // mailbox as it may be in an undefined state. Don't disable the guest
       // output either though because the failure may be something transient.

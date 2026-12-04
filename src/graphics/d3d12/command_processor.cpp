@@ -1975,9 +1975,11 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   D3D12_SHADER_RESOURCE_VIEW_DESC swap_texture_srv_desc;
   xenos::TextureFormat frontbuffer_format;
   uint32_t frontbuffer_width_unscaled = 0, frontbuffer_height_unscaled = 0;
+  uint32_t swap_guest_address = 0, swap_guest_size = 0;
   ID3D12Resource* swap_texture_resource =
       texture_cache_->RequestSwapTexture(SwapTextureFetch(), swap_texture_srv_desc, frontbuffer_format,
-                                         &frontbuffer_width_unscaled, &frontbuffer_height_unscaled);
+                                         &frontbuffer_width_unscaled, &frontbuffer_height_unscaled,
+                                         &swap_guest_address, &swap_guest_size);
   if (!swap_texture_resource) {
     // Dump texture fetch constant 0 for debugging
     auto fetch = SwapTextureFetch();
@@ -2047,7 +2049,8 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   const bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
-       guest_output_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+       guest_output_height, swap_guest_address, swap_guest_size, display_width,
+       display_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         GpuZoneScope gpu_zone(*this, GpuZone::kSwap);  // TEMP DIAGNOSTIC
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
@@ -2200,7 +2203,7 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         PushTransitionBarrier(gamma_ramp_buffer_.Get(), gamma_ramp_buffer_state_,
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         gamma_ramp_buffer_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if (unlocked::Enabled()) unlocked::NoteSwapInputs({swap_texture_resource, swap_texture_srv_desc, guest_output_width, guest_output_height, use_fxaa, swap_post_effect == SwapPostEffect::kFxaaExtreme, use_pwl_gamma_ramp, gamma_ramp_buffer_.Get(), fxaa_source_texture_.Get(), guest_output_resource});  // unlocked
+        if (unlocked::Enabled()) unlocked::NoteSwapInputs({swap_texture_resource, swap_texture_srv_desc, guest_output_width, guest_output_height, use_fxaa, swap_post_effect == SwapPostEffect::kFxaaExtreme, use_pwl_gamma_ramp, gamma_ramp_buffer_.Get(), fxaa_source_texture_.Get(), guest_output_resource, swap_guest_address, swap_guest_size, display_width, display_height});  // unlocked
 
         deferred_command_list_.D3DSetComputeRootSignature(apply_gamma_root_signature_.Get());
         ApplyGammaConstants apply_gamma_constants;
@@ -2327,6 +2330,14 @@ void D3D12CommandProcessor::PrefetchFrameUploads() {
   if (shared_memory_ && shared_memory_->UploadPrefetchEnabled() && BeginSubmission(true)) {
     gpu_timing_prefetch_pages_ += shared_memory_->PrefetchFrameUploads();
   }
+}
+
+void D3D12CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
+  if (unlocked::HasPendingPresents()) {  // unlocked: Task 7 multi-slot high-res pacing
+    unlocked::WaitForRegisterWake(*this, register_wait_wake_event_->native_handle(), timeout);
+    return;
+  }
+  CommandProcessor::WaitForRegisterWake(timeout);
 }
 
 void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(uint32_t swap_ordinal) {

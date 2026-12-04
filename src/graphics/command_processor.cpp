@@ -827,6 +827,10 @@ void CommandProcessor::PrepareForWait() {
 
 void CommandProcessor::ReturnFromWait() {}
 
+void CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
+  rex::thread::Wait(register_wait_wake_event_.get(), false, timeout);
+}
+
 uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t write_index) {
   SCOPE_profile_cpu_f("gpu");
 
@@ -1486,8 +1490,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
           // Woken early by the guest vblank (WakeRegisterWaits): in DOA4 the
           // values these polls wait on are written by the vblank interrupt,
           // and a plain Sleep(1) wakes 0.5-3 ms after it.
-          rex::thread::Wait(register_wait_wake_event_.get(), false,
-                            std::chrono::milliseconds(wait / 0x100));
+          WaitForRegisterWake(std::chrono::milliseconds(wait / 0x100));
         }
         rex::thread::SyncMemory();
         ReturnFromWait();

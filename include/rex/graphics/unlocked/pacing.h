@@ -37,6 +37,33 @@ inline PaceAction AtCheck(int64_t now_qpc, int64_t real_refresh_qpc, bool pass_c
   return PaceAction::kLate;
 }
 
+// Multi-pass pacing for 120 / 180 / 240 / unlocked fps (1..kMaxExtraPasses predicted frames per 60 Hz tick).
+inline constexpr uint32_t kMaxExtraPasses = 3;
+
+// Target present QPC for pass `pass_idx` (0 .. extra_count - 1) of `extra_count` predicted passes.
+// extra_count=1 -> +8.333 ms (exact HalfTick); 2 -> +5.556, +11.111 ms; 3 -> +4.167, +8.333, +12.500 ms.
+inline int64_t SlotTarget(int64_t real_refresh_qpc, uint32_t pass_idx, uint32_t extra_count, PaceLimits limits) {
+  const uint32_t n = extra_count == 0 ? 1u : extra_count;
+  return real_refresh_qpc + (limits.qpc_per_second * int64_t(pass_idx + 1u)) / int64_t(60u * (n + 1u));
+}
+
+// Latest show QPC for pass `pass_idx` (halfway to the next slot; never collides with the next pass or next 60 Hz tick).
+// extra_count=1 -> +12.500 ms (exact LatestShow); 2 -> +8.333, +13.889 ms; 3 -> +6.250, +10.417, +14.583 ms.
+inline int64_t SlotLatest(int64_t real_refresh_qpc, uint32_t pass_idx, uint32_t extra_count, PaceLimits limits) {
+  const uint32_t n = extra_count == 0 ? 1u : extra_count;
+  return real_refresh_qpc + (limits.qpc_per_second * int64_t(2u * pass_idx + 3u)) / int64_t(120u * (n + 1u));
+}
+
+inline PaceAction AtCheckSlot(int64_t now_qpc, int64_t real_refresh_qpc, uint32_t pass_idx, uint32_t extra_count,
+                              bool pass_complete, bool vblank_woke, PaceLimits limits) {
+  if (vblank_woke) return PaceAction::kDrop;
+  if (now_qpc < SlotTarget(real_refresh_qpc, pass_idx, extra_count, limits)) return PaceAction::kWait;
+  if (now_qpc <= SlotLatest(real_refresh_qpc, pass_idx, extra_count, limits)) {
+    return pass_complete ? PaceAction::kPresent : PaceAction::kWait;
+  }
+  return PaceAction::kLate;
+}
+
 // The window holds the last `window` ticks in which a pass was made; a tick with no pass does not enter it. When
 // `limit` or more of them are late or dropped it trips at that call of Note. Allowed() is then false for the next
 // `hold` calls of Note, made or not (every tick counts; those calls add nothing to the window), and true again

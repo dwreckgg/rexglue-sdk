@@ -24,6 +24,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/unlocked/budget_guard.h>
 #include <rex/graphics/unlocked/const_copies.h>
+#include <rex/graphics/unlocked/pacing.h>
 #include <rex/graphics/unlocked/pairing.h>
 #include <rex/graphics/unlocked/pass_rules.h>
 #include <rex/graphics/unlocked/predict_math.h>
@@ -377,11 +378,16 @@ struct PassObjects {
   std::vector<ComPtr<ID3D12GraphicsCommandList>> lists;
   std::vector<ComPtr<ID3D12GraphicsCommandList1>> lists1;  // Batch 4: cached QI per pass list (zero per-tick QI)
   ComPtr<ID3D12GraphicsCommandList> start_list;
-  ComPtr<ID3D12DescriptorHeap> heap;  // shader-visible CBV/SRV/UAV: the swap pass's own descriptors (Q5)
+  ComPtr<ID3D12DescriptorHeap> heap;  // shader-visible CBV/SRV/UAV: swap pass descriptors (kHeapSize * kMaxExtraPasses)
   UINT heap_increment = 0;
-  ComPtr<ID3D12Resource> image;  // the unit's image: R10G10B10A2_UNORM at the guest output's size, rests in UAV
+  ComPtr<ID3D12Resource> images[neutral::kMaxExtraPasses];  // R10G10B10A2_UNORM per predicted slot, rests in UAV
   uint32_t image_width = 0;
   uint32_t image_height = 0;
+  // Task 7: per-slot copy allocators/lists for CopyResource into D3D12Presenter mailbox + high-res waitable timer.
+  ComPtr<ID3D12CommandAllocator> present_allocators[neutral::kMaxExtraPasses];
+  ComPtr<ID3D12GraphicsCommandList> present_lists[neutral::kMaxExtraPasses];
+  uint64_t present_fences[neutral::kMaxExtraPasses] = {};
+  HANDLE wait_timer = nullptr;
   UnitBuffer save_resolve, start_resolve, save_texture, start_texture, save_edram, readback;
   UnitBuffer save_scaled, start_scaled, save_downscale;  // Task 5b: the scaled class (i) and (ii)
   std::vector<RtCopy> rt_copies;
@@ -520,6 +526,25 @@ struct UnitState {
   TexFpEntry tex_fp_cache[kTexFpCacheSize];
   PredCounts pred;
   bool noprev_logged = false;
+  bool nocam_logged = false;
+  bool cut_logged = false;
+  // Task 7: multi-slot pacing & presenter state (GPU command thread only).
+  int64_t last_real_refresh_qpc = 0;
+  struct PendingPresents {
+    bool active = false;
+    uint32_t swap = 0;
+    uint32_t count = 0;
+    uint32_t next_idx = 0;
+    int64_t ref_qpc = 0;
+    uint64_t fences[neutral::kMaxExtraPasses] = {};
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t aspect_x = 16;
+    uint32_t aspect_y = 9;
+    ui::Presenter* presenter = nullptr;
+  } pending;
+  uint64_t current_gap = 0;
+  bool last_tick_presented_any = false;
   // B3c: this tick's csv cells from (5b) (m4: empty when pairing did not run).
   struct TickPred {
     bool ran = false;
@@ -1108,18 +1133,18 @@ struct CpAccess {
   // with the unit's own descriptors (heap slots 0-2 apply-gamma, 3-4 FXAA). The frontbuffer, the gamma ramp and the
   // FXAA source are in NON_PIXEL_SHADER_RESOURCE here; the image is in UNORDERED_ACCESS and stays there.
   static void RecordSwapPass(D3D12CommandProcessor& cp, ID3D12GraphicsCommandList* l, const SwapInputs& in,
-                             ID3D12DescriptorHeap* heap, UINT increment, ID3D12Resource* image) {
+                             ID3D12DescriptorHeap* heap, UINT increment, UINT slot_base, ID3D12Resource* image) {
     ID3D12Device* device = Device(cp);
     const D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = heap->GetCPUDescriptorHandleForHeapStart();
     const D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = heap->GetGPUDescriptorHandleForHeapStart();
     auto cpu = [&](UINT i) {
       D3D12_CPU_DESCRIPTOR_HANDLE h = cpu0;
-      h.ptr += SIZE_T(i) * increment;
+      h.ptr += SIZE_T(slot_base + i) * increment;
       return h;
     };
     auto gpu = [&](UINT i) {
       D3D12_GPU_DESCRIPTOR_HANDLE h = gpu0;
-      h.ptr += UINT64(i) * increment;
+      h.ptr += UINT64(slot_base + i) * increment;
       return h;
     };
     const bool use_fxaa = in.use_fxaa && in.fxaa_source;
@@ -1823,7 +1848,7 @@ bool EnsureObjects(ID3D12Device* device) {
   o.start_list->Close();
   D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
   heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-  heap_desc.NumDescriptors = kHeapSize;
+  heap_desc.NumDescriptors = kHeapSize * neutral::kMaxExtraPasses;
   heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
   dev::CountAlloc();
   if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&o.heap)))) return false;
@@ -1886,14 +1911,15 @@ bool EnsureBuffer(UnitBuffer& b, uint64_t bytes, D3D12_HEAP_TYPE type, D3D12_RES
   return true;
 }
 
-// The unit's image at the guest output's size, recreated on a size change (the old one is released here: the last pass
-// that wrote it is complete, see PassObjects; brief rev 2 m9).
-bool EnsureImage(uint32_t width, uint32_t height) {
+// The unit's images (1..count) at the guest output's size, recreated on a size change (the old ones are released here:
+// the last pass that wrote them is complete, see PassObjects; brief rev 2 m9).
+bool EnsureImages(uint32_t width, uint32_t height, uint32_t count) {
   PassObjects& o = St().obj;
-  if (o.image && o.image_width == width && o.image_height == height) return true;
-  o.image.Reset();
-  o.image_width = o.image_height = 0;
-  if (!width || !height) return false;
+  if (!width || !height || count == 0 || count > neutral::kMaxExtraPasses) return false;
+  if (o.image_width != width || o.image_height != height) {
+    for (uint32_t i = 0; i < neutral::kMaxExtraPasses; ++i) o.images[i].Reset();
+    o.image_width = o.image_height = 0;
+  }
   D3D12_HEAP_PROPERTIES heap = {};
   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
   D3D12_RESOURCE_DESC desc = {};
@@ -1906,16 +1932,53 @@ bool EnsureImage(uint32_t width, uint32_t height) {
   desc.SampleDesc.Count = 1;
   desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-  dev::CountAlloc();
-  if (FAILED(o.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                               IID_PPV_ARGS(&o.image)))) {
-    o.image.Reset();
-    return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (o.images[i]) continue;
+    dev::CountAlloc();
+    if (FAILED(o.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                 IID_PPV_ARGS(&o.images[i])))) {
+      o.images[i].Reset();
+      return false;
+    }
   }
   o.image_width = width;
   o.image_height = height;
   return true;
+}
+
+// Task 7: lazy per-slot present copy allocator/list (CopyResource from o.images[slot] into presenter mailbox).
+bool EnsurePresentSlot(uint32_t slot) {
+  PassObjects& o = St().obj;
+  if (slot >= neutral::kMaxExtraPasses || !o.device) return false;
+  if (!o.present_allocators[slot]) {
+    dev::CountAlloc();
+    if (FAILED(o.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                IID_PPV_ARGS(&o.present_allocators[slot])))) {
+      return false;
+    }
+  }
+  if (!o.present_lists[slot]) {
+    dev::CountAlloc();
+    if (FAILED(o.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, o.present_allocators[slot].Get(),
+                                           nullptr, IID_PPV_ARGS(&o.present_lists[slot])))) {
+      return false;
+    }
+    o.present_lists[slot]->Close();
+  }
+  return true;
+}
+
+HANDLE EnsureWaitTimer() {
+  PassObjects& o = St().obj;
+  if (o.wait_timer) return o.wait_timer;
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+  o.wait_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+  if (!o.wait_timer) {
+    o.wait_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+  }
+  return o.wait_timer;
 }
 
 // AtExit only (M2): one wait on the unit's fence for the last value it signalled (the exit wait), then every object
@@ -1959,6 +2022,11 @@ bool ReleaseObjects() {
   s.pass_fence_object = nullptr;
   s.hold.pass_hold = false;  // the exit wait reached the pass: the hold goes without a release (as before A-M1)
   s.pass_fence = 0;
+  s.pending.active = false;
+  if (o.wait_timer) {
+    CloseHandle(o.wait_timer);
+    o.wait_timer = nullptr;
+  }
   o = PassObjects();
   return true;
 }
@@ -2143,6 +2211,15 @@ bool IsSwapOnlyTexture(ID3D12Resource* res, const StateRec* rec, const SwapInput
   if (!res || res != in.swap_texture || !rec) return false;
   constexpr D3D12_RESOURCE_STATES kPsr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
   return (rec->start & kPsr) == 0 && (rec->end & kPsr) == 0;
+}
+
+// Batch 4+: dual of IsSwapOnlyTexture for the scaled resolve buffer. When the swap frontbuffer texture is never
+// bound as PIXEL_SHADER_RESOURCE (only consumed by ApplyGamma/FXAA right after Resolve), its backing scaled resolve
+// ranges inside [swap_guest_address, swap_guest_address + swap_guest_size) are overwritten before swap and never
+// sampled as shader textures — eliding them cuts ~287 MiB/tick at 4x (~162 MiB at 3x, ~72 MiB at 2x).
+bool IsSwapOnlyScaledRange(const neutral::GuestRange& r, const KeptTick& t, const SwapInputs& in) {
+  if (!neutral::RangeInsideSpan(r.address, r.length, in.swap_guest_address, in.swap_guest_size)) return false;
+  return IsSwapOnlyTexture(in.swap_texture, FindRec(t, in.swap_texture, 0), in);
 }
 
 // A placed-footprint copy between a texture subresource and a unit buffer (the spike's TexCopy, mx@9d961717:3901).
@@ -2628,7 +2705,11 @@ void CarryTick(KeptTick& t, uint32_t swap) {
   s.carry_ranges[slot].assign(t.ranges.begin(), t.ranges.end());
   Grew(s.carry_ranges[slot], rcap);
   const size_t scap = s.carry_scaled[slot].capacity();  // Task 5b: the scaled class, same slot and swap number
-  s.carry_scaled[slot].assign(t.scaled_ranges.begin(), t.scaled_ranges.end());
+  s.carry_scaled[slot].clear();
+  for (const neutral::GuestRange& r : t.scaled_ranges) {
+    if (IsSwapOnlyScaledRange(r, t, s.swap_in)) continue;
+    s.carry_scaled[slot].push_back(r);
+  }
   Grew(s.carry_scaled[slot], scap);
   s.carry_ranges_swap[slot] = swap;
   // Fix round 1 (I1): two slots, as the ranges. The other slot holds tick N-1's destinations (this is N): their state
@@ -2839,7 +2920,8 @@ void TakeStartSave(D3D12CommandProcessor& cp, uint32_t swap) {
 // Batch 4: Records 1..extra_count bracketed predicted passes of the closing tick `swap` (save once, replay each
 // predicted frame with rewind between passes, restore once), executes them back to back and signals the unit's fence
 // once; never waits (except on shot swaps).
-neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_count, char* text, size_t text_size) {
+neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_count,
+                              uint64_t out_fences[neutral::kMaxExtraPasses], char* text, size_t text_size) {
   using neutral::PassBlock;
   UnitState& s = St();
   KeptTick& t = s.tick;
@@ -2847,6 +2929,8 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   PassObjects& o = s.obj;
   D3D12CommandProcessor& cp = *ctx.cp;
   if (extra_count == 0) extra_count = 1;
+  if (extra_count > neutral::kMaxExtraPasses) extra_count = neutral::kMaxExtraPasses;
+  for (uint32_t i = 0; i < neutral::kMaxExtraPasses; ++i) out_fences[i] = 0;
   auto block = [&](PassBlock b, const char* what) {
     UnitDisarm(GpuPart::kPass);  // B3d (M1): a stand-down after the begin stamp frees its pair (no-op before it)
     std::snprintf(text, text_size, "%s", what);
@@ -2994,7 +3078,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
     const bool partial_band =
         rt.have_band && rt.owned_top < rt.owned_bottom && (rt.owned_bottom - rt.owned_top) < rt.height;
     const bool depth_band_worthwhile =
-        partial_band && (use_stencil_ref || (rt.owned_bottom - rt.owned_top) * 2u <= rt.height);
+        rt.have_band && neutral::DepthBandWorthwhile(rt.owned_top, rt.owned_bottom, rt.height, use_stencil_ref);
     if (!rt.is_depth && rt.sample_count <= 1 && partial_band) {
       w.sub_box = true;
       w.box_w = rt.width;
@@ -3078,7 +3162,11 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   const uint32_t area = scale_x * scale_y;
   const bool scaled_pass = area > 1;  // V97 O4: every barrier pair and downscale copy below is recorded only then
   const size_t scaled_in_cap = sc.scaled_in.capacity();
-  sc.scaled_in.assign(t.scaled_ranges.begin(), t.scaled_ranges.end());
+  sc.scaled_in.clear();
+  for (const neutral::GuestRange& r : t.scaled_ranges) {
+    if (IsSwapOnlyScaledRange(r, t, in)) continue;
+    sc.scaled_in.push_back(r);
+  }
   Grew(sc.scaled_in, scaled_in_cap);
   const size_t scaled_cap = sc.scaled.capacity();
   const uint64_t scaled_bytes = neutral::MergeRanges(sc.scaled_in, sc.scaled) * area;
@@ -3159,6 +3247,14 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   if (neutral::PassReuseBlocked(o.marks, o.fence->GetCompletedValue())) {
     return block(PassBlock::kObjects, "no pass: previous pass in flight");
   }
+  // Ensure any deferred present CopyResource reading o.images[i] from the previous tick finished before overwriting.
+  for (uint32_t i = 0; i < extra_count; ++i) {
+    if (o.present_fences[i] > 0 && !PassComplete(o.present_fences[i])) {
+      if (!WaitPass(o.present_fences[i])) {
+        return block(PassBlock::kObjects, "no pass: present copy in flight");
+      }
+    }
+  }
   D3D12_RESOURCE_STATES edram_tracked = D3D12_RESOURCE_STATE_COMMON;
   // Batch 4: on Path::kHostRenderTargets (RTV), edram_buffer_ is transient scratch only (dumped immediately before
   // Resolve, never persistent across frames); only save/restore it on the ROV (kPixelShaderInterlock) path.
@@ -3185,7 +3281,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   if (!downscale_bytes) downscale = nullptr;
   D3D12_RESOURCE_STATES downscale_start = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, downscale_end = downscale_start;
   if (downscale) WholeStates(t, downscale, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, downscale_start, downscale_end);
-  if (!EnsureImage(in.width, in.height) ||
+  if (!EnsureImages(in.width, in.height, extra_count) ||
       !EnsureBuffer(o.save_resolve, range_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON) ||
       !EnsureBuffer(o.save_texture, tex_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON) ||
       (edram && !EnsureBuffer(o.save_edram, edram_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)) ||
@@ -3209,7 +3305,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   const bool shot = Dev() && neutral::ShotSwap(sw.shots, sw.shot_count, swap);
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT shot_footprint = {};
   if (shot) {
-    const D3D12_RESOURCE_DESC image_desc = o.image->GetDesc();
+    const D3D12_RESOURCE_DESC image_desc = o.images[0]->GetDesc();
     UINT rows = 0;
     UINT64 row_bytes = 0, total = 0;
     device->GetCopyableFootprints(&image_desc, 0, 1, 0, &shot_footprint, &rows, &row_bytes, &total);
@@ -3416,13 +3512,15 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   }
   if (need_alias) AliasPair(pre);
   if (FAILED(pre->Close())) return block(PassBlock::kObjects, "no pass: list close");
-  // Bracketed replay loop for pass_idx = 0 .. extra_count - 1 (saves once, restores once!).
+  // Bracketed replay loop for pass_idx = 0 .. extra_count - 1 (saves once, restores once, signals per pass for 240 fps pacing!).
   uint32_t draw = 0;
   uint32_t replay_drops = 0;  // copies left out by the replay-time union only
   auto resolve = [&](void* handle) { return cp.GetD3D12PipelineByHandle(handle); };
   constexpr D3D12_RESOURCE_STATES kNpsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   ID3D12Resource* inputs[3] = {in.swap_texture, in.gamma_ramp, in.use_fxaa ? in.fxaa_source : nullptr};
   auto is_input = [&](const ID3D12Resource* r) { return r && (r == inputs[0] || r == inputs[1] || r == inputs[2]); };
+  const bool multi_scaled_bufs = sc.scaled_bufs.size() > 1;
+  uint32_t batch_end[neutral::kMaxExtraPasses] = {};
   ID3D12GraphicsCommandList* post = nullptr;
   for (uint32_t pass_idx = 0; pass_idx < extra_count; ++pass_idx) {
     if (pass_idx > 0) {
@@ -3431,9 +3529,9 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
       if (!mid || FAILED(mid->Reset(o.allocator.Get(), nullptr))) return block(PassBlock::kObjects, "no pass: list");
       for (const StateRec& r : t.states) PushTransition(sc.to, r.resource, r.subresource, r.end, r.start);
       FlushBarriers(mid, sc.to);
-      if (need_alias) AliasPair(mid);
+      if (need_alias && multi_scaled_bufs) AliasPair(mid);
       record_rewind(mid);
-      if (need_alias) AliasPair(mid);
+      if (need_alias && multi_scaled_bufs) AliasPair(mid);
       if (FAILED(mid->Close())) return block(PassBlock::kObjects, "no pass: list close");
     }
     s.last_cbv_valid = false;
@@ -3469,26 +3567,28 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
       PushTransition(sc.to, r, kAll, at_mark, kNpsr);
     }
     FlushBarriers(swap_l, sc.to);
-    CpAccess::RecordSwapPass(cp, swap_l, in, o.heap.Get(), o.heap_increment, o.image.Get());
+    CpAccess::RecordSwapPass(cp, swap_l, in, o.heap.Get(), o.heap_increment, pass_idx * kHeapSize,
+                             o.images[pass_idx].Get());
     if (shot && pass_idx == 0) {
-      PushTransition(sc.to, o.image.Get(), kAll, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrc);
+      PushTransition(sc.to, o.images[0].Get(), kAll, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrc);
       FlushBarriers(swap_l, sc.to);
       D3D12_TEXTURE_COPY_LOCATION dst = {};
       dst.pResource = o.readback.resource.Get();
       dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
       dst.PlacedFootprint = shot_footprint;
       D3D12_TEXTURE_COPY_LOCATION src = {};
-      src.pResource = o.image.Get();
+      src.pResource = o.images[0].Get();
       src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
       src.SubresourceIndex = 0;
       swap_l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-      PushTransition(sc.to, o.image.Get(), kAll, kSrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      PushTransition(sc.to, o.images[0].Get(), kAll, kSrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       FlushBarriers(swap_l, sc.to);
     }
     for (const TailItem& x : sc.tail) {
       PushTransition(sc.to, x.resource, x.sub, is_input(x.resource) ? kNpsr : x.at_mark, x.end);
     }
     FlushBarriers(swap_l, sc.to);
+    batch_end[pass_idx] = list_cursor;
     if (pass_idx + 1 < extra_count) {
       if (FAILED(swap_l->Close())) return block(PassBlock::kObjects, "no pass: list close");
     } else {
@@ -3597,16 +3697,27 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   if (need_alias) AliasPair(post);
   UnitEnd(post, GpuPart::kPass);  // B3d: end stamp and resolve, the last commands of post before its Close
   if (FAILED(post->Close())) return block(PassBlock::kObjects, "no pass: list close");
-  // Back to back, one signal, no wait.
+  // Submit each pass's batch with its own fence signal so pass 0 can present at 4.17 ms while pass 1/2 render (240 fps).
+  // For extra_count == 1 (120 fps), this executes all lists in one ExecuteCommandLists + one Signal (identical overhead).
   ID3D12CommandList* lists[64];
   const uint32_t count = list_cursor;
   if (count > 64) return block(PassBlock::kObjects, "no pass: too many lists");
   for (uint32_t i = 0; i < count; ++i) lists[i] = o.lists[i].Get();
-  queue->ExecuteCommandLists(count, lists);
-  const uint64_t pass_value = o.marks.Signal(true);
-  queue->Signal(o.fence.Get(), pass_value);
+  uint32_t batch_begin = 0;
+  uint64_t final_pass_value = 0;
+  for (uint32_t pass_idx = 0; pass_idx < extra_count; ++pass_idx) {
+    const uint32_t end = batch_end[pass_idx];
+    const uint32_t n_lists = end - batch_begin;
+    queue->ExecuteCommandLists(n_lists, &lists[batch_begin]);
+    const uint64_t val = o.marks.Signal(true);
+    queue->Signal(o.fence.Get(), val);
+    out_fences[pass_idx] = val;
+    final_pass_value = val;
+    batch_begin = end;
+  }
   s.pass_extra_ring[swap & 15u] = extra_count;
-  UnitSubmitted(GpuPart::kPass, pass_value);  // B3d (M1): submitted with the value its Signal used
+  s.guard.NoteSubmittedExtra(extra_count);
+  UnitSubmitted(GpuPart::kPass, final_pass_value);  // B3d (M1): submitted with the final restore fence value
   if (Dev() && replay_drops) dev::Log("swap %u replay-time readback drops %u", swap, replay_drops);
   if (shot) {
     const int64_t shot_start = neutral::StampNow();
@@ -3737,17 +3848,44 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
     tp.have_camera = true;
     tp.camera_step = neutral::CameraStep(cn.cam, cp1.cam);
   }
+  // Task 6: camera-cut rule (Stage 0 motion <= 0.5, cuts >= 8.0; geometric mean ~2-3). Hold real pose on cuts/no-camera.
+  constexpr float kCameraCutThreshold = 3.0f;
+  constexpr float kDrawStepThreshold = 1.0f;
+  if (!tp.have_camera) {
+    return PredictBlock(swap, StandDown::kNoCamera, "no pass: no camera", s.nocam_logged);
+  }
+  if (neutral::IsCut(tp.camera_step, kCameraCutThreshold)) {
+    return PredictBlock(swap, StandDown::kCut, "no pass: camera cut", s.cut_logged);
+  }
   if (have_pp) {
     tp.have_reversing = true;
     tp.reversing = neutral::CountReversing(vn, vp, s.views[2], partner, s.partners[prev_parity]);
   }
   // Predicted rows for pass 0 (at t0); extra passes (240/unlocked) compute their own t_p directly into ring_stage.
   const float t0 = extra_count == 1 ? single_t : (1.0f / float(extra_count + 1));
-  const bool need_draw_steps = Dev();
+  const double damp = Latch().damp;
+  const bool use_damp = damp < 1.0 && have_pp;
+  const std::vector<uint32_t>& prev_partner = s.partners[prev_parity];
+  auto group_damp_for = [&](size_t i, uint32_t j, double out_gd[3]) {
+    out_gd[0] = out_gd[1] = out_gd[2] = 1.0;
+    if (!use_damp || j >= prev_partner.size()) return;
+    const uint32_t k = prev_partner[j];
+    if (k == neutral::kNoPartner || k >= cp2.draws.size()) return;
+    const DrawCap& c = cn.draws[i];
+    const DrawCap& pc = cp1.draws[j];
+    const DrawCap& ppc = cp2.draws[k];
+    for (uint32_t g = 0; g < 3; ++g) {
+      const uint32_t whole = ((uint32_t(c.used) >> (4 * g)) & 0xFu) & ((uint32_t(pc.used) >> (4 * g)) & 0xFu) &
+                             ((uint32_t(ppc.used) >> (4 * g)) & 0xFu);
+      if (whole == 0xFu) {
+        out_gd[g] = neutral::DampFor(&c.regs[g * 16], &pc.regs[g * 16], &ppc.regs[g * 16], 16, damp);
+      }
+    }
+  };
   const size_t n = vn.size();
   const size_t bits_cap = s.pred_bits.capacity(), steps_cap = s.draw_steps.capacity(), cd_cap = s.copy_draws.capacity();
   s.pred_bits.resize(n * 48);
-  if (need_draw_steps) s.draw_steps.assign(n, 0.0f);
+  if (Dev()) s.draw_steps.assign(n, 0.0f);
   s.copy_draws.clear();
   for (size_t i = 0; i < n; ++i) {
     const DrawNote& dn = tk.draws[i];
@@ -3757,22 +3895,28 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
       const uint32_t j = partner[i];
       const DrawCap& pc = cp1.draws[j];
       ++tp.paired;
-      if (need_draw_steps) {
-        const float step = neutral::DrawStep(vn[i], vp[j]);
+      const float step = neutral::DrawStep(vn[i], vp[j]);
+      if (Dev()) {
         s.draw_steps[i] = step;
         if (!tp.have_max_step || step > tp.max_draw_step) tp.max_draw_step = step;
         tp.have_max_step = true;
       }
+      // Task 6: crossed-pair / teleporting draw guard — hold tick N's constants when DrawStep exceeds threshold.
       uint16_t rows = 0;
-      for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
-        if ((c.used & pc.used & (1u << r)) && c.packed[r] != UINT32_MAX) rows |= uint16_t(1u << r);
+      if (step <= kDrawStepThreshold) {
+        for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
+          if ((c.used & pc.used & (1u << r)) && c.packed[r] != UINT32_MAX) rows |= uint16_t(1u << r);
+        }
       }
       if (rows) {
+        double gd[3];
+        group_damp_for(i, j, gd);
         uint32_t* out = &s.pred_bits[i * 48];
         for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
           if (!(rows & (1u << r))) continue;
+          const float tr = t0 * float(gd[r >> 2]);
           for (uint32_t k = 0; k < 4; ++k) {
-            out[r * 4 + k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), t0);
+            out[r * 4 + k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), tr);
           }
         }
         cd.rows = rows;
@@ -3782,7 +3926,7 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
     s.copy_draws.push_back(cd);
   }
   Grew(s.pred_bits, bits_cap);
-  if (need_draw_steps) Grew(s.draw_steps, steps_cap);
+  if (Dev()) Grew(s.draw_steps, steps_cap);
   Grew(s.copy_draws, cd_cap);
   // One private copy per bound address, the first paired draw with rows defines it (const_copies.h PlanCopies).
   neutral::CopyCounts counts;
@@ -3835,12 +3979,16 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
             std::memcpy(block_out + size_t(c.packed[r]) * 16, cd.pred + r * 4, 16);
           }
         } else {
-          const DrawCap& pc = cp1.draws[partner[def.draw]];
+          const uint32_t j = partner[def.draw];
+          const DrawCap& pc = cp1.draws[j];
+          double gd[3];
+          group_damp_for(def.draw, j, gd);
           for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
             if (!(cd.rows & (1u << r))) continue;
+            const float tr = t_p * float(gd[r >> 2]);
             uint32_t row_bits[4];
             for (uint32_t k = 0; k < 4; ++k) {
-              row_bits[k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), t_p);
+              row_bits[k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), tr);
             }
             std::memcpy(block_out + size_t(c.packed[r]) * 16, row_bits, 16);
           }
@@ -3886,13 +4034,114 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
   return StandDown::kNone;
 }
 
+bool DryMode() { return Latch().sw.set_dry && Latch().sw.dry; }
+
+// Drop any unpresented pending passes from an earlier tick (e.g., if no WAIT_REG_MEM sleep ran).
+void ClearPendingPresents() {
+  UnitState& s = St();
+  if (s.pending.active && s.pending.next_idx < s.pending.count) {
+    s.counts.dropped += uint64_t(s.pending.count - s.pending.next_idx);
+  }
+  s.pending.active = false;
+  s.pending.count = 0;
+  s.pending.next_idx = 0;
+}
+
+// Task 7: copy o.images[pass_idx] into the presenter's writable mailbox slot via RefreshPredictedGuestOutput.
+bool PresentPredicted(D3D12CommandProcessor& cp, uint32_t pass_idx) {
+  UnitState& s = St();
+  PassObjects& o = s.obj;
+  if (pass_idx >= neutral::kMaxExtraPasses || !o.images[pass_idx] || !s.pending.presenter) return false;
+  if (!EnsurePresentSlot(pass_idx)) return false;
+  ID3D12CommandQueue* queue = CpAccess::Queue(cp);
+  if (!queue) return false;
+  ID3D12Resource* src_image = o.images[pass_idx].Get();
+  ID3D12CommandAllocator* alloc = o.present_allocators[pass_idx].Get();
+  ID3D12GraphicsCommandList* list = o.present_lists[pass_idx].Get();
+  const bool ok = s.pending.presenter->RefreshPredictedGuestOutput(
+      s.pending.width, s.pending.height, s.pending.aspect_x, s.pending.aspect_y,
+      [&](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+        ID3D12Resource* dst =
+            static_cast<ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context).resource_uav_capable();
+        if (!dst) return false;
+        if (o.present_fences[pass_idx] > 0 && !PassComplete(o.present_fences[pass_idx])) {
+          if (!WaitPass(o.present_fences[pass_idx])) return false;
+        }
+        if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc, nullptr))) return false;
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[0].Transition.pResource = src_image;
+        b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[1].Transition.pResource = dst;
+        b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b[1].Transition.StateBefore = ui::d3d12::D3D12Presenter::kGuestOutputInternalState;
+        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        list->ResourceBarrier(2, b);
+        list->CopyResource(dst, src_image);
+        std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
+        std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
+        list->ResourceBarrier(2, b);
+        if (FAILED(list->Close())) return false;
+        ID3D12CommandList* cmd[1] = {list};
+        queue->ExecuteCommandLists(1, cmd);
+        // Track per-slot copy fence separately so it never delays StartTick's scene-restore fence.
+        const uint64_t val = o.marks.Signal(false);
+        queue->Signal(o.fence.Get(), val);
+        o.present_fences[pass_idx] = val;
+        return true;
+      });
+  return ok;
+}
+
+// Non-blocking drain of any pending predicted slots whose target display time has arrived and whose GPU fence is done.
+// Called during Tick N+1's submission so late slots (e.g. 240 fps slot 2 at 12.50 ms, after guest vblank at ~11.6 ms
+// but 4.17 ms before Real Frame N+1's IssueSwap) present cleanly at exact cadence with zero vblank delay.
+void DrainDuePresents(D3D12CommandProcessor& cp) {
+  UnitState& s = St();
+  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished) return;
+  const neutral::PaceLimits limits{neutral::StampFrequency()};
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+    const uint32_t idx = s.pending.next_idx;
+    const int64_t now = neutral::StampNow();
+    // Fast path: avoid GetCompletedValue() COM call until this slot's target display time arrives.
+    if (now < neutral::SlotTarget(s.pending.ref_qpc, idx, s.pending.count, limits)) break;
+    const bool ready = PassComplete(s.pending.fences[idx]);
+    const neutral::PaceAction act =
+        neutral::AtCheckSlot(now, s.pending.ref_qpc, idx, s.pending.count, ready, false, limits);
+    if (act == neutral::PaceAction::kPresent) {
+      if (PresentPredicted(cp, idx)) {
+        ++s.counts.presented;
+        neutral::AddPresentedCount(1);
+        s.last_tick_presented_any = true;
+      }
+      ++s.pending.next_idx;
+      continue;
+    }
+    if (act == neutral::PaceAction::kLate) {
+      ++s.counts.late;
+      ++s.pending.next_idx;
+      continue;
+    }
+    break;
+  }
+  if (s.pending.next_idx >= s.pending.count) s.pending.active = false;
+}
+
 // The pass for the closing tick `swap` (scene gate true): adaptive budget guard, stand-downs, prediction, then pass.
 StandDown Pass(const Context& ctx, uint32_t swap, float t) {
   UnitState& s = St();
+  ClearPendingPresents();
   s.copy_map.clear();  // no copy is bound unless (5b) ran for this pass
   s.copy_cmds.clear();
   s.ring_stage.clear();
   s.tick_pred = UnitState::TickPred{};
+  // Task 7 (D13): present_vsync defers presentation to the UI thread and waits for display refresh; stand down cleanly.
+  if (!DryMode() && ctx.presenter && ctx.presenter->WantsUIThreadPresentation()) {
+    return StandDown::kPresentVsync;
+  }
   uint32_t scale_x = 1, scale_y = 1;
   CpAccess::Scale(*ctx.cp, scale_x, scale_y);
   if (!neutral::ScaleOffered(scale_x, scale_y)) {
@@ -3923,10 +4172,24 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
     return pb;
   }
   char text[192];
-  const neutral::PassBlock rb = RecordPass(ctx, swap, extra, text, sizeof(text));
+  uint64_t pass_fences[neutral::kMaxExtraPasses] = {};
+  const neutral::PassBlock rb = RecordPass(ctx, swap, extra, pass_fences, text, sizeof(text));
   if (rb != neutral::PassBlock::kNone) {
     LogBlock(rb, swap, text);
     return neutral::StandDownFor(rb);
+  }
+  if (!DryMode() && ctx.presenter && ctx.refreshed && s.last_real_refresh_qpc != 0) {
+    s.pending.active = true;
+    s.pending.swap = swap;
+    s.pending.count = extra;
+    s.pending.next_idx = 0;
+    s.pending.ref_qpc = s.last_real_refresh_qpc;
+    for (uint32_t i = 0; i < extra; ++i) s.pending.fences[i] = pass_fences[i];
+    s.pending.width = s.swap_in.width;
+    s.pending.height = s.swap_in.height;
+    s.pending.aspect_x = s.swap_in.display_aspect_ratio_x;
+    s.pending.aspect_y = s.swap_in.display_aspect_ratio_y;
+    s.pending.presenter = ctx.presenter;
   }
   return StandDown::kNone;
 }
@@ -3969,13 +4232,10 @@ void Start() {
     REXGPU_WARN("unlocked: value {} not offered, staying at 60", l.cvar_value);
   }
   const int rate_num = l.rate == neutral::Rate::k240 ? 240 : (l.rate == neutral::Rate::kUnlocked ? 0 : (l.enabled ? 120 : 60));
+  neutral::SetActiveRate(rate_num);
   REXGPU_INFO("unlocked: rate={}", rate_num);
   // B3a: the exit line's writer at the shutdown start (ReXApp::OnDestroy, before the app's OnShutdown and its watchdog).
   neutral::SetShutdownWriter(&ShutdownStart);
-  if (l.enabled && !(l.sw.set_dry && l.sw.dry)) {
-    // Task 4 never hands a predicted picture to the presenter (Task 7 adds that); it behaves as dry.
-    REXGPU_INFO("unlocked dev: present not built before Task 7");
-  }
   if (Dev()) {
     // The scene word's claims land in the dev rows (scene.h ClaimWait).
     neutral::SetWaitSink(&dev::TakeWait);
@@ -3986,6 +4246,7 @@ void OnSwapEntry(D3D12CommandProcessor& cp) {
   CountHook();
   const uint32_t swap = neutral::NoteSwapEntry();
   UnitState& s = St();
+  if (Enabled()) ClearPendingPresents();  // Drop any unpresented slots strictly before Real Frame N+1 refreshes.
   if (!Dev()) {
     // B3a: rate > 60 exit line at the first swap after the shutdown start (the guest still runs then).
     if (neutral::ShutdownRequested()) {
@@ -4020,7 +4281,6 @@ void OnSwapEntry(D3D12CommandProcessor& cp) {
     dev::WriteEcho(CpAccess::EchoOf(cp), l.sw);  // uf.log's first line
     if (!l.offered) dev::Log("value %d not offered, staying at 60", l.cvar_value);
     if (l.damp_refused) dev::Log("damp %g outside 0..1, using 1", l.damp_value);
-    if (l.enabled && !(l.sw.set_dry && l.sw.dry)) dev::Log("present not built before Task 7");
     if (l.sw.force_refused) dev::Log("FORCE %s not offered before Task 8", l.sw.force_text);
     if (l.sw.break_unknown) dev::Log("BREAK %s unknown, ignored", l.sw.break_text);
     if (l.sw.set_census) dev::Log("CENSUS not built in Stage 1 (ruling V33), ignored");
@@ -4079,10 +4339,14 @@ void NoteCacheClear(bool cache_clear_requested) {
 
 void AfterRefresh(D3D12CommandProcessor& cp, ui::Presenter* presenter, bool refreshed) {
   CountHook();
-  if (!Dev() || g_finished) return;  // B3a: nothing after the unit's end
+  if (g_finished) return;  // B3a: nothing after the unit's end
+  const int64_t now = (Enabled() || Dev()) ? neutral::StampNow() : 0;
+  if (Enabled() && refreshed) {
+    St().last_real_refresh_qpc = now;
+  }
+  if (!Dev()) return;
   const uint32_t swap = neutral::SwapsEntered() - 1;  // this IssueSwap's number (OnSwapEntry counted it)
   dev::CsvState& c = dev::Csv();
-  const int64_t now = neutral::StampNow();
   dev::Row& row = dev::RowFor(swap);
   if (c.have_last_refresh) {
     if (c.ms_per_tick == 0.0) c.ms_per_tick = 1000.0 / double(neutral::StampFrequency());
@@ -4135,8 +4399,22 @@ PassResult MakePredicted(const Context& ctx, float t) {
   if (before_from) {
     ++s.counts.before_from;
   } else if (gate) {
+    if (s.counts.fight_ticks > 0) {
+      if (s.last_tick_presented_any) {
+        s.current_gap = 0;
+      } else {
+        ++s.current_gap;
+        if (s.current_gap > s.counts.longest_gap) s.counts.longest_gap = s.current_gap;
+      }
+    }
+    s.last_tick_presented_any = false;
     ++s.counts.fight_ticks;
     reason = Pass(ctx, swap, t);
+    if (DryMode() && reason == StandDown::kNone) s.last_tick_presented_any = true;
+  } else {
+    ClearPendingPresents();
+    s.current_gap = 0;
+    s.last_tick_presented_any = false;
   }
   const bool made = !before_from && reason == StandDown::kNone;
   if (made) {
@@ -4212,11 +4490,96 @@ bool PassComplete(uint64_t fence_value) {
   return completed >= fence_value;
 }
 
+bool HasPendingPresents() {
+  if (!Enabled() || g_finished) return false;
+  const UnitState& s = St();
+  return s.pending.active && s.pending.next_idx < s.pending.count;
+}
+
+void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_handle,
+                         std::chrono::milliseconds timeout) {
+  UnitState& s = St();
+  HANDLE wake_handle = static_cast<HANDLE>(wake_event_native_handle);
+  if (!s.pending.active || !wake_handle || g_finished) {
+    if (wake_handle) WaitForSingleObjectEx(wake_handle, DWORD(timeout.count()), FALSE);
+    return;
+  }
+  const int64_t qpc_freq = neutral::StampFrequency();
+  const neutral::PaceLimits limits{qpc_freq};
+  const int64_t enter_qpc = neutral::StampNow();
+  const int64_t timeout_end_qpc = enter_qpc + (int64_t(timeout.count()) * qpc_freq) / 1000;
+  const int64_t poll_step_qpc = std::max<int64_t>(1, qpc_freq / 2000);  // 0.5 ms
+  HANDLE timer = EnsureWaitTimer();
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+    const uint32_t idx = s.pending.next_idx;
+    const int64_t now = neutral::StampNow();
+    if (now >= timeout_end_qpc) break;
+    const bool ready = PassComplete(s.pending.fences[idx]);
+    const neutral::PaceAction act =
+        neutral::AtCheckSlot(now, s.pending.ref_qpc, idx, s.pending.count, ready, false, limits);
+    if (act == neutral::PaceAction::kPresent) {
+      if (PresentPredicted(cp, idx)) {
+        ++s.counts.presented;
+        neutral::AddPresentedCount(1);
+        s.last_tick_presented_any = true;
+      }
+      ++s.pending.next_idx;
+      continue;
+    }
+    if (act == neutral::PaceAction::kLate) {
+      ++s.counts.late;
+      ++s.pending.next_idx;
+      continue;
+    }
+    // kWait: sleep on both wake_handle and high-res timer until target (or +0.5 ms if waiting for GPU fence).
+    const int64_t target = neutral::SlotTarget(s.pending.ref_qpc, idx, s.pending.count, limits);
+    const int64_t latest = neutral::SlotLatest(s.pending.ref_qpc, idx, s.pending.count, limits);
+    int64_t wake_at = (now < target) ? target : std::min(now + poll_step_qpc, latest + 1);
+    if (wake_at > timeout_end_qpc) wake_at = timeout_end_qpc;
+    const int64_t delta_qpc = std::max<int64_t>(1, wake_at - now);
+    const int64_t rem_ms_i = ((timeout_end_qpc - now) * 1000 + qpc_freq - 1) / qpc_freq;
+    const DWORD rem_ms = rem_ms_i > 0 ? DWORD(rem_ms_i) : 0u;
+    if (timer) {
+      LARGE_INTEGER due = {};
+      const int64_t delta_100ns = std::max<int64_t>(1, (delta_qpc * 10000000ll) / qpc_freq);
+      due.QuadPart = -delta_100ns;
+      SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+      HANDLE handles[2] = {wake_handle, timer};
+      const DWORD r = WaitForMultipleObjects(2, handles, FALSE, rem_ms);
+      CancelWaitableTimer(timer);
+      if (r == WAIT_OBJECT_0) {
+        // Guest vblank woke the GPU thread: return immediately (zero added lag). Any remaining slot due before
+        // Real Frame N+1's IssueSwap (e.g. 240 fps slot 2 at 12.50 ms) is drained non-blockingly during Tick N+1.
+        DrainDuePresents(cp);
+        return;
+      }
+      if (r == WAIT_TIMEOUT) {
+        return;
+      }
+    } else {
+      const DWORD sleep_ms = std::min<DWORD>(rem_ms, std::max<DWORD>(1u, DWORD((delta_qpc * 1000) / qpc_freq)));
+      const DWORD r = WaitForSingleObjectEx(wake_handle, sleep_ms, FALSE);
+      if (r == WAIT_OBJECT_0) {
+        DrainDuePresents(cp);
+        return;
+      }
+    }
+  }
+  if (s.pending.next_idx >= s.pending.count) s.pending.active = false;
+  // Wait for whatever remains of the caller's original timeout on the wake event alone.
+  const int64_t now = neutral::StampNow();
+  if (now < timeout_end_qpc) {
+    const int64_t rem_ms_i = ((timeout_end_qpc - now) * 1000 + qpc_freq - 1) / qpc_freq;
+    if (rem_ms_i > 0) WaitForSingleObjectEx(wake_handle, DWORD(rem_ms_i), FALSE);
+  }
+}
+
 void OnBeginSubmission(D3D12CommandProcessor& cp) {
   CountHook();
   const CaptureStamp stamp;  // B3c (5c)
   UnitState& s = St();
   s.cp = &cp;
+  if (s.pending.active) DrainDuePresents(cp);
   s.openings.BeginOpening();
   // The hold of a closed kept tick ends when its pass is first seen complete at a BeginSubmission.
   if (s.hold.EndIfComplete([&] { return PassComplete(s.pass_fence); }, s.tick_kept, s.tick.lists)) s.pass_fence = 0;
@@ -4259,6 +4622,7 @@ void OnEndSubmission(const DeferredCommandList& list, bool is_swap) {
   CountHook();
   if (!Enabled()) return;  // instrumented only (rate 60): counts
   UnitState& s = St();
+  if (s.pending.active && s.cp && !is_swap) DrainDuePresents(*s.cp);
   s.hold.ListSubmitted();  // a list of the recording tick goes to the GPU: no release outside the holds from here
   if (s.tick_started && s.tick_kept && s.cp) {
     const CaptureStamp stamp;  // B3c (5c)
@@ -4271,6 +4635,7 @@ void OnDraw(D3D12CommandProcessor& cp, const D3D12Shader* vertex_shader, const D
   CountHook();
   if (!Enabled()) return;  // instrumented only (rate 60): counts
   UnitState& s = St();
+  if (s.pending.active) DrainDuePresents(cp);
   if (!s.tick_kept) return;
   const CaptureStamp stamp;  // B3c (5c)
   KeptTick& t = s.tick;
@@ -4473,12 +4838,11 @@ void WriteRate120Line() {
     if (w > 0) n += size_t(w);
   }
   PublishLine(
-      "unlocked: fight_ticks {} before_from {} made {} presented - late - dropped - longest_gap - kept {} hold_waits {} "
+      "unlocked: fight_ticks {} before_from {} made {} presented {} late {} dropped {} longest_gap {} kept {} hold_waits {} "
       "wait_failed {} reclaim_deferred {} sampler_reuse {} hooks {} allocations {} standdown{} held_in_tick {}",
-      c.fight_ticks, c.before_from, c.made, c.kept, c.hold_waits, c.wait_failed, c.reclaim_deferred, c.sampler_reuse,
-      neutral::g_hooks.load(std::memory_order_relaxed), neutral::g_allocations.load(std::memory_order_relaxed),
-      standdown[0] ? standdown : " none",  // fix round 1 (B-m1, B-m2, B-m8): Task 7 fills the `-` fields
-      c.held_in_tick);                      // Task 5 pre-flight A-M1: appended after the last existing field
+      c.fight_ticks, c.before_from, c.made, c.presented, c.late, c.dropped, c.longest_gap, c.kept, c.hold_waits,
+      c.wait_failed, c.reclaim_deferred, c.sampler_reuse, neutral::g_hooks.load(std::memory_order_relaxed),
+      neutral::g_allocations.load(std::memory_order_relaxed), standdown[0] ? standdown : " none", c.held_in_tick);
 }
 
 // The shutdown start's writer (UI thread, neutral::NoteShutdownStarting). Rate 120's counts are the GPU thread's.

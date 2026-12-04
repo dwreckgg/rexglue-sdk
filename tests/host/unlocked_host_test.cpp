@@ -1610,24 +1610,48 @@ void TestScaledClass() {
   }
   {
     CASE("scaled.scale_offered");
-    // Batch 4 (0.3.9 ship scope): 1..3 per axis offered; 4+ stands down cleanly at 60 fps.
+    // Batch 4+: all texture-cache scales 1..7 per axis offered (4x+ protected by BudgetGuard).
     CHECK(ScaleOffered(1, 1));
     CHECK(ScaleOffered(2, 2));
     CHECK(ScaleOffered(3, 3));
-    CHECK(ScaleOffered(1, 3));
-    CHECK(ScaleOffered(3, 1));
-    CHECK(!ScaleOffered(4, 4));
-    CHECK(!ScaleOffered(4, 1));
-    CHECK(!ScaleOffered(1, 4));
-    CHECK(!ScaleOffered(7, 7));
+    CHECK(ScaleOffered(4, 4));
+    CHECK(ScaleOffered(4, 1));
+    CHECK(ScaleOffered(1, 4));
+    CHECK(ScaleOffered(7, 7));
     CHECK(!ScaleOffered(8, 1));
+    CHECK(!ScaleOffered(1, 8));
     CHECK(!ScaleOffered(0, 1));
     CHECK(!ScaleOffered(1, 0));
     PassFacts f;
-    f.scaled = !ScaleOffered(3, 3);
-    CHECK(FirstBlock(f) == PassBlock::kNone);
     f.scaled = !ScaleOffered(4, 4);
+    CHECK(FirstBlock(f) == PassBlock::kNone);
+    f.scaled = !ScaleOffered(8, 8);
     CHECK(FirstBlock(f) == PassBlock::kScale);
+  }
+  {
+    CASE("b4.depth_band_worthwhile");
+    // AMD (use_stencil_ref=true): any partial band wins.
+    CHECK(DepthBandWorthwhile(0, 1440, 4096, true));
+    CHECK(DepthBandWorthwhile(0, 2880, 4096, true));
+    CHECK(!DepthBandWorthwhile(0, 4096, 4096, true));
+    // NVIDIA/Intel 9-pass fallback: bands <= 1/2 of full height win (e.g. DOA4's 1440/4096 = 35% at 2x, 2880/8192 at 4x).
+    CHECK(DepthBandWorthwhile(1408, 1472, 4096, false));
+    CHECK(DepthBandWorthwhile(0, 1440, 4096, false));
+    CHECK(DepthBandWorthwhile(0, 2048, 4096, false));
+    CHECK(!DepthBandWorthwhile(0, 2049, 4096, false));
+    CHECK(!DepthBandWorthwhile(0, 2880, 4096, false));
+  }
+  {
+    CASE("b4.range_inside_span");
+    CHECK(RangeInsideSpan(0x10000000u, 0x100000u, 0x10000000u, 0x398000u));
+    CHECK(RangeInsideSpan(0x10200000u, 0x198000u, 0x10000000u, 0x398000u));
+    CHECK(!RangeInsideSpan(0x10200000u, 0x198001u, 0x10000000u, 0x398000u));
+    CHECK(!RangeInsideSpan(0x0FFFF000u, 0x100000u, 0x10000000u, 0x398000u));
+    CHECK(!RangeInsideSpan(0x10000000u, 0u, 0x10000000u, 0x398000u));
+    CHECK(!RangeInsideSpan(0x10000000u, 0x1000u, 0x10000000u, 0u));
+    // 32-bit overflow safety near UINT32_MAX.
+    CHECK(!RangeInsideSpan(0xFFFF0000u, 0x20000u, 0xFFFF0000u, 0x10000u));
+    CHECK(RangeInsideSpan(0xFFFF0000u, 0xFFFFu, 0xFFFF0000u, 0xFFFFu));
   }
   {
     CASE("scaled.copy_tally");
@@ -2397,16 +2421,22 @@ void TestBatch4() {
     CHECK(g.AllowedExtraPasses(1) == 1u);
     CHECK(g.AllowedExtraPasses(3) == 1u);
     CHECK(g.WantStartSave(1));
-    // 1x scale: real 4.0 ms, pass 3.2 ms, start 0.1 ms -> 120 fits (7.3 <= 15.17) and 240 fits (3.2 + 2*3.2 = 9.6 <= 10.57).
-    g.ObserveReal(4.0);
-    g.ObservePass(3.2, 0.1, 1);
+    // 1x scale: real 2.2 ms, pass 2.6 ms, start 0.05 ms -> 120 fits and 240 fits (avail_multi = 11.62, 2.6 + 2*2.21 = 7.02).
+    g.ObserveReal(2.2);
+    g.ObservePass(2.6, 0.05, 1);
     CHECK(g.AllowedExtraPasses(1) == 1u);
     CHECK(g.AllowedExtraPasses(3) == 3u);
-    // 2x scale: real 5.5 ms, pass 6.0 ms, start 0.2 ms -> 120 fits (6.0 <= 9.47), 240 clamps to 1.
+    // 2x scale: real 4.4 ms, pass 5.0 ms, start 0.05 ms -> 120 fits; multi-pass steps cleanly to 180 or 120.
     g.Reset();
-    g.ObserveReal(5.5);
-    g.ObservePass(6.0, 0.2, 1);
+    g.ObserveReal(4.4);
+    g.ObservePass(5.0, 0.05, 1);
     CHECK(g.AllowedExtraPasses(1) == 1u);
+    CHECK(g.AllowedExtraPasses(3) == 2u);  // avail_multi = 9.42, 5.0 + 4.25 = 9.25 <= 9.42
+    // Multi-pass hold_wait steps max_extra_cap down 2 -> 1 without dropping to 60 fps!
+    g.NoteSubmittedExtra(2);
+    g.NoteHoldWait(2.5);
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.max_extra_cap() == 1u);
     CHECK(g.AllowedExtraPasses(3) == 1u);
   }
   CASE("b4.budget_guard_overrun_skip_and_probe");
@@ -2468,6 +2498,28 @@ void TestBatch4() {
     CHECK(SelectCamera(a, cam1, cs));
     CHECK(SelectCamera(b, cam2, cs));
     CHECK(cam1[0] == 1.5f && cam2[0] == 2.5f);
+  }
+  CASE("b4.multi_slot_pacing");
+  {
+    const PaceLimits L{10'000'000};
+    const int64_t R = 1'000'000;
+    // 1 extra pass (120 fps) matches HalfTick / LatestShow exactly.
+    CHECK(SlotTarget(R, 0, 1, L) == HalfTick(R, L));
+    CHECK(SlotLatest(R, 0, 1, L) == LatestShow(R, L));
+    CHECK(AtCheckSlot(R + 83'332, R, 0, 1, true, false, L) == PaceAction::kWait);
+    CHECK(AtCheckSlot(R + 83'333, R, 0, 1, true, false, L) == PaceAction::kPresent);
+    CHECK(AtCheckSlot(R + 125'001, R, 0, 1, true, false, L) == PaceAction::kLate);
+    CHECK(AtCheckSlot(R + 100'000, R, 0, 1, true, true, L) == PaceAction::kDrop);
+    // 3 extra passes (240 fps): targets at 4.167 ms, 8.333 ms, 12.500 ms.
+    CHECK(SlotTarget(R, 0, 3, L) == R + 41'666);
+    CHECK(SlotTarget(R, 1, 3, L) == R + 83'333);
+    CHECK(SlotTarget(R, 2, 3, L) == R + 125'000);
+    CHECK(SlotLatest(R, 0, 3, L) == R + 62'500);
+    CHECK(SlotLatest(R, 1, 3, L) == R + 104'166);
+    CHECK(SlotLatest(R, 2, 3, L) == R + 145'833);
+    CHECK(AtCheckSlot(R + 41'666, R, 0, 3, true, false, L) == PaceAction::kPresent);
+    CHECK(AtCheckSlot(R + 41'666, R, 0, 3, false, false, L) == PaceAction::kWait);
+    CHECK(AtCheckSlot(R + 62'501, R, 0, 3, true, false, L) == PaceAction::kLate);
   }
 }
 

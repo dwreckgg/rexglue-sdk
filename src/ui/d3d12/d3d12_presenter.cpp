@@ -122,6 +122,8 @@ D3D12Presenter::~D3D12Presenter() {
   // Normally the swap chain is gone already (the window detaches first); a fullscreen one is never released.
   paint_context_.LeaveFullscreenStateForRelease("the presenter is destroyed");
   guest_output_resource_refresher_submission_tracker_.Shutdown();
+  last_real_guest_output_.Reset();
+  real_backup_resource_.second.Reset();
   ui_submission_tracker_.Shutdown();
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   DestroyTemporalUpscalerContext();
@@ -273,7 +275,9 @@ bool D3D12Presenter::CaptureGuestOutput(RawImage& image_out) {
     uint32_t guest_output_mailbox_index;
     std::unique_lock<std::mutex> guest_output_consumer_lock(
         ConsumeGuestOutput(guest_output_mailbox_index, nullptr, nullptr));
-    if (guest_output_mailbox_index != UINT32_MAX) {
+    if (last_real_guest_output_) {
+      guest_output_resource = last_real_guest_output_;
+    } else if (guest_output_mailbox_index != UINT32_MAX) {
       guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
     }
     // Incremented the reference count of the guest output resource - safe to
@@ -1072,8 +1076,14 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
     std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) {
   assert_not_zero(frontbuffer_width);
   assert_not_zero(frontbuffer_height);
+  const bool is_predicted = IsPredictedRefresh();
   std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>& guest_output_resource_ref =
       guest_output_resources_[mailbox_index];
+  if (is_predicted && guest_output_resource_ref.second &&
+      guest_output_resource_ref.second == last_real_guest_output_) {
+    // Preserve the latest real 60 Hz texture for CaptureGuestOutput by swapping in the spare slot (zero GPU copy).
+    std::swap(guest_output_resource_ref, real_backup_resource_);
+  }
   if (guest_output_resource_ref.second) {
     D3D12_RESOURCE_DESC guest_output_resource_current_desc =
         guest_output_resource_ref.second->GetDesc();
@@ -1118,6 +1128,10 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
   guest_output_resource_ref.first =
       guest_output_resource_refresher_submission_tracker_.GetCurrentSubmission();
   guest_output_resource_refresher_submission_tracker_.NextSubmission();
+  if (!is_predicted && refresher_succeeded) {
+    std::lock_guard<std::mutex> lock(guest_output_mailbox_consumer_mutex());
+    last_real_guest_output_ = guest_output_resource_ref.second;
+  }
   return refresher_succeeded;
 }
 

@@ -341,6 +341,12 @@ class Presenter {
   bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
                           uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
                           std::function<bool(GuestOutputRefreshContext& context)> refresher);
+  // Unlocked frame rate: refreshes the mailbox with a predicted intermediate frame without stamping
+  // lag_swap_index or overwriting the real frame preserved for CaptureGuestOutput.
+  bool RefreshPredictedGuestOutput(
+      uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+      uint32_t display_aspect_ratio_y,
+      std::function<bool(GuestOutputRefreshContext& context)> refresher);
   // The implementation must be callable from any thread, including from
   // multiple at the same time, and it should acquire the latest guest output
   // image via ConsumeGuestOutput.
@@ -753,7 +759,15 @@ class Presenter {
   // For calling from the painting implementations if requested.
   void ExecuteUIDrawersFromUIThread(UIDrawContext& ui_draw_context);
 
+  bool IsPredictedRefresh() const { return is_predicted_refresh_; }
+  std::mutex& guest_output_mailbox_consumer_mutex() { return guest_output_mailbox_consumer_mutex_; }
+
  private:
+  bool RefreshGuestOutputInternal(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
+                                  uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
+                                  std::function<bool(GuestOutputRefreshContext& context)> refresher,
+                                  bool is_predicted);
+  bool is_predicted_refresh_ = false;
   enum class PaintMode {
     // Don't paint at all.
     // Painting lifecycle is accessible only by the UI thread.

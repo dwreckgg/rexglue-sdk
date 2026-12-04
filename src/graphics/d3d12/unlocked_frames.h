@@ -14,6 +14,7 @@
 // Threads: every function here runs on the GPU command processor thread, except Start (SetupContext, also that thread).
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -72,6 +73,10 @@ struct SwapInputs {
   ID3D12Resource* gamma_ramp = nullptr;    // gamma_ramp_buffer_
   ID3D12Resource* fxaa_source = nullptr;   // fxaa_source_texture_ (apply-gamma's destination with FXAA)
   ID3D12Resource* guest_output = nullptr;  // the presenter's: compared only, never written by the unit (G2)
+  uint32_t swap_guest_address = 0;         // Batch 4+: frontbuffer guest physical address (key.base_page << 12)
+  uint32_t swap_guest_size = 0;            // Batch 4+: frontbuffer unscaled guest byte extent (GetGuestBaseSize)
+  uint32_t display_aspect_ratio_x = 16;    // Task 7: presenter aspect ratio for predicted refresh
+  uint32_t display_aspect_ratio_y = 9;
 };
 void NoteSwapInputs(const SwapInputs& inputs);
 
@@ -98,6 +103,13 @@ PassResult MakePredicted(const Context& ctx, float t);
 
 // One fence read of the unit's fence. Value 0 (nothing submitted), or no fence yet, is complete.
 bool PassComplete(uint64_t fence_value);
+
+// Task 7: multi-slot pacing inside WAIT_REG_MEM (GPU command thread). HasPendingPresents() is a fast flag check so
+// 60 fps and stood-down ticks pay zero overhead; WaitForRegisterWake waits on both the guest vblank wake event and
+// a high-resolution waitable timer to present each predicted pass at its target sub-tick time.
+bool HasPendingPresents();
+void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_handle,
+                         std::chrono::milliseconds timeout);
 
 // BeginSubmission, before CheckSubmissionFence (Enabled): a new tick's first submission decides whether the tick is
 // kept and starts the reclaim hold for it; the hold of an earlier kept tick ends here once its pass is complete (at the

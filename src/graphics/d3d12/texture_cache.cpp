@@ -1369,7 +1369,9 @@ ID3D12Resource* D3D12TextureCache::RequestSwapTexture(const xenos::xe_gpu_textur
                                                       D3D12_SHADER_RESOURCE_VIEW_DESC& srv_desc_out,
                                                       xenos::TextureFormat& format_out,
                                                       uint32_t* width_unscaled_out,
-                                                      uint32_t* height_unscaled_out) {
+                                                      uint32_t* height_unscaled_out,
+                                                      uint32_t* guest_base_address_out,
+                                                      uint32_t* guest_base_size_out) {
   TextureKey key;
   BindingInfoFromFetchConstant(fetch, key, nullptr);
   if (!key.is_valid || key.base_page == 0 || key.dimension != xenos::DataDimension::k2DOrStacked) {
@@ -1404,6 +1406,12 @@ ID3D12Resource* D3D12TextureCache::RequestSwapTexture(const xenos::xe_gpu_textur
   }
   if (height_unscaled_out) {
     *height_unscaled_out = key.GetHeight();
+  }
+  if (guest_base_address_out) {
+    *guest_base_address_out = key.base_page << 12;
+  }
+  if (guest_base_size_out) {
+    *guest_base_size_out = texture->GetGuestBaseSize();
   }
   format_out = key.format;
   return texture_resource;

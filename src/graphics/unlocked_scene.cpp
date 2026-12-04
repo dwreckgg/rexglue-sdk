@@ -124,4 +124,17 @@ void NoteShutdownStarting() {
 
 bool ShutdownRequested() { return g_shutdown_requested.load(std::memory_order_acquire); }
 
+namespace {
+std::atomic<uint64_t> g_presented_count{0};
+std::atomic<int32_t> g_active_rate{60};
+}  // namespace
+
+uint64_t PresentedCount() { return g_presented_count.load(std::memory_order_relaxed); }
+
+void AddPresentedCount(uint64_t delta) { g_presented_count.fetch_add(delta, std::memory_order_relaxed); }
+
+int32_t ActiveRate() { return g_active_rate.load(std::memory_order_relaxed); }
+
+void SetActiveRate(int32_t rate) { g_active_rate.store(rate, std::memory_order_relaxed); }
+
 }  // namespace rex::graphics::unlocked

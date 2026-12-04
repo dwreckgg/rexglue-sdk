@@ -314,9 +314,30 @@ constexpr bool DropAtReplay(bool dropped_at_keep, bool readback_now) { return dr
 // static_asserts that the two are equal).
 inline constexpr uint32_t kMaxScaleAlongAxis = 7;
 
-// Batch 4 (0.3.9 ship scope): unlocked frame rate is offered at 1x, 2x, and 3x (4K); 4x+ stands down cleanly at 60 fps
-// with zero overhead and is reserved for a later update.
-inline constexpr uint32_t kMaxOfferedScaleAlongAxis = 3;
+// Batch 4+: unlocked frame rate is offered across all texture-cache scales (1x..4x+); BudgetGuard automatically
+// steps down or holds 60 fps on any GPU/scale without headroom so the 60 Hz simulation tick never slows down.
+inline constexpr uint32_t kMaxOfferedScaleAlongAxis = kMaxScaleAlongAxis;
+
+// Pure heuristic: whether a depth+stencil band copy shader is cheaper than CopyResource.
+// Single-pass SV_Depth+SV_StencilRef (AMD) wins for any partial band; 9-pass fallback (NVIDIA/Intel: 1 depth +
+// 8 stencil-bit passes, where stencil passes discard zero-stencil pixels) wins when the owned band is <= 1/2 of the
+// full RT height (e.g. DOA4's 35% owned depth band at 1x..4x).
+constexpr bool DepthBandWorthwhile(uint32_t owned_top, uint32_t owned_bottom, uint32_t height, bool use_stencil_ref) {
+  if (owned_top >= owned_bottom || (owned_bottom - owned_top) >= height) return false;
+  return use_stencil_ref || (owned_bottom - owned_top) * 2u <= height;
+}
+
+// Pure 64-bit-safe containment check: true iff non-empty [address, address + length) lies wholly within non-empty
+// [span_address, span_address + span_length). Used to identify scaled resolve ranges belonging to the swap-only
+// frontbuffer texture (including multi-tile resolves).
+constexpr bool RangeInsideSpan(uint32_t address, uint32_t length, uint32_t span_address, uint32_t span_length) {
+  if (length == 0 || span_length == 0) return false;
+  const uint64_t r_begin = address;
+  const uint64_t r_end = uint64_t(address) + length;
+  const uint64_t s_begin = span_address;
+  const uint64_t s_end = uint64_t(span_address) + span_length;
+  return r_begin >= s_begin && r_end <= s_end;
+}
 
 constexpr bool ScaleOffered(uint32_t sx, uint32_t sy) {
   return sx >= 1 && sx <= kMaxOfferedScaleAlongAxis && sy >= 1 && sy <= kMaxOfferedScaleAlongAxis;
