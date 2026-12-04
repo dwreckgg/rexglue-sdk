@@ -12,6 +12,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <vector>
 
 #include <rex/apu/audio_driver.h>
@@ -31,16 +33,24 @@ class SDL3AudioDriver final : public IAudioDriver {
   void Shutdown() override;
 
   [[nodiscard]] Result<u32> OpenDevice(u32 channels, AudioFill fill) override;
+  [[nodiscard]] Result<u32> OpenDeviceWithMode(u32 channels, bool allow_stereo_fallback,
+                                               AudioFill fill) override;
   void CloseDevice() override;
   bool IsDeviceLost() const override;
+  u32 GetDeviceChannels() const override;
+  bool SetFrequencyRatio(f32 ratio) override;
 
   /** Runs on the SDL audio thread when the stream needs more data. */
   void Pull(SDL_AudioStream* stream, int additional_amount);
 
  private:
+  void CloseDeviceLocked();
+
   IDriverContext* context_ = nullptr;
+  mutable std::mutex stream_mutex_;
   SDL_AudioStream* stream_ = nullptr;
   u32 channels_ = 0;
+  std::atomic<u32> device_channels_{0};
   AudioFill fill_;
   std::vector<f32> scratch_;
 };

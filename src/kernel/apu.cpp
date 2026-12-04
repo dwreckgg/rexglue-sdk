@@ -19,6 +19,7 @@
 #include <rex/kernel/heap.h>
 #include <rex/kernel/object/object.h>
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/netplay/audio_control.h>
 #include <rex/netplay/lockstep.h>
 #include <rex/platform/sync.h>
 
@@ -370,6 +371,9 @@ extern "C" void rex_audio_lockstep(int on) {
     rex::kernel::g_callback_base = done;
     rex::kernel::g_lockstep.store(on != 0, std::memory_order_release);
   }
+  if (auto* ctrl = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+    ctrl->SetLockstepActive(on != 0);
+  }
   wait.changed.notify_all();
 }
 
@@ -378,6 +382,11 @@ extern "C" int rex_audio_advance(rex::u32 n, int timeout_ms) {
   if (rex::kernel::g_lockstep_closing.load(std::memory_order_acquire)) {
     rex::kernel::g_callback_budget += n;
     return 0;
+  }
+  if (n > 0) {
+    if (auto* ctrl = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+      ctrl->NotifyAdvanceGrant(n);
+    }
   }
   rex::kernel::LockstepWait& wait = rex::kernel::GetLockstepWait();
   std::unique_lock lock(wait.mutex);

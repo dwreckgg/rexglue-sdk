@@ -20,6 +20,8 @@
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 
+#include "kernel/xma/loop_seam.h"
+
 struct AVCodec;
 struct AVCodecParserContext;
 struct AVCodecContext;
@@ -277,26 +279,14 @@ class XMAContext {
   std::array<u8, size_t{kBytesPerPacketData} * 2> input_buffer_;
   /** First byte holds the bit offset */
   std::array<u8, 1 + 4096> xma_frame_;
-  /** Realigned output frame built from carry_frame_ and decoded_frame_, up to two channels. */
+  /** Decoded output frame, up to two channels. */
   std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame_;
-  /** Freshly decoded block, before start padding realignment */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> decoded_frame_;
-  /** Tail of the previous decoded block, awaiting the next block padding head */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> carry_frame_;
 
   i32 remaining_subframe_blocks_in_output_buffer_ = 0;
   u8 current_frame_remaining_subframes_ = 0;
 
-  u8 loop_frame_output_limit_ = 0;
-  bool loop_start_skip_pending_ = false;
-
-  bool carry_valid_ = false;
-  /**
-   * Pending limit and skip belong to the frame being assembled,
-   * so they apply one decode after the frame they belong to.
-   */
-  u8 pending_output_limit_ = 0;
-  u8 pending_start_skip_ = 0;
+  /** Block-quantised loop seam sequencer (accounts for the 192-sample decoder lag). */
+  XmaLoopSeam loop_seam_;
 };
 
 }  // namespace rex::kernel

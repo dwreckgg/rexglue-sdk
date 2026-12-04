@@ -95,6 +95,8 @@ class D3D12Presenter final : public Presenter {
 
   gpu::Surface::TypeFlags GetSupportedSurfaceTypes() const override;
 
+  bool CaptureGuestOutput(CapturedFrame& image_out) override;
+
   void AwaitUISubmissionCompletionFromUIThread(UINT64 submission_index) {
     ui_submission_tracker_.AwaitSubmissionCompletion(submission_index);
   }

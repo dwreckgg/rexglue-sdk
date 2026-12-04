@@ -80,7 +80,8 @@ void AudioModule::Shutdown() {
 }
 
 IInterface* AudioModule::QueryInterface(std::string_view name, u32 version) {
-  return FindModuleInterface<rex::apu::IAudioSystem>(GetOrCreateSystem(), name, version);
+  return FindModuleInterface<rex::apu::IAudioSystem, rex::netplay::IAudioTitleControl>(
+      GetOrCreateSystem(), name, version);
 }
 
 }  // namespace rex::apu

@@ -14,19 +14,22 @@
 
 #include <rex/apu/audio_driver.h>
 #include <rex/apu/audio_system.h>
-
+#include <rex/apu/speaker_mode.h>
 #include <rex/logging/log_category.h>
+#include <rex/netplay/audio_control.h>
 
 REXLOG_TABLE(kAudioLog, apu)
 
 namespace rex::apu {
 
 /** Mixes the open streams and feeds the device. The app starts and stops it. */
-class AudioSystem final : public rex::apu::IAudioSystem {
+class AudioSystem final : public rex::apu::IAudioSystem,
+                          public rex::netplay::IAudioTitleControl {
  public:
   AudioSystem();
   ~AudioSystem() override;
 
+  // IAudioSystem
   rex::apu::AudioSettings& GetSettings() override { return settings_; }
   [[nodiscard]] Result<rex::apu::AudioStreamID> OpenStream(
       MoveOnlyFunction<void()> on_frame_played) override;
@@ -36,6 +39,23 @@ class AudioSystem final : public rex::apu::IAudioSystem {
   u32 GetOutputChannels() const override;
   rex::apu::AudioStats GetStats() const override;
   void SetFocused(bool focused) override;
+
+  // IAudioTitleControl
+  void GetOutputStats(u64* silence_fills, u32* queue_depth) const override;
+  void GetSpeedStats(rex::netplay::AudioSpeedStats* out) const override;
+  f32 GetProductionRate() const override;
+  void SetSpeedFollowEnabled(bool enabled) override;
+  bool IsSpeedFollowEnabled() const override;
+  void SetLockstepActive(bool active) override;
+  bool IsLockstepActive() const override;
+  void NotifyAdvanceGrant(u32 chunks) override;
+  void SetMasterGain(f32 gain) override;
+  f32 GetMasterGain() const override;
+  void SetLimiterEnabled(bool enabled) override;
+  bool IsLimiterEnabled() const override;
+  rex::netplay::AudioOutputInfo GetOutputInfo() const override;
+  void SetSpeakerMode(i32 mode) override;
+  i32 GetSpeakerMode() const override;
 
   /**
    * Starts the mix thread.
@@ -49,6 +69,9 @@ class AudioSystem final : public rex::apu::IAudioSystem {
   void Stop();
 
  private:
+  SpeakerMode ResolveSpeakerMode() const;
+  void ApplyFrequencyRatio(f32 ratio);
+
   rex::apu::AudioSettings settings_;
   struct State;
   std::unique_ptr<State> state_;

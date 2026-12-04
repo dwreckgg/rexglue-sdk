@@ -41,11 +41,12 @@ KeyModifiers HeldModifiers(const bool (&key_down)[256]) {
   return mods;
 }
 
-bool IsBindPressed(const bool (&key_down)[256], const std::vector<KeyChord>& chords) {
+bool IsBindPressed(const bool (&key_down)[256], const bool (&key_held)[256],
+                   const std::vector<KeyChord>& chords) {
   const KeyModifiers live = HeldModifiers(key_down);
   return std::ranges::any_of(chords, [&](const KeyChord& chord) {
     const u16 index = static_cast<u16>(chord.key);
-    return chord.modifiers == live && index < 256 && key_down[index];
+    return chord.modifiers == live && index < 256 && key_down[index] && !key_held[index];
   });
 }
 
@@ -216,7 +217,9 @@ bool KeyboardMousePad::IsPassthrough() const {
 }
 
 u64 KeyboardMousePad::GetDeviceRevision() const {
-  const u32 mode = (IsEnabled() ? 1u : 0u) | (IsPassthrough() ? 2u : 0u);
+  const u32 slot = static_cast<u32>(
+      std::clamp(settings_.mnk_user_index.Get(), 0, static_cast<i32>(kMaxUsers - 1)));
+  const u32 mode = (IsEnabled() ? 1u : 0u) | (IsPassthrough() ? 2u : 0u) | (slot << 2);
   if (listed_mode_.exchange(mode, std::memory_order_relaxed) != mode) {
     revision_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -247,7 +250,7 @@ Result<rex::hid::PadCapabilities> KeyboardMousePad::GetDeviceCapabilities(
 }
 
 bool KeyboardMousePad::IsPressed(size_t index) const {
-  return IsBindPressed(key_down_, binds_[index]);
+  return IsBindPressed(key_down_, key_held_, binds_[index]);
 }
 
 Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceID id) {
@@ -355,6 +358,11 @@ Result<rex::hid::PadKeystroke> KeyboardMousePad::TakeKeystroke() {
   return keystroke;
 }
 
+void KeyboardMousePad::HoldKeysDownNow() {
+  std::lock_guard lock(mutex_);
+  std::memcpy(key_held_, key_down_, sizeof(key_held_));
+}
+
 void KeyboardMousePad::OnEvent(InputEvent& event) {
   RefreshBinds();
   switch (event.type) {
@@ -409,16 +417,46 @@ void KeyboardMousePad::LatchPresses(u16 key) {
 }
 
 void KeyboardMousePad::OnKey(const InputEvent& event, bool down) {
-  if (!IsEnabled() || (down && !focused_.load(std::memory_order_relaxed))) {
+  const u16 index = static_cast<u16>(event.key);
+  if (!down) {
+    std::lock_guard lock(mutex_);
+    if (index < 256) {
+      key_held_[index] = false;
+    }
+    if (!IsEnabled()) {
+      return;
+    }
+    if (IsPassthrough()) {
+      rex::hid::PadKeystroke keystroke;
+      keystroke.virtual_key = index;
+      keystroke.hid_code = VirtualKeyToHIDUsage(event.key);
+      u16 flags = kKeystrokeKeyUp;
+      if (HasFlags(event.modifiers, KeyModifiers::kShift)) {
+        flags |= kKeystrokeShift;
+      }
+      if (HasFlags(event.modifiers, KeyModifiers::kCtrl)) {
+        flags |= kKeystrokeCtrl;
+      }
+      if (HasFlags(event.modifiers, KeyModifiers::kAlt)) {
+        flags |= kKeystrokeAlt;
+      }
+      keystroke.flags = flags;
+      PushKeystroke(keystroke);
+      return;
+    }
+    SetKeyState(index, false);
+    return;
+  }
+  if (!IsEnabled() || !focused_.load(std::memory_order_relaxed)) {
     return;
   }
   std::lock_guard lock(mutex_);
   if (IsPassthrough()) {
     rex::hid::PadKeystroke keystroke;
-    keystroke.virtual_key = static_cast<u16>(event.key);
+    keystroke.virtual_key = index;
     keystroke.hid_code = VirtualKeyToHIDUsage(event.key);
-    u16 flags = down ? kKeystrokeKeyDown : kKeystrokeKeyUp;
-    if (down && event.repeat) {
+    u16 flags = kKeystrokeKeyDown;
+    if (event.repeat) {
       flags |= kKeystrokeRepeat;
     }
     if (HasFlags(event.modifiers, KeyModifiers::kShift)) {
@@ -434,9 +472,12 @@ void KeyboardMousePad::OnKey(const InputEvent& event, bool down) {
     PushKeystroke(keystroke);
     return;
   }
-  SetKeyState(static_cast<u16>(event.key), down);
-  if (down && !event.repeat) {
-    LatchPresses(static_cast<u16>(event.key));
+  if (index < 256 && !event.repeat) {
+    key_held_[index] = false;
+  }
+  SetKeyState(index, true);
+  if (!event.repeat) {
+    LatchPresses(index);
   }
 }
 
@@ -457,10 +498,6 @@ void KeyboardMousePad::OnChar(const InputEvent& event) {
 }
 
 void KeyboardMousePad::OnButton(const InputEvent& event, bool down) {
-  if (!IsEnabled() || (down && !focused_.load(std::memory_order_relaxed))) {
-    return;
-  }
-  std::lock_guard lock(mutex_);
   VirtualKey key = VirtualKey::kNone;
   switch (event.button) {
     case MouseButton::kLeft:
@@ -481,9 +518,28 @@ void KeyboardMousePad::OnButton(const InputEvent& event, bool down) {
     case MouseButton::kNone:
       return;
   }
-  SetKeyState(std::to_underlying(key), down);
-  if (down && !IsPassthrough()) {
-    LatchPresses(std::to_underlying(key));
+  const u16 index = std::to_underlying(key);
+  if (!down) {
+    std::lock_guard lock(mutex_);
+    if (index < 256) {
+      key_held_[index] = false;
+    }
+    if (!IsEnabled()) {
+      return;
+    }
+    SetKeyState(index, false);
+    return;
+  }
+  if (!IsEnabled() || !focused_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  std::lock_guard lock(mutex_);
+  if (index < 256) {
+    key_held_[index] = false;
+  }
+  SetKeyState(index, true);
+  if (!IsPassthrough()) {
+    LatchPresses(index);
   }
 }
 
@@ -500,6 +556,7 @@ void KeyboardMousePad::OnFocusLost() {
   pointer_lock_.store(false, std::memory_order_relaxed);
   std::lock_guard lock(mutex_);
   std::memset(key_down_, 0, sizeof(key_down_));
+  std::memset(key_held_, 0, sizeof(key_held_));
   pressed_ = 0;
   mouse_dx_ = 0.0f;
   mouse_dy_ = 0.0f;

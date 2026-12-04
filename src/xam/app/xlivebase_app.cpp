@@ -14,6 +14,7 @@
 #include "xam/categories.h"
 #include <rex/platform/thread.h>
 #include <rex/xam/title_lifecycle.h>
+#include "xam/live_hooks_internal.h"
 #include "xam/stub_log.h"
 
 namespace rex {
@@ -27,6 +28,9 @@ XLiveBaseApp::XLiveBaseApp(const XAMKernelInterfaces& title) : rex::xam::XAMAppl
 
 kernel::X_HRESULT XLiveBaseApp::DispatchMessageSync(u32 message, u32 buffer_ptr,
                                                     u32 buffer_length) {
+  if (const auto answer = live::AppMessage(GetAppID(), message, buffer_ptr, buffer_length)) {
+    return *answer;
+  }
   auto buffer = membase_.TranslateVirtual(buffer_ptr);
   switch (message) {
     case 0x00058004: {
@@ -47,6 +51,11 @@ kernel::X_HRESULT XLiveBaseApp::DispatchMessageSync(u32 message, u32 buffer_ptr,
       REXXAM_DEBUG("CXLiveLogon::GetServiceInfo({:08X}, {:08X})", buffer_ptr, buffer_length);
       // XONLINE_E_LOGON_NO_NETWORK_CONNECTION
       return 0x80151802;
+    }
+    case 0x0005800E: {
+      // Mute-list query polled every frame in online rooms; return X_E_FAIL quietly
+      // instead of spamming REXXAM_FAIL every frame.
+      return kernel::X_E_FAIL;
     }
     case 0x00058020: {
       REX_XAM_STUB("CXLiveFriends::Enumerate({:08X}, {:08X})", buffer_ptr, buffer_length);

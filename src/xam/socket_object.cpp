@@ -38,6 +38,10 @@
 #include <WinSock2.h>
 
 #include <WS2tcpip.h>
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -535,6 +539,7 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
   if (ret < 0) {
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
+  bound_seen.store(true, std::memory_order_relaxed);
 
   return kernel::X_STATUS_SUCCESS;
 }
@@ -748,6 +753,67 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
     SetSendError(*this);
   }
   return ret;
+}
+
+int SocketObject::SendToEndpoint(u8* buf, u32 buf_len, u32 flags, const LiveEndpoint& to) const {
+  if (buf_len > kMaxSocketLength) {
+    return -1;
+  }
+  sockaddr_in nto;
+  live::ToSockaddr(to, nto);
+
+  int ret;
+  do {
+    ret = socket.SendTo(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
+                        reinterpret_cast<const sockaddr*>(&nto), static_cast<i32>(sizeof(nto)));
+  } while (ret == -1 && WaitToRetry(*this, SocketReady::kWrite));
+  if (ret == -1) {
+    SetSendError(*this);
+  }
+  return ret;
+}
+
+int SocketObject::RecvFromEndpoint(u8* buf, u32 buf_len, u32 flags, LiveEndpoint* from,
+                                   u32* from_len) const {
+  if (buf_len > kMaxSocketLength) {
+    return -1;
+  }
+  if (UnboundDatagram(*this)) {
+    return -1;
+  }
+  sockaddr_in nfrom{};
+  i32 nfromlen = sizeof(sockaddr_in);
+  int ret;
+  do {
+    nfromlen = sizeof(sockaddr_in);
+    ret = socket.RecvFrom(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
+                          reinterpret_cast<sockaddr*>(&nfrom), &nfromlen);
+  } while (ret == -1 && WaitToRetry(*this, SocketReady::kRead));
+  if (from) {
+    *from = live::FromSockaddr(nfrom);
+  }
+  if (from_len) {
+    *from_len = static_cast<u32>(nfromlen);
+  }
+  return ret;
+}
+
+bool SocketObject::DisableConnReset(u32* error) const {
+#if REX_PLATFORM_WIN32
+  BOOL report = FALSE;
+  DWORD returned = 0;
+  if (WSAIoctl(static_cast<SOCKET>(socket.GetHandle()), SIO_UDP_CONNRESET, &report, sizeof(report),
+               nullptr, 0, &returned, nullptr, nullptr) == SOCKET_ERROR) {
+    if (error) {
+      *error = static_cast<u32>(WSAGetLastError());
+    }
+    return false;
+  }
+  return true;
+#else
+  (void)error;
+  return true;
+#endif
 }
 
 void ShutdownSockets(kernel::IObjectTable& table) {

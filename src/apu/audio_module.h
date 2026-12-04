@@ -21,6 +21,7 @@
 #include <rex/app_info.h>
 #include <rex/logging/log_category.h>
 #include <rex/module.h>
+#include <rex/netplay/audio_control.h>
 
 #include "apu/audio_system.h"
 
@@ -29,7 +30,7 @@ namespace rex::apu {
 /** Serves the audio system, selects its drivers at Init and stops them at Shutdown. */
 class AudioModule final : public IModule {
  public:
-  REX_MODULE_SERVES(::rex::apu::IAudioSystem)
+  REX_MODULE_SERVES(::rex::apu::IAudioSystem, ::rex::netplay::IAudioTitleControl)
 
   std::string_view GetName() const override { return "rexapu"; }
   std::span<const InterfaceType> GetRequiredInterfaces() const override;

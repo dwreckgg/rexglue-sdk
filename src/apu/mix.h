@@ -37,6 +37,12 @@ struct StereoWeights {
   f32 scale = 0.58578644f;
 };
 
+/**
+ * Legacy 5.1-to-stereo downmix weights (fl + bl + 0.5 * fc, divided by 2.5). Paired with the
+ * 2.5x make-up gain and OutputGain soft limiter when apu.limiter is enabled.
+ */
+inline constexpr StereoWeights kLegacyStereoWeights{0.5f, 1.0f, 0.0f, 1.0f / 2.5f};
+
 /** Periods a stream may stay over apu.peak_limit before the guard silences it. */
 inline constexpr u32 kPeakPeriods = 2;
 
@@ -54,6 +60,13 @@ void MixSurround(f32* output, const f32* planar, size_t count, const SurroundWei
                  f32 gain);
 
 /**
+ * Interleaves six sequential channels with surround weights and gain applied, without clamping
+ * (for downstream soft-limiting via OutputGain).
+ */
+void MixSurroundUnclamped(f32* output, const f32* planar, size_t count,
+                          const SurroundWeights& weights, f32 gain);
+
+/**
  * Folds six sequential channels to interleaved stereo with the gain applied. Results are clamped
  * to the range -1 to 1.
  *
@@ -65,6 +78,13 @@ void MixSurround(f32* output, const f32* planar, size_t count, const SurroundWei
  */
 void MixStereo(f32* output, const f32* planar, size_t count, const StereoWeights& weights,
                f32 gain);
+
+/**
+ * Folds six sequential channels to interleaved stereo with gain applied, without clamping
+ * (for downstream soft-limiting via OutputGain).
+ */
+void MixStereoUnclamped(f32* output, const f32* planar, size_t count, const StereoWeights& weights,
+                        f32 gain);
 
 /**
  * Multiplies six sequential channels by a gain that moves in equal steps to the new level,

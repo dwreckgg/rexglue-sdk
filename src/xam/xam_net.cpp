@@ -10,8 +10,10 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <span>
 #include <utility>
@@ -39,6 +41,7 @@
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/heap.h>
 #include "xam/argument_check.h"
+#include "xam/live_hooks_internal.h"
 #include "xam/stub_log.h"
 #include "xam/xam_bodies.h"
 #include "xam/xam_state.h"
@@ -761,29 +764,35 @@ u32 NetDll_socket_entry([[maybe_unused]] u32 caller, u32 af, u32 type, u32 proto
   if (af > 0xFF) {
     // WSAEAFNOSUPPORT
     CurrentThread().SetLastError(0x273F);
+    live::ErrDetail(0x273F);
     return -1;
   }
   if (type > 0xFF) {
     // WSAESOCKTNOSUPPORT
     CurrentThread().SetLastError(0x273C);
+    live::ErrDetail(0x273C);
     return -1;
   }
   if (protocol > 0xFF) {
     // WSAEPROTONOSUPPORT
     CurrentThread().SetLastError(0x273B);
+    live::ErrDetail(0x273B);
     return -1;
   }
   auto& table = CurrentTitle().objects;
   auto added = table.Emplace<SocketObject>(kernel::AddOptions{}, SocketAddressFamily(af),
                                            SocketType(type), SocketProtocol(protocol));
   if (!added) {
-    CurrentThread().SetLastError(kernel::xboxkrnl::RtlNtStatusToDosError(kernel::ToXStatus(added)));
+    const u32 error = kernel::xboxkrnl::RtlNtStatusToDosError(kernel::ToXStatus(added));
+    CurrentThread().SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
   if (kernel::XFAILED((*table.Get<SocketObject>(*added)).Initialize())) {
     const u32 error = rex::platform::GetSocketError();
     kernel::CloseOwned(table, *added);
     CurrentThread().SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
 
@@ -793,12 +802,14 @@ u32 NetDll_socket_entry([[maybe_unused]] u32 caller, u32 af, u32 type, u32 proto
 u32 NetDll_closesocket_entry([[maybe_unused]] u32 caller, u32 socket_handle) {
   auto socket = GetSocket(socket_handle);
   if (!socket) {
+    live::ErrDetail(kWSAENOTSOCK);
     return -1;
   }
 
   socket->CancelReceive();
   if (!socket->Cancel() || !CurrentTitle().objects.Close(socket_handle)) {
     CurrentThread().SetLastError(kWSAENOTSOCK);
+    live::ErrDetail(kWSAENOTSOCK);
     return -1;
   }
   return 0;
@@ -857,38 +868,77 @@ u32 NetDll_ioctlsocket_entry([[maybe_unused]] u32 caller, u32 socket_handle, u32
                              MappedVoid arg_ptr) {
   auto socket = GetSocket(socket_handle);
   if (!socket) {
+    live::ErrDetail(kWSAENOTSOCK);
     return -1;
   }
 
   kernel::X_STATUS status = socket->IOControl(cmd, arg_ptr);
   if (kernel::XFAILED(status)) {
-    SetCallError(*socket);
+    const u32 error = CallError(*socket);
+    CurrentThread().SetLastError(error);
+    live::ErrDetail(error);
     return -1;
   }
 
   return 0;
 }
 
+namespace {
+
+// A socket whose bind the address hook answered stops reporting an undeliverable loopback datagram
+// as a reset (WSAECONNRESET, 10054) on its next receive. Failure is logged and non-fatal.
+void ConnResetOff(const SocketObject& socket) {
+  u32 error = 0;
+  if (socket.DisableConnReset(&error)) {
+    live::Detail([] { return std::string("connreset=off"); });
+  } else {
+    live::Detail([error] { return "connreset=failed err=" + std::to_string(error); });
+  }
+}
+
+}  // namespace
+
 u32 NetDll_bind_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<XSOCKADDR_IN> name,
                       u32 namelen) {
   auto socket = GetSocket(socket_handle);
   if (!socket) {
+    live::ErrDetail(kWSAENOTSOCK);
     return -1;
   }
 
   N_XSOCKADDR_IN native_name(name);
-
-  const u32 port = native_name.sin_port;
-  if (port > 0 && port < 1024) {
-    native_name.sin_port = static_cast<u16>(port + 10000);
-    REXXAM_WARN("NetDll_bind: port {} requires privileges, remapping to port {}", port,
-                port + 10000);
+  live::Detail([&] {
+    return "addr=" + live::Dotted(static_cast<u32>(native_name.sin_addr)) +
+           std::format(" port={}", static_cast<u16>(native_name.sin_port));
+  });
+  const LiveAddress host = live::MapAddress(
+      LiveRoute::kBind,
+      {static_cast<u32>(native_name.sin_addr), static_cast<u16>(native_name.sin_port)});
+  if (host.kind == LiveAddressKind::kUse) {
+    native_name.sin_addr = host.endpoint.address;
+    native_name.sin_port = host.endpoint.port;
+    live::Detail([&] {
+      return "host=" + live::Dotted(host.endpoint.address) +
+             std::format(":{}", host.endpoint.port);
+    });
+  } else {
+    const u32 port = native_name.sin_port;
+    if (port > 0 && port < 1024) {
+      native_name.sin_port = static_cast<u16>(port + 10000);
+      REXXAM_WARN("NetDll_bind: port {} requires privileges, remapping to port {}", port,
+                  port + 10000);
+    }
   }
 
   kernel::X_STATUS status = socket->Bind(&native_name, namelen);
   if (kernel::XFAILED(status)) {
-    CurrentThread().SetLastError(IsValidNameLength(namelen) ? CallError(*socket) : kWSAEFAULT);
+    const u32 error = IsValidNameLength(namelen) ? CallError(*socket) : kWSAEFAULT;
+    CurrentThread().SetLastError(error);
+    live::ErrDetail(error);
     return -1;
+  }
+  if (host.kind == LiveAddressKind::kUse) {
+    ConnResetOff(*socket);
   }
 
   return 0;
@@ -1141,11 +1191,13 @@ u32 NetDll_recvfrom_entry([[maybe_unused]] u32 caller, u32 socket_handle, Mapped
                           MappedU32 fromlen_ptr) {
   auto socket = GetSocket(socket_handle);
   if (!socket) {
+    live::ErrDetail(kWSAENOTSOCK);
     return -1;
   }
 
   if (buf_len > kMaxSocketLength) {
     CurrentThread().SetLastError(kWSAEFAULT);
+    live::ErrDetail(kWSAEFAULT);
     return -1;
   }
 
@@ -1154,8 +1206,37 @@ u32 NetDll_recvfrom_entry([[maybe_unused]] u32 caller, u32 socket_handle, Mapped
     native_from = *from_ptr;
   }
   u32 native_fromlen = fromlen_ptr ? fromlen_ptr.GetValue() : 0;
-  int ret =
-      socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
+  int ret;
+  if (live::AddressAsked()) {
+    LiveEndpoint seen;
+    ret = socket->RecvFromEndpoint(buf_ptr, buf_len, flags, &seen,
+                                   fromlen_ptr ? &native_fromlen : nullptr);
+    if (ret != -1 && from_ptr) {
+      const LiveAddress guest_from = live::MapAddress(LiveRoute::kRecvFrom, seen);
+      const LiveEndpoint shown =
+          guest_from.kind == LiveAddressKind::kUse ? guest_from.endpoint : seen;
+      live::Detail([&] {
+        return "from=" + live::Dotted(seen.address) + std::format(":{}", seen.port);
+      });
+      if (guest_from.kind == LiveAddressKind::kUse) {
+        live::Detail([&] {
+          return "guest=" + live::Dotted(shown.address) + std::format(":{}", shown.port);
+        });
+      }
+      native_from.sin_family = 2;  // AF_INET
+      native_from.sin_addr = shown.address;
+      native_from.sin_port = shown.port;
+    }
+  } else {
+    ret = socket->RecvFrom(buf_ptr, buf_len, flags, &native_from,
+                           fromlen_ptr ? &native_fromlen : nullptr);
+    if (ret != -1 && from_ptr) {
+      live::Detail([&] {
+        return "from=" + live::Dotted(static_cast<u32>(native_from.sin_addr)) +
+               std::format(":{}", static_cast<u16>(native_from.sin_port));
+      });
+    }
+  }
 
   if (from_ptr) {
     from_ptr->sin_family = native_from.sin_family;
@@ -1168,7 +1249,9 @@ u32 NetDll_recvfrom_entry([[maybe_unused]] u32 caller, u32 socket_handle, Mapped
   }
 
   if (ret == -1) {
-    SetCallError(*socket);
+    const u32 error = CallError(*socket);
+    CurrentThread().SetLastError(error);
+    live::ErrDetail(error);
   }
 
   return ret;
@@ -1197,18 +1280,71 @@ u32 NetDll_sendto_entry([[maybe_unused]] u32 caller, u32 socket_handle, MappedVo
                         u32 buf_len, u32 flags, GuestPtrT<XSOCKADDR_IN> to_ptr, u32 to_len) {
   auto socket = GetSocket(socket_handle);
   if (!socket) {
+    live::ErrDetail(kWSAENOTSOCK);
     return -1;
   }
 
   if (buf_len > kMaxSocketLength) {
     CurrentThread().SetLastError(kWSAEFAULT);
+    live::ErrDetail(kWSAEFAULT);
     return -1;
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
+  live::Detail([&] {
+    return "to=" + live::Dotted(static_cast<u32>(native_to.sin_addr)) +
+           std::format(":{}", static_cast<u16>(native_to.sin_port));
+  });
+  const LiveAddress host = live::MapAddress(
+      LiveRoute::kSendTo,
+      {static_cast<u32>(native_to.sin_addr), static_cast<u16>(native_to.sin_port)});
+  if (host.kind == LiveAddressKind::kDrop) {
+    return buf_len;
+  }
+  if (host.kind == LiveAddressKind::kUse) {
+    live::Detail([&] {
+      return "host=" + live::Dotted(host.endpoint.address) +
+             std::format(":{}", host.endpoint.port);
+    });
+    if (live::BindBeforeSend(true, socket->IsBound())) {
+      const LiveAddress local = live::MapAddress(LiveRoute::kBind, live::kAnyLocal);
+      if (local.kind != LiveAddressKind::kUse) {
+        CurrentThread().SetLastError(kWSAEINVAL);
+        live::ErrDetail(kWSAEINVAL);
+        return -1;
+      }
+      N_XSOCKADDR_IN native_local;
+      native_local.sin_family = 2;  // AF_INET
+      native_local.sin_addr = local.endpoint.address;
+      native_local.sin_port = local.endpoint.port;
+      std::memset(native_local.x_sin_zero, 0, sizeof(native_local.x_sin_zero));
+      live::Detail([&] {
+        return "bound=" + live::Dotted(local.endpoint.address) +
+               std::format(":{}", local.endpoint.port);
+      });
+      const kernel::X_STATUS status = socket->Bind(&native_local, sizeof(native_local));
+      if (kernel::XFAILED(status)) {
+        const u32 error = CallError(*socket);
+        CurrentThread().SetLastError(error);
+        live::ErrDetail(error);
+        return -1;
+      }
+      ConnResetOff(*socket);
+    }
+    const int ret = socket->SendToEndpoint(buf_ptr, buf_len, flags, host.endpoint);
+    if (ret == -1) {
+      const u32 error = CallError(*socket);
+      CurrentThread().SetLastError(error);
+      live::ErrDetail(error);
+    }
+    return ret;
+  }
+
   const int ret = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
   if (ret == -1) {
-    SetCallError(*socket);
+    const u32 error = CallError(*socket);
+    CurrentThread().SetLastError(error);
+    live::ErrDetail(error);
   }
   return ret;
 }
@@ -1227,13 +1363,13 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
 }  // namespace xam
 }  // namespace rex
 
-REX_XAM_BODY(__imp__NetDll_XNetStartup, rex::xam::NetDll_XNetStartup_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_XNetStartup, rex::xam::NetDll_XNetStartup_entry, kNet)
 REX_XAM_BODY(__imp__NetDll_XNetCleanup, rex::xam::NetDll_XNetCleanup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetGetOpt, rex::xam::NetDll_XNetGetOpt_entry)
-REX_XAM_BODY(__imp__NetDll_XNetRandom, rex::xam::NetDll_XNetRandom_entry)
-REX_XAM_BODY(__imp__NetDll_WSAStartup, rex::xam::NetDll_WSAStartup_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_XNetRandom, rex::xam::NetDll_XNetRandom_entry, kNet)
+REX_XAM_LIVE_BODY(__imp__NetDll_WSAStartup, rex::xam::NetDll_WSAStartup_entry, kNet)
 REX_XAM_BODY(__imp__NetDll_WSACleanup, rex::xam::NetDll_WSACleanup_entry)
-REX_XAM_BODY(__imp__NetDll_WSAGetLastError, rex::xam::NetDll_WSAGetLastError_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_WSAGetLastError, rex::xam::NetDll_WSAGetLastError_entry, kNet)
 REX_XAM_BODY(__imp__NetDll_WSARecvFrom, rex::xam::NetDll_WSARecvFrom_entry)
 REX_XAM_BODY(__imp__NetDll_WSASendTo, rex::xam::NetDll_WSASendTo_entry)
 REX_XAM_BODY(__imp__NetDll_WSAGetOverlappedResult, rex::xam::NetDll_WSAGetOverlappedResult_entry)
@@ -1243,27 +1379,30 @@ REX_XAM_BODY(__imp__NetDll_WSACreateEvent, rex::xam::NetDll_WSACreateEvent_entry
 REX_XAM_BODY(__imp__NetDll_WSACloseEvent, rex::xam::NetDll_WSACloseEvent_entry)
 REX_XAM_BODY(__imp__NetDll_WSAResetEvent, rex::xam::NetDll_WSAResetEvent_entry)
 REX_XAM_BODY(__imp__NetDll_WSASetEvent, rex::xam::NetDll_WSASetEvent_entry)
-REX_XAM_BODY(__imp__NetDll_XNetGetTitleXnAddr, rex::xam::NetDll_XNetGetTitleXnAddr_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_XNetGetTitleXnAddr, rex::xam::NetDll_XNetGetTitleXnAddr_entry,
+                  kNet)
 REX_XAM_BODY(__imp__NetDll_XNetGetDebugXnAddr, rex::xam::NetDll_XNetGetDebugXnAddr_entry)
 REX_XAM_BODY(__imp__NetDll_XNetXnAddrToMachineId, rex::xam::NetDll_XNetXnAddrToMachineId_entry)
 REX_XAM_BODY(__imp__NetDll_XNetInAddrToString, rex::xam::NetDll_XNetInAddrToString_entry)
-REX_XAM_BODY(__imp__NetDll_XNetXnAddrToInAddr, rex::xam::NetDll_XNetXnAddrToInAddr_entry)
-REX_XAM_BODY(__imp__NetDll_XNetInAddrToXnAddr, rex::xam::NetDll_XNetInAddrToXnAddr_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_XNetXnAddrToInAddr, rex::xam::NetDll_XNetXnAddrToInAddr_entry,
+                  kNet)
+REX_XAM_LIVE_BODY(__imp__NetDll_XNetInAddrToXnAddr, rex::xam::NetDll_XNetInAddrToXnAddr_entry,
+                  kNet)
 REX_XAM_BODY(__imp__NetDll_XNetSetSystemLinkPort, rex::xam::NetDll_XNetSetSystemLinkPort_entry)
 REX_XAM_BODY(__imp__NetDll_XNetGetEthernetLinkStatus,
              rex::xam::NetDll_XNetGetEthernetLinkStatus_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsLookup, rex::xam::NetDll_XNetDnsLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsRelease, rex::xam::NetDll_XNetDnsRelease_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosServiceLookup, rex::xam::NetDll_XNetQosServiceLookup_entry)
-REX_XAM_BODY(__imp__NetDll_XNetQosRelease, rex::xam::NetDll_XNetQosRelease_entry)
-REX_XAM_BODY(__imp__NetDll_XNetQosListen, rex::xam::NetDll_XNetQosListen_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_XNetQosRelease, rex::xam::NetDll_XNetQosRelease_entry, kNet)
+REX_XAM_LIVE_BODY(__imp__NetDll_XNetQosListen, rex::xam::NetDll_XNetQosListen_entry, kNet)
 REX_XAM_BODY(__imp__NetDll_inet_addr, rex::xam::NetDll_inet_addr_entry)
-REX_XAM_BODY(__imp__NetDll_socket, rex::xam::NetDll_socket_entry)
-REX_XAM_BODY(__imp__NetDll_closesocket, rex::xam::NetDll_closesocket_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_socket, rex::xam::NetDll_socket_entry, kNet)
+REX_XAM_LIVE_BODY(__imp__NetDll_closesocket, rex::xam::NetDll_closesocket_entry, kNet)
 REX_XAM_BODY(__imp__NetDll_shutdown, rex::xam::NetDll_shutdown_entry)
 REX_XAM_BODY(__imp__NetDll_setsockopt, rex::xam::NetDll_setsockopt_entry)
-REX_XAM_BODY(__imp__NetDll_ioctlsocket, rex::xam::NetDll_ioctlsocket_entry)
-REX_XAM_BODY(__imp__NetDll_bind, rex::xam::NetDll_bind_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_ioctlsocket, rex::xam::NetDll_ioctlsocket_entry, kNet)
+REX_XAM_LIVE_BODY(__imp__NetDll_bind, rex::xam::NetDll_bind_entry, kNet)
 REX_XAM_BODY(__imp__NetDll_connect, rex::xam::NetDll_connect_entry)
 REX_XAM_BODY(__imp__NetDll_getsockname, rex::xam::NetDll_getsockname_entry)
 REX_XAM_BODY(__imp__NetDll_getsockopt, rex::xam::NetDll_getsockopt_entry)
@@ -1271,10 +1410,39 @@ REX_XAM_BODY(__imp__NetDll_listen, rex::xam::NetDll_listen_entry)
 REX_XAM_BODY(__imp__NetDll_accept, rex::xam::NetDll_accept_entry)
 REX_XAM_BODY(__imp__NetDll_select, rex::xam::NetDll_select_entry)
 REX_XAM_BODY(__imp__NetDll_recv, rex::xam::NetDll_recv_entry)
-REX_XAM_BODY(__imp__NetDll_recvfrom, rex::xam::NetDll_recvfrom_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_recvfrom, rex::xam::NetDll_recvfrom_entry, kNet)
 REX_XAM_BODY(__imp__NetDll_send, rex::xam::NetDll_send_entry)
-REX_XAM_BODY(__imp__NetDll_sendto, rex::xam::NetDll_sendto_entry)
+REX_XAM_LIVE_BODY(__imp__NetDll_sendto, rex::xam::NetDll_sendto_entry, kNet)
 REX_XAM_BODY(__imp__NetDll___WSAFDIsSet, rex::xam::NetDll___WSAFDIsSet_entry)
 REX_XAM_BODY(__imp__NetDll_WSASetLastError, rex::xam::NetDll_WSASetLastError_entry)
 
 REX_XAM_BODY(__imp__NetDll_WSACancelOverlappedIO, rex::xam::NetDll_WSACancelOverlappedIO_entry)
+
+// 13-argument NetDll_XNetQosLookup body consulting the Live `net` hook first.
+namespace {
+REX_FUNC(rex_xam_body___imp__NetDll_XNetQosLookup) {
+  namespace live = ::rex::xam::live;
+  if (live::Active()) {
+    constexpr rex::u32 kPointers =
+        (1u << 2) | (1u << 3) | (1u << 4) | (1u << 6) | (1u << 7) | (1u << 12);
+    std::array<rex::u32, 13> args{};
+    for (size_t i = 0; i < args.size(); ++i) {
+      args[i] = static_cast<rex::u32>(rex::ppc::ArgTranslator::GetIntegerArgumentValue(ctx, base, i));
+    }
+    const rex::u32 return_address = static_cast<rex::u32>(ctx.lr);
+    if (const auto answer = live::Consult(live::Ask::kNet, "NetDll_XNetQosLookup", args, base)) {
+      ctx.r3.u64 = *answer;
+      live::After("NetDll_XNetQosLookup", args, *answer, return_address);
+      live::EmitResult("NetDll_XNetQosLookup", args, kPointers, *answer, true);
+      return;
+    }
+    live::Emit("NetDll_XNetQosLookup", args, kPointers, "stub", false);
+  }
+  static constinit ::std::atomic_flag rex_stub_seen_;
+  ::rex::log::detail::WriteStub(::rex::log::xam, rex_stub_seen_, "__imp__NetDll_XNetQosLookup", {});
+}
+::rex::xam::XAMBodyRegistrar rex_xam_registrar___imp__NetDll_XNetQosLookup{
+    "__imp__NetDll_XNetQosLookup", &rex_xam_body___imp__NetDll_XNetQosLookup};
+}  // namespace
+
+REX_XAM_LIVE_NET_STUB_BODY(__imp__XNetLogonGetTitleID)

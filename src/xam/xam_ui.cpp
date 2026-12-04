@@ -41,6 +41,7 @@
 #include <rex/kernel/object/notification_broadcaster.h>
 #include "xam/xam_module.h"
 #include "xam/xam_state.h"
+#include "xam/live_hooks_internal.h"
 #include "xam/xam_bodies.h"
 
 namespace rex {
@@ -226,6 +227,20 @@ u32 ShowMessageBox(MappedWString title_ptr, MappedWString text_ptr, u32 button_c
     buttons.push_back(rex::string::ToUTF8(button));
   }
 
+  {
+    std::string logged_text;
+    logged_text.reserve(text_str.size());
+    for (char c : text_str) {
+      if (c == '\n') {
+        logged_text += "\\n";
+      } else {
+        logged_text += c;
+      }
+    }
+    REXXAM_INFO("XamShowMessageBoxUI title \"{}\" text \"{}\" buttons {}", title, logged_text,
+                buttons.size());
+  }
+
   kernel::X_RESULT result;
   if (GetXAMSettings().headless->Get() || !HasWindow()) {
     auto run = [result_ptr, active_button]() -> kernel::X_RESULT {
@@ -399,10 +414,11 @@ u32 XamShowCommunitySessionsUI_entry([[maybe_unused]] u32 r3, [[maybe_unused]] u
 }  // namespace rex
 
 REX_XAM_BODY(__imp__XamIsUIActive, rex::xam::XamIsUIActive_entry)
-REX_XAM_BODY(__imp__XamShowMessageBoxUI, rex::xam::XamShowMessageBoxUI_entry)
-REX_XAM_BODY(__imp__XamShowKeyboardUI, rex::xam::XamShowKeyboardUI_entry)
-REX_XAM_BODY(__imp__XamShowDeviceSelectorUI, rex::xam::XamShowDeviceSelectorUI_entry)
-REX_XAM_BODY(__imp__XamShowDirtyDiscErrorUI, rex::xam::XamShowDirtyDiscErrorUI_entry)
+REX_XAM_LIVE_BODY(__imp__XamShowMessageBoxUI, rex::xam::XamShowMessageBoxUI_entry, kUi)
+REX_XAM_LIVE_BODY(__imp__XamShowKeyboardUI, rex::xam::XamShowKeyboardUI_entry, kUi)
+REX_XAM_LIVE_BODY(__imp__XamShowDeviceSelectorUI, rex::xam::XamShowDeviceSelectorUI_entry, kUi)
+REX_XAM_LIVE_BODY(__imp__XamShowDirtyDiscErrorUI, rex::xam::XamShowDirtyDiscErrorUI_entry, kUi)
 REX_XAM_BODY(__imp__XamShowPartyUI, rex::xam::XamShowPartyUI_entry)
 REX_XAM_BODY(__imp__XamShowCommunitySessionsUI, rex::xam::XamShowCommunitySessionsUI_entry)
-REX_XAM_BODY(__imp__XamShowMessageBoxUIEx, rex::xam::XamShowMessageBoxUIEx_entry)
+REX_XAM_LIVE_BODY(__imp__XamShowMessageBoxUIEx, rex::xam::XamShowMessageBoxUIEx_entry, kUi)
+REX_XAM_LIVE_STUB_BODY(__imp__XamShowGamerCardUIForXUID)

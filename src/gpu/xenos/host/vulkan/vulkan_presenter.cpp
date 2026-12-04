@@ -1372,6 +1372,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
   }
+  RecordHostPresent();
   switch (present_result) {
     case VK_SUCCESS:
       return PaintResult::kPresented;

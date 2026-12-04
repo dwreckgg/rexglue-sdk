@@ -11,6 +11,7 @@
 
 #include <bit>
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstring>
 #include <sstream>
@@ -20,6 +21,7 @@
 #include <rex/math.h>
 #include <rex/assert.h>
 #include <rex/platform/perf.h>
+#include "gpu/xenos/d3d12/blend_factor_select.h"
 #include "gpu/xenos/d3d12/command_processor.h"
 #include "gpu/xenos/physical_memory.h"
 #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
@@ -172,6 +174,7 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
+    NoteGuestWrite();
     return true;
   };
 
@@ -1527,6 +1530,7 @@ bool D3D12CommandProcessor::SetupContext() {
 void D3D12CommandProcessor::ShutdownContext() {
   window_title_state_.store(0, std::memory_order_release);
   AwaitAllQueueOperationsCompletion();
+  GpuTimingShutdown();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -1790,24 +1794,27 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_up_to_date_ = false;
 }
 
-void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+bool D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                       u32 frontbuffer_height) {
   REX_PROFILE_SCOPE("gpu");
+  ++gpu_timing_window_frames_;
+  ++gpu_timing_log_frames_;
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
   if (!graphics_system_)
-    return;
+    return false;
   gpu::Presenter* presenter = graphics_system_->GetHostPresenter();
   if (!presenter) {
     REXGPU_ERROR("IssueSwap: presenter is null");
-    return;
+    return false;
   }
 
   if (!BeginSubmission(true)) {
     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
-    return;
+    return false;
   }
+  GpuTimingZone(GpuZone::kSwap);
 
   D3D12_SHADER_RESOURCE_VIEW_DESC swap_texture_srv_desc;
   xenos::TextureFormat frontbuffer_format;
@@ -1816,12 +1823,11 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
       texture_cache_->RequestSwapTexture(swap_texture_srv_desc, frontbuffer_format,
                                          &frontbuffer_width_unscaled, &frontbuffer_height_unscaled);
   if (!swap_texture_resource) {
-    const auto& regs = *register_file_;
-    auto fetch = regs.GetTextureFetch(0);
+    auto fetch = GetSwapTextureFetch();
     REXGPU_ERROR(
         "IssueSwap: RequestSwapTexture failed, fetch0: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
         fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
-    return;
+    return false;
   }
   D3D12_RESOURCE_DESC swap_texture_desc = swap_texture_resource->GetDesc();
   // Swap textures may be allocation padded, so use the swap packet region scaled to the source.
@@ -1879,7 +1885,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
   TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
 
-  presenter->RefreshGuestOutput(
+  const bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
        guest_output_height](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
@@ -2129,6 +2135,13 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
 
   // End the frame even without presenting, to prevent leaking per frame resources.
   EndSubmission(true);
+  return refreshed;
+}
+
+void D3D12CommandProcessor::PrefetchFrameUploads() {
+  if (shared_memory_ && GetXenosSettings().gpu_upload_prefetch.Get() && BeginSubmission(true)) {
+    shared_memory_->PrefetchFrameUploads(true);
+  }
 }
 
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
@@ -2238,6 +2251,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   u32 normalized_color_mask =
       pixel_shader ? draw_state::GetNormalizedColorMask(regs, pixel_shader->GetWritesColorTargets())
                    : 0;
+  GpuTimingZone(GpuZone::kRenderTargets);
   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
     return false;
@@ -2278,7 +2292,9 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   u32 used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+  GpuTimingZone(GpuZone::kTextures);
   texture_cache_->RequestTextures(used_texture_mask);
+  GpuTimingZone(GpuZone::kDraw);
 
   // Bind the pipeline after everything that may bind other pipelines.
   if (current_guest_pipeline_ != pipeline_handle) {
@@ -2328,7 +2344,8 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   scissor.extent[0] *= draw_resolution_scale_x;
   scissor.extent[1] *= draw_resolution_scale_y;
 
-  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
+  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control,
+                           normalized_color_mask);
 
   UpdateSystemConstantValues(memexport_used, primitive_polygonal,
                              primitive_processing_result.line_loop_closing_index,
@@ -2722,6 +2739,7 @@ bool D3D12CommandProcessor::IssueCopy() {
   if (!BeginSubmission(true)) {
     return false;
   }
+  GpuTimingZone(GpuZone::kResolves);
   ReadbackResolveMode readback_mode =
       GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
   if (readback_mode == ReadbackResolveMode::kDisabled) {
@@ -3132,6 +3150,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     submission_open_ = true;
 
     deferred_command_list_.Reset();
+    GpuTimingBeginSubmission();
 
     ff_viewport_update_needed_ = true;
     ff_scissor_update_needed_ = true;
@@ -3236,6 +3255,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
 
     // Resources with queued barriers may be destroyed between frames, so submit barriers now.
     SubmitBarriers();
+    GpuTimingEndSubmission();
 
     ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
 
@@ -3262,6 +3282,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     }
 
     direct_queue->Signal(submission_fence_, submission_current_++);
+    total_command_submissions_.fetch_add(1, std::memory_order_relaxed);
 
     submission_open_ = false;
 
@@ -3335,7 +3356,8 @@ void D3D12CommandProcessor::ClearCommandAllocatorCache() {
 
 void D3D12CommandProcessor::UpdateFixedFunctionState(
     const draw_state::HostViewport& viewport_info, const draw_state::Scissor& scissor,
-    bool primitive_polygonal, xenos::reg::RB_DEPTHCONTROL normalized_depth_control) {
+    bool primitive_polygonal, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+    u32 normalized_color_mask) {
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -3359,12 +3381,32 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   if (render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
     const xenos::RegisterFile& regs = *register_file_;
 
-    f32 blend_factor[] = {
+    xenos::reg::RB_BLENDCONTROL blendcontrol[4];
+    for (u32 i = 0; i < 4; ++i) {
+      blendcontrol[i] =
+          regs.Get<xenos::reg::RB_BLENDCONTROL>(xenos::reg::RB_BLENDCONTROL::kRTRegisterIndices[i]);
+    }
+    const f32 constant_rgba[4] = {
         regs.Get<f32>(xenos::Register::RB_BLEND_RED),
         regs.Get<f32>(xenos::Register::RB_BLEND_GREEN),
         regs.Get<f32>(xenos::Register::RB_BLEND_BLUE),
         regs.Get<f32>(xenos::Register::RB_BLEND_ALPHA),
     };
+    const u32 color_rt_mask = HostBlendColorRtMask(
+        normalized_color_mask, render_target_cache_->GetLastUpdateBoundRenderTargets());
+    f32 blend_factor[4];
+    const HostBlendFactorChoice choice = SelectHostBlendFactor(
+        blendcontrol, color_rt_mask, GetD3D12Settings().constant_alpha_blend_factor.Get(),
+        constant_rgba, blend_factor);
+    if (choice == HostBlendFactorChoice::kMixed) {
+      static std::atomic<bool> s_mixed_blend_factor_logged{false};
+      if (!s_mixed_blend_factor_logged.load(std::memory_order_relaxed) &&
+          !s_mixed_blend_factor_logged.exchange(true)) {
+        REXGPU_WARN(
+            "Draw mixes constant-color and constant-alpha blend factors across color render "
+            "targets; keeping (R, G, B, A) blend factor (logged once)");
+      }
+    }
     // Bit pattern comparison instead of != so NaN does not invalidate it on every draw.
     ff_blend_factor_update_needed_ |= !AreBitsEqual(ff_blend_factor_, blend_factor);
     if (ff_blend_factor_update_needed_) {
@@ -3486,6 +3528,53 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
     for (u32 i = 0; i < 4; ++i) {
       if (color_infos[i].color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
         flags |= DXBCShaderTranslator::kSysFlagConvertColor0ToGamma << i;
+      }
+    }
+  }
+  // Min / max blending with a SRC_ALPHA source factor (C9a): apply in pixel shader before host
+  // min / max blend in both RTV and ROV paths.
+  for (u32 i = 0; i < 4; ++i) {
+    if (!((normalized_color_mask >> (4 * i)) & 0b1111)) {
+      continue;
+    }
+    auto blend_control =
+        regs.Get<xenos::reg::RB_BLENDCONTROL>(xenos::reg::RB_BLENDCONTROL::kRTRegisterIndices[i]);
+    bool color_min_max = blend_control.color_comb_fcn == xenos::BlendOp::kMin ||
+                         blend_control.color_comb_fcn == xenos::BlendOp::kMax;
+    bool alpha_min_max = blend_control.alpha_comb_fcn == xenos::BlendOp::kMin ||
+                         blend_control.alpha_comb_fcn == xenos::BlendOp::kMax;
+    auto reads_src_alpha = [](xenos::BlendFactor factor) {
+      return factor == xenos::BlendFactor::kSrcAlpha ||
+             factor == xenos::BlendFactor::kOneMinusSrcAlpha ||
+             factor == xenos::BlendFactor::kSrcAlphaSaturate;
+    };
+    bool color_blend_reads_src_alpha =
+        !color_min_max && (reads_src_alpha(blend_control.color_srcblend) ||
+                           reads_src_alpha(blend_control.color_destblend));
+    bool alpha_src_is_src_alpha = blend_control.alpha_srcblend == xenos::BlendFactor::kSrcAlpha ||
+                                  blend_control.alpha_srcblend == xenos::BlendFactor::kSrcColor;
+    bool color_emulated = !color_min_max ||
+                          ((blend_control.color_srcblend == xenos::BlendFactor::kSrcAlpha ||
+                            blend_control.color_srcblend == xenos::BlendFactor::kOne) &&
+                           blend_control.color_destblend == xenos::BlendFactor::kOne);
+    bool alpha_emulated = !alpha_min_max ||
+                          (((alpha_src_is_src_alpha && !color_blend_reads_src_alpha) ||
+                            blend_control.alpha_srcblend == xenos::BlendFactor::kOne) &&
+                           blend_control.alpha_destblend == xenos::BlendFactor::kOne);
+    if (color_min_max && blend_control.color_srcblend == xenos::BlendFactor::kSrcAlpha) {
+      flags |= DXBCShaderTranslator::kSysFlagMinMaxSrcAlphaColor0 << i;
+    }
+    if (alpha_min_max && alpha_src_is_src_alpha && !color_blend_reads_src_alpha) {
+      flags |= DXBCShaderTranslator::kSysFlagMinMaxSrcAlphaAlpha0 << i;
+    }
+    if (!color_emulated || !alpha_emulated) {
+      static std::atomic<bool> s_min_max_factors_logged{false};
+      if (!s_min_max_factors_logged.load(std::memory_order_relaxed) &&
+          !s_min_max_factors_logged.exchange(true)) {
+        REXGPU_WARN(
+            "Min / max blending with factors that are not emulated (RB_BLENDCONTROL{} = {:08X}): "
+            "only SRC_ALPHA or ONE source and ONE destination are applied (logged once)",
+            i, blend_control.value);
       }
     }
   }
@@ -4681,6 +4770,7 @@ void D3D12CommandProcessor::WriteGuestOcclusionResult(xenos::DepthSampleCounts* 
   }
   u32 clamped = samples > static_cast<u64>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(samples);
   WriteSampleCounts(*sample_counts, clamped);
+  NoteGuestWrite();
 }
 
 void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,

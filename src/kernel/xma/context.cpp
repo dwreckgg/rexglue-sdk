@@ -177,14 +177,8 @@ void XMAContext::ResetDecoderState() {
     av_context_->channels = 0;
   }
   raw_frame_.fill(0);
-  decoded_frame_.fill(0);
-  carry_frame_.fill(0);
-  carry_valid_ = false;
-  pending_output_limit_ = 0;
-  pending_start_skip_ = 0;
   current_frame_remaining_subframes_ = 0;
-  loop_frame_output_limit_ = 0;
-  loop_start_skip_pending_ = false;
+  loop_seam_.Reset();
 }
 
 void XMAContext::Disable() {
@@ -220,7 +214,6 @@ void XMAContext::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
   const u32 loop_start = std::max(kBitsPerPacketHeader, data->loop_start);
 
   data->input_buffer_read_offset = loop_start;
-  loop_start_skip_pending_ = true;
 
   if (data->loop_count < 255) {
     data->loop_count--;
@@ -397,45 +390,27 @@ void XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
     return;
   }
 
-  if (loop_frame_output_limit_ > 0) {
-    const u8 total_subframes = (kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo;
-    const u8 consumed = total_subframes - current_frame_remaining_subframes_;
-    if (consumed >= loop_frame_output_limit_) {
-      remaining_subframe_blocks_in_output_buffer_ -= data->output_buffer_padding;
-      current_frame_remaining_subframes_ = 0;
-      loop_frame_output_limit_ = 0;
-      return;
-    }
-  }
-
-  const u8 subframe_decode_count_min = std::max(static_cast<u32>(1), data->subframe_decode_count);
-  i8 subframes_to_write = std::min(static_cast<i8>(current_frame_remaining_subframes_),
-                                   static_cast<i8>(subframe_decode_count_min));
-
-  if (loop_frame_output_limit_ > 0) {
-    const u8 total_subframes = (kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo;
-    const u8 consumed = total_subframes - current_frame_remaining_subframes_;
-    const i8 remaining_until_limit = static_cast<i8>(loop_frame_output_limit_ - consumed);
-    if (subframes_to_write > remaining_until_limit) {
-      subframes_to_write = remaining_until_limit;
-    }
-  }
-
-  const i8 raw_frame_read_offset = static_cast<i8>(
-      static_cast<i32>((kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo) -
-      current_frame_remaining_subframes_);
+  const u8 effective_sdc =
+      static_cast<u8>(std::max(static_cast<u32>(1), data->subframe_decode_count));
+  const u8 frame_blocks =
+      static_cast<u8>((kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo);
+  const XmaConsumePlan plan =
+      PlanXmaConsume(loop_seam_, current_frame_remaining_subframes_, effective_sdc, frame_blocks);
+  const i8 subframes_to_write = static_cast<i8>(plan.write);
+  const i8 raw_frame_read_offset = plan.read_offset;
   REX_ASSERT(raw_frame_read_offset >= 0);
 
-  output_rb->Write(
-      raw_frame_.data() + static_cast<i64>(kOutputBytesPerBlock) * raw_frame_read_offset,
-      static_cast<size_t>(subframes_to_write) * kOutputBytesPerBlock);
+  if (subframes_to_write > 0) {
+    output_rb->Write(
+        raw_frame_.data() + static_cast<i64>(kOutputBytesPerBlock) * raw_frame_read_offset,
+        static_cast<size_t>(subframes_to_write) * kOutputBytesPerBlock);
+  }
 
-  const i8 headroom = (current_frame_remaining_subframes_ - subframes_to_write == 0)
-                          ? static_cast<i8>(data->output_buffer_padding)
-                          : i8{0};
+  const i8 headroom =
+      (plan.remaining == 0) ? static_cast<i8>(data->output_buffer_padding) : i8{0};
 
   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write + headroom;
-  current_frame_remaining_subframes_ -= subframes_to_write;
+  current_frame_remaining_subframes_ = plan.remaining;
 }
 
 int XMAContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
@@ -620,44 +595,28 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   const u32 padding_start =
       static_cast<u8>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size));
 
-  decoded_frame_.fill(0);
+  raw_frame_.fill(0);
 
-  if (PrepareDecoder(data->sample_rate, static_cast<bool>(data->is_stereo)) == 1) {
-    // A reopened codec restarts its output, so the carried tail is stale.
-    carry_valid_ = false;
-  }
+  PrepareDecoder(data->sample_rate, static_cast<bool>(data->is_stereo));
   PreparePacket(packet_info.current_frame_size, padding_start);
   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
   if (decoded) {
     ConvertFrame(reinterpret_cast<const u8**>(&av_frame_->data), static_cast<bool>(data->is_stereo),
-                 decoded_frame_.data());
+                 raw_frame_.data());
+    current_frame_remaining_subframes_ = 4 << data->is_stereo;
 
-    const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data->is_stereo;
-    const size_t carry_bytes = (kBytesPerFrameChannel << data->is_stereo) - pad_bytes;
-
-    const u8 decoded_output_limit =
-        is_loop_end_frame ? static_cast<u8>((data->loop_subframe_end + 1) << data->is_stereo) : 0;
-    const u8 decoded_start_skip =
-        loop_start_skip_pending_ ? static_cast<u8>(data->loop_subframe_skip << data->is_stereo) : 0;
-    loop_start_skip_pending_ = false;
-
-    if (carry_valid_) {
-      std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
-      std::memcpy(raw_frame_.data() + carry_bytes, decoded_frame_.data(), pad_bytes);
-
-      current_frame_remaining_subframes_ = 4 << data->is_stereo;
-      loop_frame_output_limit_ = pending_output_limit_;
-      current_frame_remaining_subframes_ -=
-          std::min(pending_start_skip_, current_frame_remaining_subframes_);
+    // Loop end: keep up to coded subframe loop_subframe_end of this frame, then drop through
+    // coded subframe loop_subframe_skip - 1 of the loop start frame (accounting for the
+    // 192-sample decoder lag).
+    if (is_loop_end_frame) {
+      loop_seam_.Start(data->loop_subframe_end, data->loop_subframe_skip,
+                       static_cast<bool>(data->is_stereo));
     }
-
-    std::memcpy(carry_frame_.data(), decoded_frame_.data() + pad_bytes, carry_bytes);
-    carry_valid_ = true;
-    pending_output_limit_ = decoded_output_limit;
-    pending_start_skip_ = decoded_start_skip;
-  } else {
-    // A skipped frame breaks adjacency, so the carry is discarded.
-    carry_valid_ = false;
+  } else if (is_loop_end_frame) {
+    // Loop end frame decode failed (no output), while the jump below still runs: preserve this
+    // pass's skip counted from the next successful decode's output.
+    loop_seam_.StartAfterLostEndFrame(data->loop_subframe_end, data->loop_subframe_skip,
+                                      static_cast<bool>(data->is_stereo));
   }
 
   if (is_loop_end_frame) {

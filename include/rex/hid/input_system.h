@@ -36,10 +36,28 @@ class REX_HID_API InputSettings final : public SettingOwner {
               kInitOnly);
   REX_SETTING(bool, shared_pads, false, "Every pad feeds user 0", kInitOnly);
   REX_SETTING(bool, vibration, true, "Allow vibration");
+  REX_SETTING(bool, pad_vibration_p1, true,
+              "Player 1 controller vibration (off: the motors never run)");
+  REX_SETTING(bool, pad_vibration_p2, true,
+              "Player 2 controller vibration (off: the motors never run)");
+  REX_SETTING(bool, pad_vibration_p3, true,
+              "Player 3 controller vibration (off: the motors never run)");
+  REX_SETTING(bool, pad_vibration_p4, true,
+              "Player 4 controller vibration (off: the motors never run)");
+  REX_SETTING(std::string, pad_remap_p1, "",
+              "Player 1 controller remap: target=source pairs, e.g. A=B,B=A");
+  REX_SETTING(std::string, pad_remap_p2, "",
+              "Player 2 controller remap: target=source pairs, e.g. A=B,B=A");
+  REX_SETTING(std::string, pad_remap_p3, "",
+              "Player 3 controller remap: target=source pairs, e.g. A=B,B=A");
+  REX_SETTING(std::string, pad_remap_p4, "",
+              "Player 4 controller remap: target=source pairs, e.g. A=B,B=A");
   REX_SETTING(bool, guide_button, false, "Pass the guide button to the title");
   REX_SETTING(f64, left_stick_deadzone, 0.0, "Left stick deadzone", Range{0.0, 0.99});
   REX_SETTING(f64, right_stick_deadzone, 0.0, "Right stick deadzone", Range{0.0, 0.99});
   REX_SETTING(bool, mnk_mode, false, "Keyboard and mouse act as a pad");
+  REX_SETTING(i32, mnk_user_index, 0, "User slot for keyboard and mouse pad (0 to 3)",
+              Range{0.0, 3.0});
   REX_SETTING(bool, mnk_mouse, false, "The mouse moves the right stick");
   REX_SETTING(f64, mnk_sensitivity, 1.0, "Mouse to stick sensitivity", Range{0.01, 100.0});
   REX_SETTING(bool, mnk_passthrough, false, "Keys reach the title as keystrokes");

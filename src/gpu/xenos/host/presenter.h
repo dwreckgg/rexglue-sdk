@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -28,7 +29,9 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/gpu/xenos_title_control.h>
 #include <rex/math.h>
+#include <rex/pace_stats.h>
 #include <rex/platform.h>
 #include <rex/types.h>
 #include "gpu/xenos/host/overlay.h"
@@ -155,6 +158,18 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   /** Requests repainting with the UI when there is UI to draw. */
   void RequestOverlayPaint() override;
 
+  /**
+   * Captures the latest guest output image (before window scaling and overlays) as R8G8B8X8 pixels.
+   * Callable from any thread.
+   */
+  virtual bool CaptureGuestOutput(CapturedFrame& image_out) {
+    (void)image_out;
+    return false;
+  }
+
+  /** Total host presents completed since presenter creation. Any thread. */
+  u64 GetHostPresentCount() const { return host_present_count_.load(std::memory_order_relaxed); }
+
  protected:
   /**
    * Sets the host and surface from the Window the presenter is attached to.
@@ -208,6 +223,8 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
     u32 display_aspect_ratio_x;
     u32 display_aspect_ratio_y;
     bool is_8bpc;
+    u32 lag_swap_index = 0;
+    pace_stats::LagGpuSwap lag_gpu{};
 
     GuestOutputProperties() { SetToInactive(); }
 
@@ -222,6 +239,8 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
       display_aspect_ratio_x = 0;
       display_aspect_ratio_y = 0;
       is_8bpc = false;
+      lag_swap_index = 0;
+      lag_gpu = {};
     }
   };
 
@@ -365,6 +384,27 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
    * instead of the cvar, so both keep the same value until the next reconnection.
    */
   bool GetPaintConnectionVsync() const { return surface_paint_connection_vsync_; }
+
+  const XenosGraphicsDriverBase& GetDriver() const { return driver_; }
+
+  void RecordHostPresent() { host_present_count_.fetch_add(1, std::memory_order_relaxed); }
+
+  static u32 Packed10bpcRGBTo8bpcBytes(u32 rgb10) {
+    if constexpr (std::endian::native == std::endian::big) {
+      return (static_cast<u32>(static_cast<f32>(rgb10 & 0x3FF) * (255.0f / 1023.0f) + 0.5f) << 24) |
+             (static_cast<u32>(static_cast<f32>((rgb10 >> 10) & 0x3FF) * (255.0f / 1023.0f) + 0.5f)
+              << 16) |
+             (static_cast<u32>(static_cast<f32>((rgb10 >> 20) & 0x3FF) * (255.0f / 1023.0f) + 0.5f)
+              << 8) |
+             static_cast<u32>(0xFF);
+    }
+    return static_cast<u32>(static_cast<f32>(rgb10 & 0x3FF) * (255.0f / 1023.0f) + 0.5f) |
+           (static_cast<u32>(static_cast<f32>((rgb10 >> 10) & 0x3FF) * (255.0f / 1023.0f) + 0.5f)
+            << 8) |
+           (static_cast<u32>(static_cast<f32>((rgb10 >> 20) & 0x3FF) * (255.0f / 1023.0f) + 0.5f)
+            << 16) |
+           (static_cast<u32>(0xFF) << 24);
+  }
 
  private:
   enum class PaintMode : u8 {
@@ -594,6 +634,7 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   std::array<GuestOutputProperties, kGuestOutputMailboxSize> guest_output_properties_;
   /** Accessed only by refreshing, true when the last refresh contained an image. */
   bool guest_output_active_last_refresh_ = false;
+  std::atomic<u64> host_present_count_{0};
 
   /**
    * Ordered by Z order, then by time of addition.

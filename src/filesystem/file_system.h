@@ -24,6 +24,7 @@
 #include <rex/filesystem/directory.h>
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_system.h>
+#include <rex/netplay/file_overlay.h>
 
 #include "filesystem/provider.h"
 
@@ -54,6 +55,8 @@ class FileSystem final : public IFileSystem {
   [[nodiscard]] Result<void> Rename(IFile& file, std::string_view to, bool replace_existing,
                                     IFile* root = nullptr) override;
   [[nodiscard]] Result<VolumeStat> GetVolume(std::string_view path) override;
+  [[nodiscard]] Result<void> ReplaceFileWithOverlay(
+      std::string_view path, std::shared_ptr<netplay::IFileOverlaySource> source);
 
  private:
   [[nodiscard]] Result<void> Move(Node& node, std::string_view to, bool replace_existing,

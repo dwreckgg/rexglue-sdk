@@ -50,6 +50,13 @@ class REX_APU_API AudioSettings final : public SettingOwner {
   REX_SETTING(f64, lfe, 1.0, "LFE level on a surround device", Range{0.0, 2.0});
   REX_SETTING(bool, force_stereo, false,
               "Open the device with 2 channels and fold the mix to stereo", kInitOnly);
+  REX_SETTING(std::string, speakers, "auto",
+              "Speaker layout: auto (follow the device), stereo, or surround (5.1)",
+              Allowed("auto", "stereo", "surround"), kInitOnly);
+  REX_SETTING(bool, follow_speed, false,
+              "Online: slow audio playback with the game instead of crackling");
+  REX_SETTING(bool, limiter, false,
+              "Apply soft peak limiter and stereo downmix make-up gain on the output mix");
   REX_SETTING(f64, peak_limit, 0.0, "Silence a stream that stays above this peak, 0 is off",
               Range{0.0, 8.0});
   REX_SETTING(u32, max_queued_frames, 8, "Frames a stream may queue", Range{4, 64}, kLockedInGame);

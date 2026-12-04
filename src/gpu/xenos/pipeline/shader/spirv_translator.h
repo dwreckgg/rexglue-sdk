@@ -287,6 +287,10 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     u32 vertex_index_max;
     f32 tessellation_factor_range_min;
     f32 tessellation_factor_range_max;
+
+    // Xenos applies blend factors before min / max; bit i multiplies RT i RGB by source alpha,
+    // bit 4 + i multiplies RT i alpha by source alpha.
+    u32 min_max_src_alpha;
   };
 
   enum ConstantBuffer : u8 {
@@ -1081,6 +1085,7 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     kSystemConstantEDRAMRTKeepMask,
     kSystemConstantEDRAMRTClamp,
     kSystemConstantEDRAMBlendConstant,
+    kSystemConstantMinMaxSrcAlpha,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;

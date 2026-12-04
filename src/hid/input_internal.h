@@ -60,6 +60,7 @@ struct Device {
   rex::hid::PadDevice pad;
   bool synthetic = false; /**< Keyboard and mouse and the idle pad take no ordinal. */
   bool counts = true;     /**< Counts as a connected pad of its user. */
+  u32 synthetic_user = 0; /**< Target user slot (0 to 3) for synthetic devices when !shared. */
   u16 seen_buttons = 0;   /**< The buttons down at the last read. */
   u32 ordinal = 0;
 };
@@ -250,6 +251,9 @@ class KeyboardMousePad final : public rex::hid::IInputDriver {
 
   void OnEvent(InputEvent& event);
 
+  /** Masks every key and mouse button currently held down until its release event. */
+  void HoldKeysDownNow();
+
   /** Logs bindings that did not parse and reloads the keys. UI thread only. */
   void RefreshBinds();
 
@@ -272,6 +276,7 @@ class KeyboardMousePad final : public rex::hid::IInputDriver {
   std::array<std::vector<KeyChord>, kBindCount> binds_;
   u32 bind_generation_ = 0;
   bool key_down_[256] = {};
+  bool key_held_[256] = {};
   u16 pressed_ = 0;
   f32 mouse_dx_ = 0.0f;
   f32 mouse_dy_ = 0.0f;

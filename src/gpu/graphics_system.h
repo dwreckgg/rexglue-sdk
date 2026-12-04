@@ -17,6 +17,7 @@
 #include <rex/overlay_renderer.h>
 #include <rex/gpu/graphics_driver.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/gpu/xenos_title_control.h>
 #include <rex/utility.h>
 
 #include <rex/logging/log_category.h>
@@ -28,7 +29,9 @@ REXLOG_TABLE(kGraphicsLog, gpu)
 namespace rex::gpu {
 
 /** Runs the graphics driver and routes the Vd calls. The app starts and stops it. */
-class GraphicsSystem final : public rex::gpu::IGraphicsSystem, public IGraphicsControl {
+class GraphicsSystem final : public rex::gpu::IGraphicsSystem,
+                             public IGraphicsControl,
+                             public rex::gpu::IXenosTitleControl {
  public:
   GraphicsSystem();
   ~GraphicsSystem() override;
@@ -49,6 +52,19 @@ class GraphicsSystem final : public rex::gpu::IGraphicsSystem, public IGraphicsC
   void WriteRegister(u32 index, u32 value) override;
   void OnSurfaceResized(u32 width, u32 height) override;
   void SetUIPump(MoveOnlyFunction<bool(std::chrono::milliseconds)> serve) override;
+
+  // IXenosTitleControl
+  u64 SwapCount() const override;
+  u32 GuestWriteProgress() const override;
+  bool WaitForGuestWriteProgress(u32 seen, u32 timeout_us) override;
+  void SetSwapPostEffect(std::string_view effect) override;
+  void SetReadbackResolve(std::string_view mode) override;
+  void SetLagMarksEnabled(bool on) override;
+  u32 DrainLagMarks(pace_stats::LagPresentMark* out, u32 max_count) override;
+  u64 LagMarksDropped() const override;
+  u32 LastGuestSwap(i64* qpc_out) const override;
+  bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;
+  bool CaptureGuestOutput(CapturedFrame& out) override;
 
   /**
    * Starts the present thread.

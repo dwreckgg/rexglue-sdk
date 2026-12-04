@@ -62,7 +62,13 @@ void SDL3AudioDriver::Shutdown() {
 }
 
 Result<u32> SDL3AudioDriver::OpenDevice(u32 channels, AudioFill fill) {
-  CloseDevice();
+  return OpenDeviceWithMode(channels, true, std::move(fill));
+}
+
+Result<u32> SDL3AudioDriver::OpenDeviceWithMode(u32 channels, bool allow_stereo_fallback,
+                                                AudioFill fill) {
+  std::lock_guard lock(stream_mutex_);
+  CloseDeviceLocked();
   fill_ = std::move(fill);
   SDL_AudioSpec spec = {};
   spec.freq = static_cast<int>(kAudioSampleRate);
@@ -72,42 +78,73 @@ Result<u32> SDL3AudioDriver::OpenDevice(u32 channels, AudioFill fill) {
   stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &OnPull, this);
   if (!stream_) {
     channels_ = 0;
+    device_channels_.store(0, std::memory_order_release);
+    fill_ = nullptr;
     return Err<u32>(ErrorCategory::kPlatform,
                     std::format("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError()));
   }
   SDL_AudioSpec device = {};
-  if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, nullptr) &&
-      device.channels <= 2 && channels > 2) {
+  const bool have_device_spec =
+      SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, nullptr);
+  const u32 reported_device_channels =
+      (have_device_spec && device.channels > 0) ? static_cast<u32>(device.channels) : channels;
+  device_channels_.store(reported_device_channels, std::memory_order_release);
+
+  if (allow_stereo_fallback && have_device_spec && device.channels > 0 && device.channels <= 2 &&
+      channels > 2) {
     SDL_DestroyAudioStream(stream_);
     spec.channels = 2;
     channels_ = 2;
     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &OnPull, this);
     if (!stream_) {
       channels_ = 0;
+      device_channels_.store(0, std::memory_order_release);
+      fill_ = nullptr;
       return Err<u32>(ErrorCategory::kPlatform,
                       std::format("SDL_OpenAudioDeviceStream() stereo failed: {}", SDL_GetError()));
     }
   }
+  REXAPU_INFO("Audio output: device_channels={} stream_channels={} fallback={}",
+              reported_device_channels, channels_, allow_stereo_fallback ? "auto" : "disabled");
   if (!SDL_ResumeAudioStreamDevice(stream_)) {
     const std::string why = SDL_GetError();
-    CloseDevice();
+    CloseDeviceLocked();
     return Err<u32>(ErrorCategory::kPlatform,
                     std::format("SDL_ResumeAudioStreamDevice() failed: {}", why));
   }
   return channels_;
 }
 
-void SDL3AudioDriver::CloseDevice() {
+void SDL3AudioDriver::CloseDeviceLocked() {
   if (stream_) {
     SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
   }
   channels_ = 0;
+  device_channels_.store(0, std::memory_order_release);
   fill_ = nullptr;
 }
 
+void SDL3AudioDriver::CloseDevice() {
+  std::lock_guard lock(stream_mutex_);
+  CloseDeviceLocked();
+}
+
 bool SDL3AudioDriver::IsDeviceLost() const {
+  std::lock_guard lock(stream_mutex_);
   return stream_ && SDL_GetAudioStreamDevice(stream_) == 0;
+}
+
+u32 SDL3AudioDriver::GetDeviceChannels() const {
+  return device_channels_.load(std::memory_order_acquire);
+}
+
+bool SDL3AudioDriver::SetFrequencyRatio(f32 ratio) {
+  std::lock_guard lock(stream_mutex_);
+  if (!stream_) {
+    return false;
+  }
+  return SDL_SetAudioStreamFrequencyRatio(stream_, ratio);
 }
 
 void SDL3AudioDriver::Pull(SDL_AudioStream* stream, int additional_amount) {

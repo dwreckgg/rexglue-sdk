@@ -30,6 +30,7 @@
 #endif
 
 #include <format>
+#include "xam/live_hooks_internal.h"
 #include "xam/xam_bodies.h"
 
 namespace rex {
@@ -37,8 +38,8 @@ namespace xam {
 
 using namespace rex::kernel;
 
-u32 EnumerateItems(u32 handle, u32 flags, MappedVoid buffer_ptr, u32* items_returned,
-                   u32 overlapped_ptr) {
+u32 EnumerateItems(u32 handle, u32 flags, MappedVoid buffer_ptr, u32 buffer_size,
+                   u32* items_returned, u32 overlapped_ptr) {
   REX_ASSERT(flags == 0);
 
   if (!CurrentTitle().objects.Get<EnumeratorObject>(handle)) {
@@ -73,6 +74,19 @@ u32 EnumerateItems(u32 handle, u32 flags, MappedVoid buffer_ptr, u32* items_retu
     return result;
   } else if (overlapped_ptr) {
     REX_ASSERT(!items_returned);
+    if (live_hooks().enumerate_later) {
+      if (const auto later = live::LaterEnumerate(handle, buffer_ptr.GetGuestAddress(), buffer_size,
+                                                  overlapped_ptr)) {
+        if (*later != kernel::X_ERROR_IO_PENDING) {
+          CurrentTitle().overlapped_dispatcher.Complete(
+              overlapped_ptr,
+              {.result = *later,
+               .extended_error = kernel::XHRESULTFromWin32(*later),
+               .length = 0});
+        }
+        return kernel::X_ERROR_IO_PENDING;
+      }
+    }
     CurrentTitle().overlapped_dispatcher.CompleteDeferred(
         overlapped_ptr, [run = std::move(run)]() mutable {
           u32 extended_error = 0;
@@ -92,12 +106,12 @@ u32 EnumerateItems(u32 handle, u32 flags, MappedVoid buffer_ptr, u32* items_retu
   }
 }
 
-u32 XamEnumerate_entry(u32 handle, u32 flags, MappedVoid buffer, [[maybe_unused]] u32 buffer_length,
+u32 XamEnumerate_entry(u32 handle, u32 flags, MappedVoid buffer, u32 buffer_length,
                        MappedU32 items_returned, GuestPtrT<kernel::XOVERLAPPED> overlapped) {
   u32 item_count = 0;
-  auto result =
-      EnumerateItems(handle, flags, buffer, !overlapped.GetGuestAddress() ? &item_count : nullptr,
-                     overlapped.GetGuestAddress());
+  auto result = EnumerateItems(handle, flags, buffer, buffer_length,
+                               !overlapped.GetGuestAddress() ? &item_count : nullptr,
+                               overlapped.GetGuestAddress());
   if (!overlapped && items_returned) {
     *items_returned = item_count;
   }
@@ -131,7 +145,7 @@ u32 XamGetPrivateEnumStructureFromHandle_entry(u32 handle, MappedU32 out_object_
 }  // namespace xam
 }  // namespace rex
 
-REX_XAM_BODY(__imp__XamEnumerate, rex::xam::XamEnumerate_entry)
+REX_XAM_LIVE_BODY(__imp__XamEnumerate, rex::xam::XamEnumerate_entry, kNone)
 REX_XAM_BODY(__imp__XamCreateEnumeratorHandle, rex::xam::XamCreateEnumeratorHandle_entry)
 REX_XAM_BODY(__imp__XamGetPrivateEnumStructureFromHandle,
              rex::xam::XamGetPrivateEnumStructureFromHandle_entry)

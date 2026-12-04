@@ -23,6 +23,24 @@ void MixSurround(f32* output, const f32* planar, size_t count, const SurroundWei
   }
 }
 
+void MixSurroundUnclamped(f32* output, const f32* planar, size_t count,
+                          const SurroundWeights& weights, f32 gain) {
+  const f32 level[6] = {gain,
+                        gain,
+                        weights.center * gain,
+                        weights.lfe * gain,
+                        weights.surround * gain,
+                        weights.surround * gain};
+  for (size_t channel = 0; channel < 6; ++channel) {
+    const f32* in = planar + channel * count;
+    f32* out = output + channel;
+    const f32 weight = level[channel];
+    for (size_t n = 0; n < count; ++n) {
+      out[n * 6] = in[n] * weight;
+    }
+  }
+}
+
 void MixStereo(f32* output, const f32* planar, size_t count, const StereoWeights& weights,
                f32 gain) {
   const f32* fl = planar;
@@ -38,6 +56,22 @@ void MixStereo(f32* output, const f32* planar, size_t count, const StereoWeights
     const f32 right = (fr[n] + mid + br[n] * weights.surround) * scale;
     output[n * 2] = std::clamp(left, -1.0f, 1.0f);
     output[n * 2 + 1] = std::clamp(right, -1.0f, 1.0f);
+  }
+}
+
+void MixStereoUnclamped(f32* output, const f32* planar, size_t count, const StereoWeights& weights,
+                        f32 gain) {
+  const f32* fl = planar;
+  const f32* fr = planar + count;
+  const f32* fc = planar + 2 * count;
+  const f32* lf = planar + 3 * count;
+  const f32* bl = planar + 4 * count;
+  const f32* br = planar + 5 * count;
+  const f32 scale = weights.scale * gain;
+  for (size_t n = 0; n < count; ++n) {
+    const f32 mid = fc[n] * weights.center + lf[n] * weights.lfe;
+    output[n * 2] = (fl[n] + mid + bl[n] * weights.surround) * scale;
+    output[n * 2 + 1] = (fr[n] + mid + br[n] * weights.surround) * scale;
   }
 }
 

@@ -20,6 +20,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/object/object_table.h>
+#include "xam/live_hooks_internal.h"
 #include "xam/xam_bodies.h"
 
 namespace rex {
@@ -101,9 +102,9 @@ void XNotifyPositionUI_entry([[maybe_unused]] u32 position) {}
 }  // namespace xam
 }  // namespace rex
 
-REX_XAM_BODY(__imp__XamNotifyCreateListener, rex::xam::XamNotifyCreateListener_entry)
+REX_XAM_LIVE_BODY(__imp__XamNotifyCreateListener, rex::xam::XamNotifyCreateListener_entry, kNone)
 REX_XAM_BODY(__imp__XamNotifyCreateListenerInternal,
              rex::xam::XamNotifyCreateListenerInternal_entry)
-REX_XAM_BODY(__imp__XNotifyGetNext, rex::xam::XNotifyGetNext_entry)
+REX_XAM_LIVE_BODY(__imp__XNotifyGetNext, rex::xam::XNotifyGetNext_entry, kNone)
 REX_XAM_BODY(__imp__XNotifyDelayUI, rex::xam::XNotifyDelayUI_entry)
 REX_XAM_BODY(__imp__XNotifyPositionUI, rex::xam::XNotifyPositionUI_entry)

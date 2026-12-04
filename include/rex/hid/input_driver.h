@@ -41,11 +41,26 @@ class IInputDriver : public IDriver {
   virtual void EnumerateDevices(std::vector<PadDevice>& out) = 0;
 
   /**
+   * Error::code returned with ErrorCategory::kRuntime by TryGetDeviceState when a lock is
+   * contended and the caller should retry later.
+   */
+  static constexpr int kBusyErrorCode = 1;
+
+  /**
    * Reads a pad.
    *
    * @return The raw state, or kNotFound when it disconnected.
    */
   [[nodiscard]] virtual Result<PadState> GetDeviceState(PadDeviceID id) = 0;
+
+  /**
+   * Non-blocking read of a pad for UI raw polling. A driver whose read may contend with a lock
+   * that needs the UI thread overrides this with a try-lock and returns ErrorCategory::kRuntime
+   * with kBusyErrorCode when contended. Default forwards to GetDeviceState.
+   */
+  [[nodiscard]] virtual Result<PadState> TryGetDeviceState(PadDeviceID id) {
+    return GetDeviceState(id);
+  }
 
   /** Returns what a pad has, guide included, or kNotFound. */
   [[nodiscard]] virtual Result<PadCapabilities> GetDeviceCapabilities(PadDeviceID id) = 0;

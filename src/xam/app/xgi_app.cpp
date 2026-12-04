@@ -17,6 +17,7 @@
 #include <rex/xam/achievement_manager.h>
 #include <rex/xam/app_manager.h>
 #include <rex/xam/title_lifecycle.h>
+#include "xam/live_hooks_internal.h"
 #include "xam/stub_log.h"
 
 namespace rex {
@@ -30,6 +31,9 @@ XGIApp::XGIApp(const XAMKernelInterfaces& title, rex::xam::IAchievementManager& 
     : rex::xam::XAMApplet(title, 0xFB), achievements_(achievements) {}
 
 kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 buffer_length) {
+  if (const auto answer = live::AppMessage(GetAppID(), message, buffer_ptr, buffer_length)) {
+    return *answer;
+  }
   switch (message) {
     case 0x000B0006: {
       REX_ASSERT(!buffer_length || buffer_length == 24);

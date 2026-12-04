@@ -920,8 +920,7 @@ VkImageView VulkanTextureCache::RequestSwapTexture(u32& width_scaled_out, u32& h
                                                    u32* width_unscaled_out,
                                                    u32* height_unscaled_out,
                                                    bool* swap_source_needs_rb_swap_out) {
-  const auto& regs = GetRegisterFile();
-  xenos::TextureFetch fetch = regs.GetTextureFetch(0);
+  xenos::TextureFetch fetch = command_processor_.GetSwapTextureFetch();
   TextureKey key;
   GetTextureKeyFromFetchConstant(fetch, key, nullptr);
   if (!key.is_valid || key.base_page == 0 || key.dimension != xenos::DataDimension::k2DOrStacked) {

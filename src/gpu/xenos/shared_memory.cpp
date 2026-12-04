@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -83,6 +84,11 @@ void SharedMemory::ShutdownCommon() {
   system_page_flags_valid_.shrink_to_fit();
   system_page_flags_valid_and_gpu_written_.clear();
   system_page_flags_valid_and_gpu_written_.shrink_to_fit();
+  for (auto& history : upload_history_) {
+    history.clear();
+    history.shrink_to_fit();
+  }
+  upload_prefetch_recording_ = false;
   num_system_page_flags_ = 0;
 }
 
@@ -462,6 +468,12 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t 
     }
   }
 
+  if (upload_prefetch_recording_) {
+    for (size_t merged_index = 0; merged_index < merged_count; ++merged_index) {
+      NoteRequested(merged[merged_index].first, merged[merged_index].second);
+    }
+  }
+
   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_count", static_cast<u32>(request_count));
   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_merged_count", static_cast<u32>(merged_count));
   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_upload_count",
@@ -471,7 +483,86 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t 
     return true;
   }
 
+  u64 pages = 0;
+  for (const auto& range : upload_ranges_) {
+    pages += range.second;
+  }
+  upload_calls_.fetch_add(1, std::memory_order_relaxed);
+  upload_bytes_.fetch_add(pages << page_size_log2_, std::memory_order_relaxed);
   return UploadRanges(upload_ranges_);
+}
+
+void SharedMemory::NoteRequested(u32 start, u32 length) {
+  std::vector<u64>& cur = upload_history_[0];
+  if (cur.empty() || !length) {
+    return;
+  }
+  const u32 first = start >> page_size_log2_;
+  const u32 last = (start + (length - 1)) >> page_size_log2_;
+  for (u32 w = first >> 6; w <= last >> 6; ++w) {
+    const u32 lo = (w == (first >> 6)) ? (first & 63) : 0;
+    const u32 hi = (w == (last >> 6)) ? (last & 63) : 63;
+    cur[w] |= (~static_cast<u64>(0) >> (63 - (hi - lo))) << lo;
+  }
+}
+
+u32 SharedMemory::PrefetchFrameUploads(bool enabled) {
+  upload_prefetch_recording_ = enabled;
+  if (!enabled) {
+    return 0;
+  }
+  const size_t words = num_system_page_flags_;
+  if (!words) {
+    return 0;
+  }
+  if (upload_history_[0].size() != words) {
+    for (auto& history : upload_history_) {
+      history.assign(words, 0);
+    }
+    return 0;
+  }
+  upload_history_[2].swap(upload_history_[1]);
+  upload_history_[1].swap(upload_history_[0]);
+  std::fill(upload_history_[0].begin(), upload_history_[0].end(), 0);
+  upload_ranges_.clear();
+  {
+    auto lock = AcquireLock();
+    for (size_t i = 0; i < words; ++i) {
+      u64 bits = upload_history_[2][i] & ~system_page_flags_valid_[i];
+      while (bits) {
+        const u32 bit = static_cast<u32>(std::countr_zero(bits));
+        const u32 run = static_cast<u32>(std::countr_one(bits >> bit));
+        const u32 page = static_cast<u32>(i) * 64 + bit;
+        if (!upload_ranges_.empty() &&
+            upload_ranges_.back().first + upload_ranges_.back().second == page) {
+          upload_ranges_.back().second += run;
+        } else {
+          upload_ranges_.emplace_back(page, run);
+        }
+        bits &= run == 64 ? 0 : ~(((static_cast<u64>(1) << run) - 1) << bit);
+      }
+    }
+  }
+  if (upload_ranges_.empty()) {
+    return 0;
+  }
+  // Ensure sparse host GPU memory is allocated before uploading.
+  for (const auto& [first_page, page_count] : upload_ranges_) {
+    if (!AllocateHostGPUMemory(first_page << page_size_log2_, page_count << page_size_log2_)) {
+      return 0;
+    }
+  }
+  u32 pages = 0;
+  for (const auto& range : upload_ranges_) {
+    pages += range.second;
+  }
+  upload_calls_.fetch_add(1, std::memory_order_relaxed);
+  upload_bytes_.fetch_add(static_cast<u64>(pages) << page_size_log2_, std::memory_order_relaxed);
+  if (!UploadRanges(upload_ranges_)) {
+    return 0;
+  }
+  prefetch_pages_.fetch_add(pages, std::memory_order_relaxed);
+  return pages;
 }
 
 bool SharedMemory::RequestRange(u32 start, u32 length) {

@@ -34,7 +34,8 @@ namespace rex::gpu {
  */
 class GraphicsModule final : public IModule {
  public:
-  REX_MODULE_SERVES(::rex::gpu::IGraphicsSystem, ::rex::gpu::IGraphicsControl)
+  REX_MODULE_SERVES(::rex::gpu::IGraphicsSystem, ::rex::gpu::IGraphicsControl,
+                    ::rex::gpu::IXenosTitleControl)
 
   std::string_view GetName() const override { return "rexgpu"; }
   std::span<const InterfaceType> GetRequiredInterfaces() const override;

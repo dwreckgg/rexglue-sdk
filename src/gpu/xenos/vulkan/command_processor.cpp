@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -635,6 +636,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
+    NoteGuestWrite();
     return true;
   };
 
@@ -2132,24 +2134,24 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_current_frame_ = UINT32_MAX;
 }
 
-void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+bool VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                        u32 frontbuffer_height) {
   REX_PROFILE_SCOPE("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
   if (!graphics_system_)
-    return;
+    return false;
   gpu::Presenter* presenter = graphics_system_->GetHostPresenter();
   if (!presenter) {
     REXGPU_ERROR("XELOG_GPU PRESENT: NO PRESENTER");
-    return;
+    return false;
   }
 
   // Opens a submission when the swap is the only command in the frame.
   if (!BeginSubmission(true)) {
     REXGPU_ERROR("XELOG_GPU PRESENT: BeginSubmission FAILED");
-    return;
+    return false;
   }
 
   bool skip_present_due_async_placeholder =
@@ -2165,7 +2167,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
           "usage in this frame");
     }
     EndSubmission(true);
-    return;
+    return false;
   }
 
   SwapPostEffect swap_post_effect = GetActualSwapPostEffect();
@@ -2179,7 +2181,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
   if (swap_texture_view == VK_NULL_HANDLE) {
     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
-    return;
+    return false;
   }
   // Swap textures may be allocation padded, so the swap packet frontbuffer region is preferred.
   auto get_active_swap_dimension = [](u32 packet_unscaled, u32 source_unscaled,
@@ -2269,7 +2271,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
   TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
 
-  presenter->RefreshGuestOutput(
+  const bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
        swap_post_effect,
@@ -2756,6 +2758,28 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
 
   // The frame ends even without presenting, otherwise per frame resources leak.
   EndSubmission(true);
+  return refreshed;
+}
+
+void VulkanCommandProcessor::PrefetchFrameUploads() {
+  if (shared_memory_ && GetXenosSettings().gpu_upload_prefetch.Get() && BeginSubmission(true)) {
+    shared_memory_->PrefetchFrameUploads(true);
+  }
+}
+
+bool VulkanCommandProcessor::GetGpuTimingStats(pace_stats::GpuTimingStats* out) const {
+  if (!out) {
+    return false;
+  }
+  *out = pace_stats::GpuTimingStats{};
+  out->command_submissions = submission_current_ > 0 ? submission_current_ - 1 : 0;
+  out->guest_swap_count = GetSwapCount();
+  if (shared_memory_) {
+    out->upload_calls = shared_memory_->GetUploadCalls();
+    out->upload_bytes = shared_memory_->GetUploadBytes();
+    out->prefetch_pages = shared_memory_->GetPrefetchPages();
+  }
+  return true;
 }
 
 bool VulkanCommandProcessor::PushBufferMemoryBarrier(
@@ -4662,6 +4686,7 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(u32 sample_count_address,
   }
   u32 clamped = samples > static_cast<u64>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(samples);
   WriteSampleCounts(*sample_counts, clamped);
+  NoteGuestWrite();
 }
 
 void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submission) {
@@ -5690,6 +5715,57 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   }
   dirty |= system_constants_.flags != flags;
   system_constants_.flags = flags;
+
+  // Min / max blending with a SRC_ALPHA source factor (C9b): apply in fragment shader before host
+  // min / max blend, matching Xenos hardware behavior.
+  u32 min_max_src_alpha = 0;
+  for (u32 i = 0; i < 4; ++i) {
+    if (!((normalized_color_mask >> (4 * i)) & 0b1111)) {
+      continue;
+    }
+    auto blend_control =
+        regs.Get<xenos::reg::RB_BLENDCONTROL>(xenos::reg::RB_BLENDCONTROL::kRTRegisterIndices[i]);
+    bool color_min_max = blend_control.color_comb_fcn == xenos::BlendOp::kMin ||
+                         blend_control.color_comb_fcn == xenos::BlendOp::kMax;
+    bool alpha_min_max = blend_control.alpha_comb_fcn == xenos::BlendOp::kMin ||
+                         blend_control.alpha_comb_fcn == xenos::BlendOp::kMax;
+    auto reads_src_alpha = [](xenos::BlendFactor factor) {
+      return factor == xenos::BlendFactor::kSrcAlpha ||
+             factor == xenos::BlendFactor::kOneMinusSrcAlpha ||
+             factor == xenos::BlendFactor::kSrcAlphaSaturate;
+    };
+    bool color_blend_reads_src_alpha =
+        !color_min_max && (reads_src_alpha(blend_control.color_srcblend) ||
+                           reads_src_alpha(blend_control.color_destblend));
+    bool alpha_src_is_src_alpha = blend_control.alpha_srcblend == xenos::BlendFactor::kSrcAlpha ||
+                                  blend_control.alpha_srcblend == xenos::BlendFactor::kSrcColor;
+    bool color_emulated = !color_min_max ||
+                          ((blend_control.color_srcblend == xenos::BlendFactor::kSrcAlpha ||
+                            blend_control.color_srcblend == xenos::BlendFactor::kOne) &&
+                           blend_control.color_destblend == xenos::BlendFactor::kOne);
+    bool alpha_emulated = !alpha_min_max ||
+                          (((alpha_src_is_src_alpha && !color_blend_reads_src_alpha) ||
+                            blend_control.alpha_srcblend == xenos::BlendFactor::kOne) &&
+                           blend_control.alpha_destblend == xenos::BlendFactor::kOne);
+    if (color_min_max && blend_control.color_srcblend == xenos::BlendFactor::kSrcAlpha) {
+      min_max_src_alpha |= static_cast<u32>(1) << i;
+    }
+    if (alpha_min_max && alpha_src_is_src_alpha && !color_blend_reads_src_alpha) {
+      min_max_src_alpha |= static_cast<u32>(1) << (4 + i);
+    }
+    if (!color_emulated || !alpha_emulated) {
+      static std::atomic<bool> s_min_max_factors_logged{false};
+      if (!s_min_max_factors_logged.load(std::memory_order_relaxed) &&
+          !s_min_max_factors_logged.exchange(true)) {
+        REXGPU_WARN(
+            "Min / max blending with factors that are not emulated (RB_BLENDCONTROL{} = {:08X}): "
+            "only SRC_ALPHA or ONE source and ONE destination are applied (logged once)",
+            i, blend_control.value);
+      }
+    }
+  }
+  dirty |= system_constants_.min_max_src_alpha != min_max_src_alpha;
+  system_constants_.min_max_src_alpha = min_max_src_alpha;
 
   if (flags & (SPIRVShaderTranslator::kSysFlagVertexIndexLoad |
                SPIRVShaderTranslator::kSysFlagComputeOrPrimitiveVertexIndexLoad)) {

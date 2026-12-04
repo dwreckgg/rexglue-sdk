@@ -16,11 +16,14 @@
 #include <utility>
 
 #include <rex/assert.h>
+#include <rex/chrono.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
+#include <rex/pace_stats.h>
 #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
 #include "gpu/xenos/host/d3d12/d3d12_provider.h"
 #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+#include "gpu/xenos/xenos_graphics_driver_base.h"
 #include <rex/utility.h>
 #include <rex/settings_registry.h>
 
@@ -535,8 +538,26 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
     present_flags =
         DXGI_PRESENT_RESTART | (present_sync.allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
   }
-  HRESULT present_result =
-      paint_context_.swap_chain->Present(present_sync.sync_interval, present_flags);
+  HRESULT present_result = S_OK;
+  if (!GetDriver().IsLagMarksEnabled()) {
+    present_result =
+        paint_context_.swap_chain->Present(present_sync.sync_interval, present_flags);
+  } else {
+    pace_stats::LagPresentMark mark;
+    mark.swap_index = guest_output_resource ? guest_output_properties.lag_swap_index : 0;
+    if (guest_output_resource) {
+      mark.gpu = guest_output_properties.lag_gpu;
+    }
+    mark.flags = (paint_context_.swap_chain_allows_tearing ? 1u : 0u) |
+                 (present_sync.sync_interval ? 4u : 0u);
+    mark.qpc_before = static_cast<i64>(Clock::GetHostTickCount());
+    present_result =
+        paint_context_.swap_chain->Present(present_sync.sync_interval, present_flags);
+    mark.qpc_after = static_cast<i64>(Clock::GetHostTickCount());
+    mark.present_hr = static_cast<i32>(present_result);
+    GetDriver().PushLagMark(mark);
+  }
+  RecordHostPresent();
   // Present may enqueue work internally even when it fails.
   paint_context_.present_submission_tracker.NextSubmission();
   switch (present_result) {
@@ -742,6 +763,120 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
   }
 
   return InitializeCommonSurfaceIndependent();
+}
+
+bool D3D12Presenter::CaptureGuestOutput(CapturedFrame& image_out) {
+  Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
+  {
+    u32 guest_output_mailbox_index;
+    std::unique_lock<std::mutex> guest_output_consumer_lock(
+        ConsumeGuestOutput(guest_output_mailbox_index, nullptr, nullptr));
+    if (guest_output_mailbox_index != UINT32_MAX) {
+      guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
+    }
+  }
+  if (!guest_output_resource) {
+    return false;
+  }
+
+  ID3D12Device* device = provider_.GetDevice();
+
+  D3D12_RESOURCE_DESC texture_desc = guest_output_resource->GetDesc();
+  D3D12_TEXTURE_COPY_LOCATION copy_dest;
+  UINT64 copy_dest_size;
+  device->GetCopyableFootprints(&texture_desc, 0, 1, 0, &copy_dest.PlacedFootprint, nullptr,
+                                nullptr, &copy_dest_size);
+
+  D3D12_RESOURCE_DESC buffer_desc;
+  objects::FillBufferResourceDesc(buffer_desc, copy_dest_size, D3D12_RESOURCE_FLAG_NONE);
+  Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+  if (FAILED(device->CreateCommittedResource(&objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE,
+                                             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                             IID_PPV_ARGS(&buffer)))) {
+    REXGPU_ERROR("D3D12Presenter: Failed to create the guest output capture buffer");
+    return false;
+  }
+
+  {
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> command_allocator;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                              IID_PPV_ARGS(&command_allocator)))) {
+      REXGPU_ERROR("D3D12Presenter: Failed to create the guest output capturing command allocator");
+      return false;
+    }
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
+    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, command_allocator.Get(),
+                                         nullptr, IID_PPV_ARGS(&command_list)))) {
+      REXGPU_ERROR("D3D12Presenter: Failed to create the guest output capturing command list");
+      return false;
+    }
+
+    D3D12_RESOURCE_BARRIER barrier;
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barrier.Transition.pResource = guest_output_resource.Get();
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = kGuestOutputInternalState;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if constexpr (kGuestOutputInternalState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+      command_list->ResourceBarrier(1, &barrier);
+    }
+    copy_dest.pResource = buffer.Get();
+    copy_dest.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    D3D12_TEXTURE_COPY_LOCATION copy_source;
+    copy_source.pResource = guest_output_resource.Get();
+    copy_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    copy_source.SubresourceIndex = 0;
+    command_list->CopyTextureRegion(&copy_dest, 0, 0, 0, &copy_source, nullptr);
+    if constexpr (kGuestOutputInternalState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+      command_list->ResourceBarrier(1, &barrier);
+    }
+    if (FAILED(command_list->Close())) {
+      REXGPU_ERROR("D3D12Presenter: Failed to close the guest output capturing command list");
+      return false;
+    }
+
+    ID3D12CommandQueue* direct_queue = provider_.GetDirectQueue();
+    D3D12SubmissionTracker submission_tracker;
+    if (!submission_tracker.Initialize(device, direct_queue)) {
+      return false;
+    }
+    ID3D12CommandList* execute_command_list = command_list.Get();
+    direct_queue->ExecuteCommandLists(1, &execute_command_list);
+    if (!submission_tracker.NextSubmission()) {
+      REXGPU_ERROR("D3D12Presenter: Failed to signal the guest output capturing fence");
+      return false;
+    }
+    if (!submission_tracker.AwaitAllSubmissionsCompletion()) {
+      REXGPU_ERROR("D3D12Presenter: Failed to await the guest output capturing fence");
+      return false;
+    }
+  }
+
+  D3D12_RANGE read_range;
+  read_range.Begin = copy_dest.PlacedFootprint.Offset;
+  read_range.End = copy_dest_size;
+  void* mapping;
+  if (FAILED(buffer->Map(0, &read_range, &mapping))) {
+    REXGPU_ERROR("D3D12Presenter: Failed to map the guest output capture buffer");
+    return false;
+  }
+  image_out.width = static_cast<u32>(texture_desc.Width);
+  image_out.height = static_cast<u32>(texture_desc.Height);
+  image_out.stride = sizeof(u32) * image_out.width;
+  image_out.data.resize(image_out.stride * image_out.height);
+  u32* image_out_pixels = reinterpret_cast<u32*>(image_out.data.data());
+  for (u32 y = 0; y < image_out.height; ++y) {
+    u32* dest_row = &image_out_pixels[static_cast<size_t>(image_out.width) * y];
+    const u32* source_row = reinterpret_cast<const u32*>(
+        reinterpret_cast<const u8*>(mapping) + copy_dest.PlacedFootprint.Offset +
+        static_cast<size_t>(copy_dest.PlacedFootprint.Footprint.RowPitch) * y);
+    for (u32 x = 0; x < image_out.width; ++x) {
+      dest_row[x] = Packed10bpcRGBTo8bpcBytes(source_row[x]);
+    }
+  }
+  return true;
 }
 
 }  // namespace rex::gpu::d3d12

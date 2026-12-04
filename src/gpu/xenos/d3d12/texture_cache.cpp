@@ -1289,8 +1289,7 @@ ID3D12Resource* D3D12TextureCache::RequestSwapTexture(D3D12_SHADER_RESOURCE_VIEW
                                                       xenos::TextureFormat& format_out,
                                                       u32* width_unscaled_out,
                                                       u32* height_unscaled_out) {
-  const auto& regs = GetRegisterFile();
-  xenos::TextureFetch fetch = regs.GetTextureFetch(0);
+  xenos::TextureFetch fetch = command_processor_.GetSwapTextureFetch();
   TextureKey key;
   GetTextureKeyFromFetchConstant(fetch, key, nullptr);
   if (!key.is_valid || key.base_page == 0 || key.dimension != xenos::DataDimension::k2DOrStacked) {

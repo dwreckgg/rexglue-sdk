@@ -485,4 +485,82 @@ Result<VolumeStat> FileSystem::GetVolume(std::string_view path) {
   return resolved.provider->GetVolume();
 }
 
+namespace {
+
+class OverlayNodeStream final : public NodeStream {
+ public:
+  explicit OverlayNodeStream(std::shared_ptr<netplay::IFileOverlaySource> source)
+      : source_(std::move(source)) {}
+
+  Result<size_t> Read(std::span<u8> buffer, u64 offset) override {
+    const u64 total = source_->Size();
+    if (offset >= total) {
+      return size_t{0};
+    }
+    const size_t count = static_cast<size_t>(std::min<u64>(buffer.size(), total - offset));
+    if (count > 0) {
+      if (!source_->Read(offset, buffer.data(), count)) {
+        return Err<size_t>(
+            BuildError(FileSystemError::kIOError, "overlay source read failed"));
+      }
+      source_->NoteRead(offset);
+    }
+    return count;
+  }
+
+ private:
+  std::shared_ptr<netplay::IFileOverlaySource> source_;
+};
+
+class OverlayNode final : public Node {
+ public:
+  OverlayNode(Node& original, std::shared_ptr<netplay::IFileOverlaySource> source)
+      : Node(original.GetProvider(), original.GetParent(), original.GetPath()),
+        source_(std::move(source)) {
+    const FileStat orig_info = original.GetInfo();
+    info_.attributes = orig_info.attributes;
+    info_.size = source_->Size();
+    const u64 sector = std::max<u64>(1, GetProvider().GetVolume().bytes_per_sector);
+    info_.allocation_size = (info_.size + sector - 1) / sector * sector;
+    info_.create_time = orig_info.create_time;
+    info_.access_time = orig_info.access_time;
+    info_.write_time = orig_info.write_time;
+  }
+
+  void KeepOriginal(std::unique_ptr<Node> original) { original_ = std::move(original); }
+
+  Result<std::unique_ptr<NodeStream>> Open(Access access) override {
+    if (CanWrite(access) || CanSetLength(access)) {
+      return Err<std::unique_ptr<NodeStream>>(
+          BuildError(FileSystemError::kAccessDenied, "overlay file is read-only"));
+    }
+    return std::unique_ptr<NodeStream>(std::make_unique<OverlayNodeStream>(source_));
+  }
+
+ private:
+  std::shared_ptr<netplay::IFileOverlaySource> source_;
+  std::unique_ptr<Node> original_;
+};
+
+}  // namespace
+
+Result<void> FileSystem::ReplaceFileWithOverlay(
+    std::string_view path, std::shared_ptr<netplay::IFileOverlaySource> source) {
+  if (!source) {
+    return Err(BuildError(FileSystemError::kInvalidPath, "overlay source is null"));
+  }
+  std::lock_guard lock(mutex_);
+  const auto mount_lock = LockMount(path);
+  REX_TRY(Node * node, ResolveNode(path));
+  if (node->IsDirectory() || !node->GetParent()) {
+    return Err(BuildError(FileSystemError::kNotDirectory,
+                          std::format("'{}' is a directory or root", path)));
+  }
+  Node* parent = node->GetParent();
+  auto replacement = std::make_unique<OverlayNode>(*node, std::move(source));
+  OverlayNode* raw = replacement.get();
+  raw->KeepOriginal(parent->ReplaceChild(std::move(replacement)));
+  return Ok();
+}
+
 }  // namespace rex::filesystem

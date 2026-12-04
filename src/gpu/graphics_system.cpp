@@ -221,4 +221,60 @@ void GraphicsSystem::WriteRegister(u32 index, u32 value) {
   }
 }
 
+u64 GraphicsSystem::SwapCount() const {
+  return state_->xenos != nullptr ? state_->xenos->GetSwapCount() : 0;
+}
+
+u32 GraphicsSystem::GuestWriteProgress() const {
+  return state_->xenos != nullptr ? state_->xenos->GetGuestWriteProgress() : 0;
+}
+
+bool GraphicsSystem::WaitForGuestWriteProgress(u32 seen, u32 timeout_us) {
+  return state_->xenos != nullptr && state_->xenos->WaitForGuestWriteProgress(seen, timeout_us);
+}
+
+void GraphicsSystem::SetSwapPostEffect(std::string_view effect) {
+  if (state_->xenos != nullptr) {
+    state_->xenos->SetSwapPostEffect(effect);
+  }
+}
+
+void GraphicsSystem::SetReadbackResolve(std::string_view mode) {
+  if (state_->xenos != nullptr) {
+    state_->xenos->SetReadbackResolve(mode);
+  }
+}
+
+void GraphicsSystem::SetLagMarksEnabled(bool on) {
+  if (state_->xenos != nullptr) {
+    state_->xenos->SetLagMarksEnabled(on);
+  }
+}
+
+u32 GraphicsSystem::DrainLagMarks(pace_stats::LagPresentMark* out, u32 max_count) {
+  return state_->xenos != nullptr ? state_->xenos->DrainLagMarks(out, max_count) : 0;
+}
+
+u64 GraphicsSystem::LagMarksDropped() const {
+  return state_->xenos != nullptr ? state_->xenos->GetLagMarksDropped() : 0;
+}
+
+u32 GraphicsSystem::LastGuestSwap(i64* qpc_out) const {
+  if (state_->xenos != nullptr) {
+    return state_->xenos->GetLastGuestSwap(qpc_out);
+  }
+  if (qpc_out) {
+    *qpc_out = 0;
+  }
+  return 0;
+}
+
+bool GraphicsSystem::GetGpuTimingStats(pace_stats::GpuTimingStats* out) const {
+  return state_->xenos != nullptr && state_->xenos->GetGpuTimingStats(out);
+}
+
+bool GraphicsSystem::CaptureGuestOutput(CapturedFrame& out) {
+  return state_->xenos != nullptr && state_->xenos->CaptureGuestOutput(out);
+}
+
 }  // namespace rex::gpu

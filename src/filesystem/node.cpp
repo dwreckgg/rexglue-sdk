@@ -134,6 +134,29 @@ Node* Node::AddChild(std::unique_ptr<Node> child) {
   return children_.emplace_back(std::move(child)).get();
 }
 
+std::unique_ptr<Node> Node::ReplaceChild(std::unique_ptr<Node> child) {
+  if (!child) {
+    return nullptr;
+  }
+  std::lock_guard lock(provider_->GetMutex());
+  child->parent_ = this;
+  for (auto& existing : children_) {
+    if (existing->info_.name.size() == child->info_.name.size() &&
+        string::utf8_equal_case(existing->info_.name, child->info_.name)) {
+      std::swap(existing, child);
+      if (child->open_count_ != 0) {
+        for (Node* node = this; node; node = node->parent_) {
+          node->open_count_ -= child->open_count_;
+        }
+      }
+      child->parent_ = nullptr;
+      return child;
+    }
+  }
+  children_.push_back(std::move(child));
+  return nullptr;
+}
+
 void Node::RemoveChild(Node& child) {
   std::lock_guard lock(provider_->GetMutex());
   const auto it = std::ranges::find_if(

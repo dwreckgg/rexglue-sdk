@@ -10,6 +10,7 @@
 #include <rex/logging/logger.h>
 #include <rex/memory/host.h>
 #include <rex/module.h>
+#include <rex/netplay/file_overlay.h>
 #include <rex/netplay/lockstep.h>
 
 #include "filesystem/container.h"
@@ -25,9 +26,11 @@ namespace rex::filesystem {
 
 class FileSystemModule final : public IModule,
                                public IFileSystemFactory,
-                               public netplay::IFileTimes {
+                               public netplay::IFileTimes,
+                               public netplay::IFileOverlay {
  public:
-  REX_MODULE_SERVES(::rex::filesystem::IFileSystemFactory, ::rex::netplay::IFileTimes)
+  REX_MODULE_SERVES(::rex::filesystem::IFileSystemFactory, ::rex::netplay::IFileTimes,
+                    ::rex::netplay::IFileOverlay)
 
   std::string_view GetName() const override { return "rexfilesystem"; }
 
@@ -52,7 +55,8 @@ class FileSystemModule final : public IModule,
   void Shutdown() override {}
 
   IInterface* QueryInterface(std::string_view name, u32 version) override {
-    return FindModuleInterface<IFileSystemFactory, netplay::IFileTimes>(*this, name, version);
+    return FindModuleInterface<IFileSystemFactory, netplay::IFileTimes, netplay::IFileOverlay>(
+        *this, name, version);
   }
 
   std::unique_ptr<IFileSystem> Create() override { return std::make_unique<FileSystem>(); }
@@ -96,6 +100,15 @@ class FileSystemModule final : public IModule,
   void SetFixedTimestamp(u64 filetime) override { Node::SetFixedTimestamp(filetime); }
 
   u64 GetFixedTimestamp() const override { return Node::GetFixedTimestamp(); }
+
+  Result<void> ReplaceFile(IFileSystem& fs, std::string_view path,
+                           std::shared_ptr<netplay::IFileOverlaySource> source) override {
+    auto* concrete = dynamic_cast<FileSystem*>(&fs);
+    if (!concrete) {
+      return Err(BuildError(FileSystemError::kInvalidPath, "unknown IFileSystem implementation"));
+    }
+    return concrete->ReplaceFileWithOverlay(path, std::move(source));
+  }
 
  private:
   ILogger* logger_ = nullptr;

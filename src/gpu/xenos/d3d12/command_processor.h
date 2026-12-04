@@ -16,6 +16,7 @@
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -215,6 +216,20 @@ class D3D12CommandProcessor : public CommandProcessor {
   /** Returns the GPU driver name text for the window title. */
   std::string GetWindowTitleText() const;
 
+  /** Host GPU work zones for lightweight D3D12 timestamp instrumentation. */
+  enum class GpuZone : u8 {
+    kSetup = 0,
+    kDraw,
+    kRenderTargets,
+    kTextures,
+    kUploads,
+    kResolves,
+    kSwap,
+    kCount,
+  };
+  void GpuTimingZone(GpuZone zone);
+  bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;
+
  protected:
   bool SetupContext() override;
   void ShutdownContext() override;
@@ -227,9 +242,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
 
-  void IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
+  bool IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
 
   void OnPrimaryBufferEnd() override;
+  void PrefetchFrameUploads() override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, u32 guest_address, const u32* host_address,
                      u32 dword_count) override;
@@ -374,7 +390,8 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   void UpdateFixedFunctionState(const draw_state::HostViewport& host_viewport,
                                 const draw_state::Scissor& scissor, bool primitive_polygonal,
-                                xenos::reg::RB_DEPTHCONTROL normalized_depth_control);
+                                xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                                u32 normalized_color_mask);
   void UpdateSystemConstantValues(bool shared_memory_is_uav, bool primitive_polygonal,
                                   u32 line_loop_closing_index, xenos::Endian index_endian,
                                   const draw_state::HostViewport& host_viewport,
@@ -714,6 +731,49 @@ class D3D12CommandProcessor : public CommandProcessor {
   D3D_PRIMITIVE_TOPOLOGY primitive_topology_;
 
   std::vector<draw_state::MemExportRange> memexport_ranges_;
+
+  // Lightweight D3D12 GPU timestamp and command-thread CPU timing telemetry.
+  static constexpr u32 kGpuTimingSlots = 32;
+  static constexpr u32 kGpuTimingPerSlot = 512;
+  struct GpuTimingSlot {
+    u64 submission = 0;
+    u32 count = 0;
+    size_t last_stream_size = 0;
+    bool pending = false;
+    u8 zone[kGpuTimingPerSlot] = {};
+  };
+  void GpuTimingBeginSubmission();
+  void GpuTimingEndSubmission();
+  void GpuTimingHarvest(bool force);
+  void GpuTimingShutdown();
+
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> gpu_timing_heap_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> gpu_timing_readback_;
+  const u64* gpu_timing_mapping_ = nullptr;
+  u64 gpu_timing_frequency_ = 0;
+  bool gpu_timing_failed_ = false;
+  std::vector<GpuTimingSlot> gpu_timing_slots_;
+  GpuTimingSlot* gpu_timing_slot_ = nullptr;
+  u64 gpu_timing_ticks_[static_cast<size_t>(GpuZone::kCount) + 1] = {};
+  u64 gpu_timing_log_ticks_[static_cast<size_t>(GpuZone::kCount) + 1] = {};
+  u64 gpu_timing_last_submission_ = 0;
+  u64 gpu_timing_last_end_ = 0;
+  u64 gpu_timing_window_submissions_ = 0;
+  u64 gpu_timing_log_submissions_ = 0;
+  u64 gpu_timing_overflows_ = 0;
+  u64 gpu_timing_window_frames_ = 0;
+  u64 gpu_timing_log_frames_ = 0;
+  u64 gpu_timing_window_start_ = 0;
+  u64 gpu_timing_log_start_ = 0;
+  HANDLE gpu_timing_gpu_thread_ = nullptr;
+  u64 gpu_timing_gpu_thread_cpu_start_ = 0;
+  u64 gpu_timing_log_cpu_start_ = 0;
+  u64 gpu_timing_log_upload_calls_start_ = 0;
+  u64 gpu_timing_log_upload_bytes_start_ = 0;
+  u64 gpu_timing_log_prefetch_pages_start_ = 0;
+  std::atomic<u64> total_command_submissions_{0};
+  mutable std::mutex gpu_timing_stats_mutex_;
+  pace_stats::GpuTimingStats gpu_timing_snapshot_{};
 };
 
 }  // namespace rex::gpu::d3d12

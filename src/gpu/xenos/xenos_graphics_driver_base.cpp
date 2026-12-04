@@ -38,8 +38,8 @@
 
 namespace {
 
-rex::gpu::CommandProcessor::SwapPostEffect ParseSwapPostEffect(const std::string& effect_name) {
-  std::string lowered = rex::string::utf8_lower_ascii(effect_name);
+rex::gpu::CommandProcessor::SwapPostEffect ParseSwapPostEffect(std::string_view effect_name) {
+  std::string lowered = rex::string::utf8_lower_ascii(std::string(effect_name));
   std::ranges::replace(lowered, '-', '_');
   if (lowered == "fxaa") {
     return rex::gpu::CommandProcessor::SwapPostEffect::kFXAA;
@@ -296,14 +296,109 @@ void XenosGraphicsDriverBase::DispatchInterruptCallback(u32 source, u32 cpu) {
   if (auto raised = guest_interrupts_->RaiseGraphicsInterrupt(source, cpu); !raised) {
     REXGPU_ERROR("Graphics interrupt refused, {}", raised.error().message);
   }
+  if (command_processor_) {
+    command_processor_->NoteGuestWrite();
+  }
 }
 
 void XenosGraphicsDriverBase::MarkVblank() {
+  if (IsLagMarksEnabled()) {
+    lag_last_vblank_qpc_.store(static_cast<i64>(Clock::GetHostTickCount()),
+                               std::memory_order_relaxed);
+  }
   if (command_processor_) {
     command_processor_->IncrementCounter();
   }
 
   DispatchInterruptCallback(0, 2);
+
+  if (command_processor_) {
+    command_processor_->WakeRegisterWaits();
+  }
+}
+
+u64 XenosGraphicsDriverBase::GetSwapCount() const {
+  return command_processor_ ? command_processor_->GetSwapCount() : 0;
+}
+
+u32 XenosGraphicsDriverBase::GetGuestWriteProgress() const {
+  return command_processor_ ? command_processor_->GetGuestWriteProgress() : 0;
+}
+
+bool XenosGraphicsDriverBase::WaitForGuestWriteProgress(u32 seen, u32 timeout_us) {
+  return command_processor_ &&
+         command_processor_->WaitForGuestWriteProgress(seen, std::chrono::microseconds(timeout_us));
+}
+
+void XenosGraphicsDriverBase::SetSwapPostEffect(std::string_view effect) {
+  if (command_processor_) {
+    command_processor_->SetDesiredSwapPostEffect(ParseSwapPostEffect(effect));
+  }
+}
+
+void XenosGraphicsDriverBase::SetReadbackResolve(std::string_view mode) {
+  if (command_processor_) {
+    command_processor_->SetReadbackResolveOverride(mode);
+  }
+}
+
+void XenosGraphicsDriverBase::SetLagMarksEnabled(bool on) {
+  lag_marks_on_.store(on, std::memory_order_relaxed);
+}
+
+void XenosGraphicsDriverBase::PushLagMark(const pace_stats::LagPresentMark& mark) const {
+  const u32 head = lag_mark_head_.load(std::memory_order_relaxed);
+  if (head - lag_mark_tail_.load(std::memory_order_acquire) >= kLagMarkCount) {
+    lag_marks_dropped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  lag_marks_[head % kLagMarkCount] = mark;
+  lag_mark_head_.store(head + 1, std::memory_order_release);
+}
+
+u32 XenosGraphicsDriverBase::DrainLagMarks(pace_stats::LagPresentMark* out, u32 max_count) {
+  if (!out || max_count == 0) {
+    return 0;
+  }
+  u32 tail = lag_mark_tail_.load(std::memory_order_relaxed);
+  const u32 head = lag_mark_head_.load(std::memory_order_acquire);
+  u32 n = 0;
+  while (n < max_count && tail != head) {
+    out[n++] = lag_marks_[tail % kLagMarkCount];
+    ++tail;
+  }
+  lag_mark_tail_.store(tail, std::memory_order_release);
+  return n;
+}
+
+u64 XenosGraphicsDriverBase::GetLagMarksDropped() const {
+  return lag_marks_dropped_.load(std::memory_order_relaxed);
+}
+
+u32 XenosGraphicsDriverBase::GetLastGuestSwap(i64* qpc_out) const {
+  // Without kernel-side VdSwap ordinal injection, report the GPU swap count and last swap QPC.
+  if (qpc_out) {
+    *qpc_out = lag_gpu_last_swap_.qpc_swap;
+  }
+  return static_cast<u32>(GetSwapCount());
+}
+
+bool XenosGraphicsDriverBase::GetGpuTimingStats(pace_stats::GpuTimingStats* out) const {
+  if (!out || !command_processor_) {
+    return false;
+  }
+  if (!command_processor_->GetGpuTimingStats(out)) {
+    return false;
+  }
+  if (const Presenter* presenter = GetHostPresenter()) {
+    out->host_present_count = presenter->GetHostPresentCount();
+  }
+  return true;
+}
+
+bool XenosGraphicsDriverBase::CaptureGuestOutput(CapturedFrame& out) {
+  Presenter* presenter = GetHostPresenter();
+  return presenter != nullptr && presenter->CaptureGuestOutput(out);
 }
 
 void XenosGraphicsDriverBase::ClearCaches() {

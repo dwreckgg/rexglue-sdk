@@ -33,6 +33,8 @@ class SDL3InputDriver final : public IInputDriver, public SettingOwner {
  public:
   REX_SETTING(std::filesystem::path, mappings_file, "{app.root}/gamecontrollerdb.txt",
               "SDL gamepad mappings file", kInitOnly);
+  REX_SETTING(bool, pad_fresh_read, true,
+              "Refresh gamepads on request before reading them", kInitOnly);
 
   SDL3InputDriver();
 
@@ -43,6 +45,7 @@ class SDL3InputDriver final : public IInputDriver, public SettingOwner {
   u64 GetDeviceRevision() const override;
   void EnumerateDevices(std::vector<PadDevice>& out) override;
   [[nodiscard]] Result<PadState> GetDeviceState(PadDeviceID id) override;
+  [[nodiscard]] Result<PadState> TryGetDeviceState(PadDeviceID id) override;
   [[nodiscard]] Result<PadCapabilities> GetDeviceCapabilities(PadDeviceID id) override;
   [[nodiscard]] u16 TakeDevicePresses(PadDeviceID id) override;
   [[nodiscard]] Result<void> SetDeviceVibration(PadDeviceID id,

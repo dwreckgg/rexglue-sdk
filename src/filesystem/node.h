@@ -163,6 +163,13 @@ class Node : public NonCopyable {
   Node* AddChild(std::unique_ptr<Node> child);
 
   /**
+   * Puts child in place of the child with the same name (case insensitive) at the same position,
+   * or appends it when no child has that name. Returns the replaced child, or null. No host change
+   * is made.
+   */
+  std::unique_ptr<Node> ReplaceChild(std::unique_ptr<Node> child);
+
+  /**
    * Removes a child from the tree without a host change, for a child whose backing is gone. A child
    * with open files moves to the detached list of the provider until its last close.
    */

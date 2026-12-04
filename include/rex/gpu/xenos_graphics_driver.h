@@ -10,7 +10,11 @@
 
 #pragma once
 
+#include <string_view>
+
 #include <rex/gpu/graphics_driver.h>
+#include <rex/gpu/xenos_title_control.h>
+#include <rex/pace_stats.h>
 #include <rex/types.h>
 
 namespace rex::gpu {
@@ -43,6 +47,32 @@ class IXenosGraphicsDriver : public IGraphicsDriver {
 
   /** Writes a GPU register for the guest. Any guest thread. */
   virtual void WriteRegister(u32 index, u32 value) = 0;
+
+  // Title-facing control and telemetry hooks (forwarded by GraphicsSystem::IXenosTitleControl).
+  virtual u64 GetSwapCount() const { return 0; }
+  virtual u32 GetGuestWriteProgress() const { return 0; }
+  virtual bool WaitForGuestWriteProgress([[maybe_unused]] u32 seen,
+                                         [[maybe_unused]] u32 timeout_us) {
+    return false;
+  }
+  virtual void SetSwapPostEffect([[maybe_unused]] std::string_view effect) {}
+  virtual void SetReadbackResolve([[maybe_unused]] std::string_view mode) {}
+  virtual void SetLagMarksEnabled([[maybe_unused]] bool on) {}
+  virtual u32 DrainLagMarks([[maybe_unused]] pace_stats::LagPresentMark* out,
+                            [[maybe_unused]] u32 max_count) {
+    return 0;
+  }
+  virtual u64 GetLagMarksDropped() const { return 0; }
+  virtual u32 GetLastGuestSwap(i64* qpc_out) const {
+    if (qpc_out) {
+      *qpc_out = 0;
+    }
+    return 0;
+  }
+  virtual bool GetGpuTimingStats([[maybe_unused]] pace_stats::GpuTimingStats* out) const {
+    return false;
+  }
+  virtual bool CaptureGuestOutput([[maybe_unused]] CapturedFrame& out) { return false; }
 };
 
 }  // namespace rex::gpu

@@ -2,6 +2,7 @@ set(REXXAM_SOURCES
     xam_state.cpp
     xam_title_lifecycle.cpp
     xam_bodies.cpp
+    live_hooks.cpp
     language.cpp
     achievement_manager.cpp
     app_manager.cpp

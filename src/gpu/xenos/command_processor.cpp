@@ -17,6 +17,10 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
 #include <format>
 
 #include <rex/bit.h>
@@ -58,6 +62,14 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
   return ReadbackResolveMode::kDisabled;
 }
 
+inline void CpuPause() noexcept {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  asm volatile("yield" ::: "memory");
+#endif
+}
+
 log::OncePerKey<1> store_failed_once;
 
 void StoreReleaseHost(IPhysicalMemory& memory, u32 address, u32 value) {
@@ -90,11 +102,95 @@ CommandProcessor::CommandProcessor(XenosGraphicsDriverBase* graphics_system, con
       register_file_(graphics_system_->GetRegisterFile()),
       worker_running_(true),
       write_ptr_index_event_(rex::platform::Event::CreateAutoResetEvent(false)),
+      register_wait_wake_event_(rex::platform::Event::CreateAutoResetEvent(false)),
       write_ptr_index_(0) {
   REX_ASSERT(write_ptr_index_event_ != nullptr);
+  REX_ASSERT(register_wait_wake_event_ != nullptr);
 }
 
-CommandProcessor::~CommandProcessor() = default;
+CommandProcessor::~CommandProcessor() {
+  UnregisterReadbackSettingWatches();
+}
+
+void CommandProcessor::RegisterReadbackSettingWatches() {
+  if (!graphics_system_) {
+    return;
+  }
+  readback_resolve_watch_ =
+      graphics_system_->readback_resolve.Bind([this](const std::string& value) {
+        cached_readback_resolve_mode_.store(ParseReadbackResolveMode(value),
+                                            std::memory_order_release);
+        cached_readback_resolve_non_default_.store(
+            graphics_system_->readback_resolve.GetLayer() != SettingLayer::kDefault,
+            std::memory_order_release);
+      });
+  readback_memexport_watch_ = graphics_system_->readback_memexport.Bind([this](const bool& value) {
+    cached_readback_memexport_.store(value, std::memory_order_release);
+  });
+  if (driver_readback_memexport_ != nullptr) {
+    driver_readback_memexport_watch_ =
+        const_cast<Setting<bool>*>(driver_readback_memexport_)->Bind([this](const bool& value) {
+          cached_driver_readback_memexport_.store(value, std::memory_order_release);
+          cached_driver_readback_memexport_non_default_.store(
+              driver_readback_memexport_->GetLayer() != SettingLayer::kDefault,
+              std::memory_order_release);
+        });
+  }
+}
+
+void CommandProcessor::UnregisterReadbackSettingWatches() {
+  driver_readback_memexport_watch_ = ScopeGuard();
+  readback_memexport_watch_ = ScopeGuard();
+  readback_resolve_watch_ = ScopeGuard();
+}
+
+void CommandProcessor::SetReadbackResolveOverride(std::string_view mode) {
+  const ReadbackResolveMode parsed = ParseReadbackResolveMode(mode);
+  CallInThread([this, parsed]() {
+    readback_resolve_override_mode_.store(parsed, std::memory_order_release);
+    readback_resolve_override_active_.store(true, std::memory_order_release);
+  });
+}
+
+void CommandProcessor::NoteGuestWrite() {
+  guest_write_progress_.fetch_add(1, std::memory_order_seq_cst);
+  if (guest_write_waiters_.load(std::memory_order_seq_cst) > 0) {
+    {
+      std::unique_lock<std::mutex> lock(guest_write_mutex_, std::try_to_lock);
+    }
+    guest_write_cv_.notify_all();
+  }
+}
+
+bool CommandProcessor::WaitForGuestWriteProgress(u32 seen, std::chrono::microseconds limit) {
+  guest_write_waiters_.fetch_add(1, std::memory_order_seq_cst);
+  bool moved = false;
+  {
+    std::unique_lock<std::mutex> lock(guest_write_mutex_);
+    moved = guest_write_cv_.wait_for(
+        lock, limit, [this, seen] { return guest_write_progress_.load() != seen; });
+  }
+  guest_write_waiters_.fetch_sub(1, std::memory_order_seq_cst);
+  return moved;
+}
+
+bool CommandProcessor::GetGpuTimingStats(pace_stats::GpuTimingStats* out) const {
+  if (!out) {
+    return false;
+  }
+  *out = pace_stats::GpuTimingStats{};
+  out->guest_swap_count = GetSwapCount();
+  return true;
+}
+
+xenos::TextureFetch CommandProcessor::GetSwapTextureFetch() const {
+  if (swap_fetch_override_) {
+    xenos::TextureFetch fetch;
+    std::memcpy(&fetch, swap_fetch_override_, sizeof(fetch));
+    return fetch;
+  }
+  return register_file_->GetTextureFetch(0);
+}
 
 bool CommandProcessor::Initialize() {
   for (u32 i = 0; i < 256; ++i) {
@@ -113,6 +209,8 @@ bool CommandProcessor::Initialize() {
     }
   }
 
+  RegisterReadbackSettingWatches();
+
   worker_running_ = true;
   auto thread = guest_interrupts_.StartHostThread("GPU Commands", [this](const std::stop_token&) {
     worker_thread_id_ = std::this_thread::get_id();
@@ -128,9 +226,12 @@ bool CommandProcessor::Initialize() {
 }
 
 void CommandProcessor::Shutdown() {
-  worker_running_ = false;
+  worker_running_.store(false, std::memory_order_seq_cst);
   write_ptr_index_event_->Set();
+  register_wait_wake_event_->Set();
+  NoteGuestWrite();
   worker_thread_ = ScopeGuard();
+  UnregisterReadbackSettingWatches();
 }
 
 void CommandProcessor::InitializeShaderStorage(
@@ -175,20 +276,23 @@ bool CommandProcessor::IsWorkerThread() {
 }
 
 bool CommandProcessor::HasPendingFns() {
-  std::lock_guard lock(pending_mutex_);
-  return !pending_fns_.empty();
+  return has_pending_fns_.load(std::memory_order_acquire);
 }
 
 void CommandProcessor::RunPendingFns() {
-  while (true) {
+  while (has_pending_fns_.load(std::memory_order_acquire)) {
     rex::MoveOnlyFunction<void()> fn;
     {
       std::lock_guard lock(pending_mutex_);
       if (pending_fns_.empty()) {
+        has_pending_fns_.store(false, std::memory_order_release);
         return;
       }
       fn = std::move(pending_fns_.front());
       pending_fns_.pop();
+      if (pending_fns_.empty()) {
+        has_pending_fns_.store(false, std::memory_order_release);
+      }
     }
     fn();
   }
@@ -202,8 +306,11 @@ void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
   {
     std::lock_guard lock(pending_mutex_);
     pending_fns_.push(std::move(fn));
+    has_pending_fns_.store(true, std::memory_order_seq_cst);
   }
-  write_ptr_index_event_->Set();
+  if (worker_waiting_.load(std::memory_order_seq_cst)) {
+    write_ptr_index_event_->Set();
+  }
 }
 
 void CommandProcessor::CallInThreadAndWait(rex::MoveOnlyFunction<void()> fn) {
@@ -233,12 +340,13 @@ void CommandProcessor::InvalidateGPUMemory() {}
 
 ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
     bool legacy_readback_resolve_enabled) const {
-  const XenosSettings& xenos_settings = GetXenosSettings();
-  ReadbackResolveMode shared_mode = ParseReadbackResolveMode(xenos_settings.readback_resolve.Get());
-  bool shared_mode_overrides_legacy =
-      shared_mode != ReadbackResolveMode::kDisabled ||
-      xenos_settings.readback_resolve.GetLayer() != SettingLayer::kDefault;
-  if (shared_mode_overrides_legacy) {
+  if (readback_resolve_override_active_.load(std::memory_order_acquire)) {
+    return readback_resolve_override_mode_.load(std::memory_order_acquire);
+  }
+  const ReadbackResolveMode shared_mode =
+      cached_readback_resolve_mode_.load(std::memory_order_acquire);
+  if (shared_mode != ReadbackResolveMode::kDisabled ||
+      cached_readback_resolve_non_default_.load(std::memory_order_acquire)) {
     return shared_mode;
   }
   return legacy_readback_resolve_enabled ? ReadbackResolveMode::kFast
@@ -246,11 +354,10 @@ ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
 }
 
 bool CommandProcessor::IsReadbackMemexportEnabled() const {
-  if (driver_readback_memexport_ != nullptr &&
-      driver_readback_memexport_->GetLayer() != SettingLayer::kDefault) {
-    return driver_readback_memexport_->Get();
+  if (cached_driver_readback_memexport_non_default_.load(std::memory_order_acquire)) {
+    return cached_driver_readback_memexport_.load(std::memory_order_acquire);
   }
-  return GetXenosSettings().readback_memexport.Get();
+  return cached_readback_memexport_.load(std::memory_order_acquire);
 }
 
 const XenosSettings& CommandProcessor::GetXenosSettings() const {
@@ -270,22 +377,42 @@ void CommandProcessor::WorkerThreadMain() {
     REXGPU_FATAL("Unable to setup command processor internal state");
   }
 
-  while (worker_running_) {
+  while (worker_running_.load(std::memory_order_acquire)) {
     RunPendingFns();
 
-    u32 write_ptr_index = write_ptr_index_.load();
+    u32 write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       REX_PROFILE_SCOPE_TEXT("gpu", "rex::gpu::CommandProcessor::Stall");
+      // Briefly spin with PAUSE to catch back-to-back kicks without a kernel transition, then park.
       PrepareForWait();
-      do {
-        const int wait_time_ms = 5;
+      constexpr u32 kIdlePauseSpins = 128;
+      u32 spin_count = 0;
+      while (worker_running_.load(std::memory_order_acquire) &&
+             !has_pending_fns_.load(std::memory_order_acquire) &&
+             (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
+        if (spin_count < kIdlePauseSpins) {
+          CpuPause();
+          ++spin_count;
+          write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
+          continue;
+        }
+        worker_waiting_.store(true, std::memory_order_seq_cst);
+        write_ptr_index = write_ptr_index_.load(std::memory_order_seq_cst);
+        if (!worker_running_.load(std::memory_order_seq_cst) ||
+            has_pending_fns_.load(std::memory_order_seq_cst) ||
+            (write_ptr_index != 0xBAADF00D && read_ptr_index_ != write_ptr_index)) {
+          worker_waiting_.store(false, std::memory_order_release);
+          break;
+        }
+        constexpr int kWaitTimeMs = 5;
         rex::platform::Wait(write_ptr_index_event_.get(), true,
-                            std::chrono::milliseconds(wait_time_ms));
-        write_ptr_index = write_ptr_index_.load();
-      } while (worker_running_ && !HasPendingFns() &&
-               (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
+                            std::chrono::milliseconds(kWaitTimeMs));
+        worker_waiting_.store(false, std::memory_order_release);
+        write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
+      }
       ReturnFromWait();
-      if (!worker_running_ || HasPendingFns()) {
+      if (!worker_running_.load(std::memory_order_acquire) ||
+          has_pending_fns_.load(std::memory_order_acquire)) {
         continue;
       }
     }
@@ -295,6 +422,7 @@ void CommandProcessor::WorkerThreadMain() {
 
     if (read_ptr_writeback_ptr_) {
       StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, read_ptr_index_);
+      NoteGuestWrite();
     }
   }
 
@@ -322,13 +450,16 @@ void CommandProcessor::EnableReadPointerWriteBack(u32 ptr, u32 block_size_log2) 
     read_ptr_update_freq_ = static_cast<u32>(1) << block_size_log2 >> 2;
     if (read_ptr_writeback_ptr_) {
       StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, read_ptr_index_);
+      NoteGuestWrite();
     }
   });
 }
 
 void CommandProcessor::UpdateWritePointer(u32 value) {
-  write_ptr_index_ = value;
-  write_ptr_index_event_->Set();
+  write_ptr_index_.store(value, std::memory_order_seq_cst);
+  if (worker_waiting_.load(std::memory_order_seq_cst)) {
+    write_ptr_index_event_->Set();
+  }
 }
 
 u32 CommandProcessor::ReadRegisterValue(u32 index) const {
@@ -364,6 +495,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
       u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
       u32 mem_addr = scratch_addr + (scratch_reg * 4);
       StoreReleaseHost(physical_memory_, mem_addr, value);
+      NoteGuestWrite();
     }
   } else {
     switch (index) {
@@ -656,6 +788,22 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
     REXGPU_WARN("GPU packet is CDCDCDCD, which probably means uninitialized memory was read");
   }
 
+  if (graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
+    pace_stats::LagGpuSwap& pending = graphics_system_->LagGpuPending();
+    if (pending.waits > 0 && packet_type != 0x02) {
+      const bool is_nop3 = packet_type == 0x03 && ((packet >> 8) & 0x7F) == PM4_NOP;
+      if (!is_nop3) {
+        const u32 sig_byte = packet_type == 0x03   ? ((packet >> 8) & 0x7F)
+                             : packet_type == 0x00 ? 0x80u
+                                                   : 0x81u;
+        if (pending.after_wait_packets < 4) {
+          pending.after_wait_sig |= sig_byte << (pending.after_wait_packets * 8);
+        }
+        ++pending.after_wait_packets;
+      }
+    }
+  }
+
   switch (packet_type) {
     case 0x00:
       return ExecutePacketType0(reader, packet);
@@ -917,14 +1065,125 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   u32 frontbuffer_ptr = reader->ReadAndSwap<u32>();
   u32 frontbuffer_width = reader->ReadAndSwap<u32>();
   u32 frontbuffer_height = reader->ReadAndSwap<u32>();
-  reader->AdvanceRead((count - 4) * sizeof(u32));
+  u32 lag_swap_index = 0;
+  if (count >= 5) {
+    lag_swap_index = reader->ReadAndSwap<u32>();
+    reader->AdvanceRead((count - 5) * sizeof(u32));
+  } else {
+    reader->AdvanceRead((count - 4) * sizeof(u32));
+  }
 
-  IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  if (graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
+    graphics_system_->LagGpuSwapIndex() = lag_swap_index;
+    pace_stats::LagGpuSwap& pending = graphics_system_->LagGpuPending();
+    pending.qpc_swap = static_cast<i64>(Clock::GetHostTickCount());
+    graphics_system_->LagGpuLastSwap() = pending;
+    pending = {};
+  }
+
+  const bool presented_early = early_swap_.valid;
+  bool matches = false;
+  if (presented_early) {
+    matches = early_swap_.frontbuffer_ptr == frontbuffer_ptr &&
+              early_swap_.width == frontbuffer_width && early_swap_.height == frontbuffer_height;
+    const u32 fetch_base = std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0);
+    for (u32 i = 0; i < 6 && matches; ++i) {
+      matches = register_file_->values[fetch_base + i] == early_swap_.fetch[i];
+    }
+    early_swap_.valid = false;
+  }
+
+  const bool do_issue_swap = !presented_early || !matches;
+  const bool do_count_swap = !presented_early;
+  if (do_issue_swap) {
+    IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+    if (graphics_system_) {
+      graphics_system_->NotifySwap();
+    }
+  }
+  PrefetchFrameUploads();
+
+  ++counter_;
+  if (do_count_swap) {
+    swap_count_.fetch_add(1, std::memory_order_release);
+  }
+  return true;
+}
+
+bool CommandProcessor::PresentBeforeVblankWait(memory::RingBuffer peek, i64 lag_wait_enter,
+                                               u32 wait_poll, u32 wait_ref, u32 wait_info) {
+  auto next_packet = [&peek](u32* out_packet) {
+    while (peek.GetReadCount() >= sizeof(u32)) {
+      const u32 p = peek.ReadAndSwap<u32>();
+      if (p == 0 || (p >> 30) == 0x02) {
+        continue;
+      }
+      *out_packet = p;
+      return true;
+    }
+    return false;
+  };
+  u32 packet = 0;
+  const u32 expected_fetch0 = xenos::BuildPacketType0(
+      std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0), 6);
+  if (!next_packet(&packet) || packet != expected_fetch0 ||
+      peek.GetReadCount() < 6 * sizeof(u32)) {
+    return false;
+  }
+  u32 fetch[6];
+  for (u32 i = 0; i < 6; ++i) {
+    fetch[i] = peek.ReadAndSwap<u32>();
+  }
+  if (!next_packet(&packet) || (packet >> 30) != 0x03 || ((packet >> 8) & 0x7F) != PM4_XE_SWAP ||
+      (packet & 1)) {
+    return false;
+  }
+  const u32 count = ((packet >> 16) & 0x3FFF) + 1;
+  if (count < 4 || peek.GetReadCount() < count * sizeof(u32) ||
+      peek.ReadAndSwap<memory::FourCCT>() != kSwapSignature) {
+    return false;
+  }
+  const u32 frontbuffer_ptr = peek.ReadAndSwap<u32>();
+  const u32 frontbuffer_width = peek.ReadAndSwap<u32>();
+  const u32 frontbuffer_height = peek.ReadAndSwap<u32>();
+  const u32 lag_swap_index = count >= 5 ? peek.ReadAndSwap<u32>() : 0;
+
+  if (graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
+    graphics_system_->LagGpuSwapIndex() = lag_swap_index;
+    pace_stats::LagGpuSwap record = graphics_system_->LagGpuPending();
+    record.qpc_wait_enter = lag_wait_enter;
+    record.qpc_wait_wake = 0;
+    record.qpc_vblank = 0;
+    ++record.waits;
+    record.wait_poll = wait_poll;
+    record.wait_ref = wait_ref;
+    record.wait_info = wait_info;
+    record.after_wait_packets = 0;
+    record.after_wait_sig = 0;
+    record.qpc_swap = static_cast<i64>(Clock::GetHostTickCount());
+    record.flags |= pace_stats::kLagGpuSwapEarly;
+    graphics_system_->LagGpuLastSwap() = record;
+  }
+
+  swap_fetch_override_ = fetch;
+  const bool refreshed = IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  swap_fetch_override_ = nullptr;
+  if (!refreshed) {
+    if (graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
+      graphics_system_->LagGpuLastSwap().flags &= ~pace_stats::kLagGpuSwapEarly;
+    }
+    return false;
+  }
+
   if (graphics_system_) {
     graphics_system_->NotifySwap();
   }
-
-  ++counter_;
+  swap_count_.fetch_add(1, std::memory_order_release);
+  early_swap_.valid = true;
+  early_swap_.frontbuffer_ptr = frontbuffer_ptr;
+  early_swap_.width = frontbuffer_width;
+  early_swap_.height = frontbuffer_height;
+  std::memcpy(early_swap_.fetch, fetch, sizeof(fetch));
   return true;
 }
 
@@ -952,6 +1211,8 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
 
   bool is_memory = (wait_info & 0x10) != 0;
 
+  i64 lag_wait_enter = 0;
+  bool early_tried = false;
   bool matched = false;
   u32 attempts = 0;
   const auto back_off = [&attempts] {
@@ -1009,27 +1270,52 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      if (!lag_wait_enter && graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
+        lag_wait_enter = static_cast<i64>(Clock::GetHostTickCount());
+      }
       if (wait >= 0x100) {
+        if (!early_tried && graphics_system_ && graphics_system_->IsVSyncEnabled() &&
+            GetXenosSettings().present_before_vblank_wait.Get() && !early_swap_.valid) {
+          early_tried = true;
+          PresentBeforeVblankWait(*reader, lag_wait_enter, poll_reg_addr, ref, wait_info);
+        }
         PrepareForWait();
         if (!graphics_system_->IsVSyncEnabled()) {
           back_off();
         } else {
-          rex::platform::SleepFor(std::chrono::milliseconds(wait / 0x100));
+          // Woken early by the guest vblank (WakeRegisterWaits) instead of waiting out the poll.
+          rex::platform::Wait(register_wait_wake_event_.get(), false,
+                              std::chrono::milliseconds(wait / 0x100));
         }
         rex::platform::SyncMemory();
         ReturnFromWait();
 
-        if (!worker_running_) {
+        if (!worker_running_.load(std::memory_order_acquire)) {
           return false;
         }
       } else {
         back_off();
-        if (!worker_running_) {
+        if (!worker_running_.load(std::memory_order_acquire)) {
           return false;
         }
       }
     }
   } while (!matched);
+
+  if (lag_wait_enter && graphics_system_) {
+    const i64 wake = static_cast<i64>(Clock::GetHostTickCount());
+    pace_stats::LagGpuSwap& pending = graphics_system_->LagGpuPending();
+    pending.qpc_wait_enter = lag_wait_enter;
+    pending.qpc_wait_wake = wake;
+    pending.qpc_vblank = graphics_system_->GetLagLastVblankQpc();
+    pending.wait_ticks += wake - lag_wait_enter;
+    ++pending.waits;
+    pending.wait_poll = poll_reg_addr;
+    pending.wait_ref = ref;
+    pending.wait_info = wait_info;
+    pending.after_wait_packets = 0;
+    pending.after_wait_sig = 0;
+  }
 
   return true;
 }
@@ -1067,6 +1353,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
   mem_addr &= ~0x3;
   reg_val = GPUSwap(reg_val, endianness);
   StoreRelease(physical_memory_, mem_addr, reg_val);
+  NoteGuestWrite();
 
   return true;
 }
@@ -1083,6 +1370,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
     StoreRelease(physical_memory_, addr, write_data);
     write_addr += 4;
   }
+  NoteGuestWrite();
 
   return true;
 }
@@ -1142,6 +1430,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
       write_reg_addr &= ~0x3;
       write_data = GPUSwap(write_data, endianness);
       StoreRelease(physical_memory_, write_reg_addr, write_data);
+      NoteGuestWrite();
     } else {
       WriteRegister(write_reg_addr, write_data);
     }
@@ -1179,6 +1468,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   address &= ~0x3;
   data_value = GPUSwap(data_value, endianness);
   StoreRelease(physical_memory_, address, data_value);
+  NoteGuestWrite();
   return true;
 }
 
@@ -1205,6 +1495,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
     return true;
   }
   memory::copy_and_swap_16_unaligned(extents_destination, extents, rex::CountOf(extents));
+  NoteGuestWrite();
   return true;
 }
 
@@ -1243,6 +1534,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
+    NoteGuestWrite();
   }
 
   return true;

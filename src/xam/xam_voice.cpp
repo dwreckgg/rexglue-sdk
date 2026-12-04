@@ -16,6 +16,7 @@
 #include <rex/types.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/types/status.h>
+#include "xam/live_hooks_internal.h"
 #include "xam/xam_bodies.h"
 
 namespace rex {
@@ -44,6 +45,7 @@ u32 XamVoiceHeadsetPresent_entry([[maybe_unused]] MappedVoid voice_ptr) {
 }  // namespace rex
 
 REX_XAM_BODY(__imp__XamVoiceIsActiveProcess, rex::xam::XamVoiceIsActiveProcess_entry)
-REX_XAM_BODY(__imp__XamVoiceCreate, rex::xam::XamVoiceCreate_entry)
-REX_XAM_BODY(__imp__XamVoiceClose, rex::xam::XamVoiceClose_entry)
-REX_XAM_BODY(__imp__XamVoiceHeadsetPresent, rex::xam::XamVoiceHeadsetPresent_entry)
+REX_XAM_LIVE_BODY(__imp__XamVoiceCreate, rex::xam::XamVoiceCreate_entry, kNone)
+REX_XAM_LIVE_BODY(__imp__XamVoiceClose, rex::xam::XamVoiceClose_entry, kNone)
+REX_XAM_LIVE_BODY(__imp__XamVoiceHeadsetPresent, rex::xam::XamVoiceHeadsetPresent_entry, kNone)
+REX_XAM_LIVE_STUB_BODY(__imp__XamVoiceSubmitPacket)

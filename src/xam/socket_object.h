@@ -31,6 +31,7 @@
 #include <rex/kernel/object/object_table.h>
 #include <rex/kernel/types/status.h>
 #include <rex/types.h>
+#include <rex/xam/live_endpoint.h>
 
 namespace rex::xam {
 
@@ -258,6 +259,16 @@ struct SocketObject final : kernel::IXAMObject {
   int SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u32 to_len) const;
 
   int Send(const u8* buf, u32 buf_len, u32 flags) const;
+
+  /** Reports whether Bind succeeded or a local port was observed on this socket. */
+  bool IsBound() const { return bound_seen.load(std::memory_order_relaxed); }
+
+  /** Address-hook send/receive paths using network-byte-order LiveEndpoint conversion. */
+  int SendToEndpoint(u8* buf, u32 buf_len, u32 flags, const LiveEndpoint& to) const;
+  int RecvFromEndpoint(u8* buf, u32 buf_len, u32 flags, LiveEndpoint* from, u32* from_len) const;
+
+  /** Switches off OS ICMP port-unreachable reset reporting (Windows SIO_UDP_CONNRESET). */
+  bool DisableConnReset(u32* error) const;
 };
 
 /**

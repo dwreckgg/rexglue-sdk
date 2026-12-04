@@ -13,17 +13,21 @@
 
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <queue>
-#include <thread>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
+#include <rex/pace_stats.h>
 #include <rex/setting.h>
 #include <rex/types.h>
 #include <rex/xenos/register.h>
@@ -98,6 +102,44 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
     CallInThread([this] { counter_++; });
   }
 
+  /** Number of guest swap packets processed. Readable from any thread. */
+  u64 GetSwapCount() const { return swap_count_.load(std::memory_order_acquire); }
+
+  /**
+   * Monotonic counter bumped after every GPU-side write to guest memory. Readable from any thread.
+   */
+  u32 GetGuestWriteProgress() const {
+    return guest_write_progress_.load(std::memory_order_acquire);
+  }
+
+  /**
+   * Blocks until GetGuestWriteProgress() differs from seen or limit elapses. Returns true if
+   * progress advanced.
+   */
+  bool WaitForGuestWriteProgress(u32 seen, std::chrono::microseconds limit);
+
+  /** Bumps guest-write progress and wakes waiting guest threads (cheap when nobody waits). */
+  void NoteGuestWrite();
+
+  /** Wakes a WAIT_REG_MEM sleep on the command processor thread immediately (called on vblank). */
+  void WakeRegisterWaits() {
+    if (register_wait_wake_event_) {
+      register_wait_wake_event_->Set();
+    }
+  }
+
+  /** Live-switches readback resolve mode on the command processor thread. Any thread. */
+  void SetReadbackResolveOverride(std::string_view mode);
+
+  /** Fills out with the latest GPU timing/counter snapshot (overridden by D3D12/Vulkan). */
+  virtual bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const;
+
+  /**
+   * Returns the texture fetch constant 0 for the current swap (honoring early-present override
+   * when active so the register file stays unmodified).
+   */
+  xenos::TextureFetch GetSwapTextureFetch() const;
+
   Shader* GetActiveVertexShader() const { return active_vertex_shader_; }
   Shader* GetActivePixelShader() const { return active_pixel_shader_; }
 
@@ -120,8 +162,10 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   void SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect);
   /**
    * Issues a swap. The front buffer may be a texture written by the CPU, not a resolve destination.
+   *
+   * @return True when the presenter guest output was refreshed with this swap's frame.
    */
-  virtual void IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) = 0;
+  virtual bool IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) = 0;
 
   /**
    * Initializes the shader storage. May run on another thread while the command processor is
@@ -267,6 +311,8 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
   virtual void OnPrimaryBufferEnd() {}
+  /** Runs SharedMemory::PrefetchFrameUploads in an open submission when enabled. */
+  virtual void PrefetchFrameUploads() {}
   void ExecuteIndirectBuffer(u32 ptr, u32 length);
   bool ExecutePacket(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, u32 packet);
@@ -380,10 +426,18 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   std::mutex pending_mutex_;
   std::queue<rex::MoveOnlyFunction<void()>> pending_fns_;
+  std::atomic<bool> has_pending_fns_{false};
 
   std::vector<u32> me_bin_;
 
   u32 counter_ = 0;
+  std::atomic<u64> swap_count_{0};
+
+  // Guest-write progress wake state (issue #4 idle waits).
+  std::atomic<u32> guest_write_progress_{0};
+  std::atomic<u32> guest_write_waiters_{0};
+  std::mutex guest_write_mutex_;
+  std::condition_variable guest_write_cv_;
 
   u32 primary_buffer_ptr_ = 0;
   u32 primary_buffer_size_ = 0;
@@ -393,7 +447,9 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   u32 read_ptr_writeback_ptr_ = 0;
 
   std::unique_ptr<rex::platform::Event> write_ptr_index_event_;
+  std::unique_ptr<rex::platform::Event> register_wait_wake_event_;
   std::atomic<u32> write_ptr_index_;
+  std::atomic<bool> worker_waiting_{false};
 
   /** Register writes beyond the emulated register file range, kept for dependent packet logic. */
   std::unordered_map<u32, u32> extended_register_values_;
@@ -410,6 +466,32 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   const Setting<bool>* driver_readback_memexport_ = nullptr;
 
  private:
+  void RegisterReadbackSettingWatches();
+  void UnregisterReadbackSettingWatches();
+  bool PresentBeforeVblankWait(memory::RingBuffer peek, i64 lag_wait_enter, u32 wait_poll,
+                               u32 wait_ref, u32 wait_info);
+
+  std::atomic<ReadbackResolveMode> cached_readback_resolve_mode_{ReadbackResolveMode::kDisabled};
+  std::atomic<bool> cached_readback_resolve_non_default_{false};
+  std::atomic<bool> readback_resolve_override_active_{false};
+  std::atomic<ReadbackResolveMode> readback_resolve_override_mode_{ReadbackResolveMode::kDisabled};
+  std::atomic<bool> cached_readback_memexport_{true};
+  std::atomic<bool> cached_driver_readback_memexport_{false};
+  std::atomic<bool> cached_driver_readback_memexport_non_default_{false};
+  ScopeGuard readback_resolve_watch_;
+  ScopeGuard readback_memexport_watch_;
+  ScopeGuard driver_readback_memexport_watch_;
+
+  struct EarlySwapState {
+    bool valid = false;
+    u32 frontbuffer_ptr = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 fetch[6] = {};
+  };
+  EarlySwapState early_swap_;
+  const u32* swap_fetch_override_ = nullptr;
+
   xenos::reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   xenos::reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   u32 gamma_ramp_rw_component_ = 0;

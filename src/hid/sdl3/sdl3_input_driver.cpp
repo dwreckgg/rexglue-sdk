@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -29,9 +30,12 @@
 #include <rex/logging/log_category.h>
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/pad_refresher.h>
 #include <rex/platform.h>
 #include <rex/platform/file.h>
+#include <rex/platform/thread.h>
 #include <rex/settings_registry.h>
+#include <rex/utility.h>
 
 namespace rex::hid::sdl3 {
 
@@ -158,19 +162,21 @@ i32 GetXInputSlot([[maybe_unused]] SDL_Gamepad* gamepad) {
 
 }  // namespace
 
-struct SDL3InputDriver::State {
+struct SDL3InputDriver::State : public std::enable_shared_from_this<SDL3InputDriver::State> {
   struct Controller {
     SDL_Gamepad* sdl = nullptr;
     PadDeviceID id = kInvalidPadDeviceID;
     PadState state;
     u16 presses = 0;
     i32 xinput_slot = -1;
+    u64 last_read_round = 0;
   };
 
   IDriverContext* context = nullptr;
   std::atomic<u64> revision{1};
   std::atomic<bool> running{false};
   std::atomic<size_t> unflushed{0};
+  std::atomic<bool> pump_queued{false};
 
   std::mutex event_mutex;
   std::vector<SDL_Event> pending;
@@ -181,6 +187,7 @@ struct SDL3InputDriver::State {
 
   std::atomic<bool> events_up{false};
   std::atomic<bool> gamepad_up{false};
+  std::unique_ptr<PadRefresher> pad_refresher;
 
   static bool EventWatch(void* userdata, SDL_Event* event);
   void HandleEvent(const SDL_Event& event);
@@ -194,6 +201,8 @@ struct SDL3InputDriver::State {
   Controller* FindByInstance(SDL_JoystickID instance);
   Controller* FindByID(PadDeviceID id);
   void Pump() const;
+  void PumpAsync();
+  void WaitForFreshPads(bool allow_recent);
 };
 
 bool SDL3InputDriver::State::EventWatch(void* userdata, SDL_Event* event) {
@@ -403,6 +412,46 @@ void SDL3InputDriver::State::Pump() const {
   std::ignore = context->RunOnUIThread([] { SDL_PumpEvents(); });
 }
 
+void SDL3InputDriver::State::PumpAsync() {
+  if (!running || !events_up) {
+    return;
+  }
+  bool expected = false;
+  if (!pump_queued.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    return;
+  }
+  std::weak_ptr<State> weak = weak_from_this();
+  ScopeGuard reset([weak]() {
+    if (auto s = weak.lock()) {
+      s->pump_queued.store(false, std::memory_order_release);
+    }
+  });
+  context->PostToUIThread([weak = std::move(weak), reset = std::move(reset)]() {
+    if (auto s = weak.lock()) {
+      if (s->running && s->events_up) {
+        SDL_PumpEvents();
+      }
+    }
+  });
+}
+
+void SDL3InputDriver::State::WaitForFreshPads(bool allow_recent) {
+  if (!pad_refresher) {
+    return;
+  }
+  constexpr std::chrono::milliseconds kFreshWaitLimit(2);
+  const PadRefresher::Result result =
+      pad_refresher->RefreshAndWait(kFreshWaitLimit, allow_recent);
+  if (result == PadRefresher::Result::kTimedOut) {
+    const u64 timed_out = pad_refresher->counts().timed_out;
+    if (timed_out <= 3) {
+      REXHID_WARN(
+          "SDL pad fresh read: a read waited 2 ms for a refresh round and went on without it ({})",
+          timed_out);
+    }
+  }
+}
+
 SDL3InputDriver::SDL3InputDriver() : SettingOwner("hid.sdl") {}
 
 std::string_view SDL3InputDriver::GetName() const {
@@ -417,8 +466,9 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
   state_->running = true;
 
   std::filesystem::path mappings = mappings_file.Get();
+  const bool fresh_read = pad_fresh_read.Get();
   const Result<void> ran =
-      context.RunOnUIThread([state = state_, mappings = std::move(mappings)]() {
+      context.RunOnUIThread([state = state_, mappings = std::move(mappings), fresh_read]() {
         if (!state->running) {
           return;
         }
@@ -437,6 +487,27 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
         }
         state->gamepad_up = true;
         ++state->revision;
+
+        if (fresh_read) {
+          PadRefresher::Options options;
+          options.refresh = [] { SDL_UpdateGamepads(); };
+          options.thread_setup = [] {
+            rex::platform::SetCurrentThreadName("Pad refresh");
+#if REX_PLATFORM_WIN32
+            rex::platform::SetCurrentThreadPriority(rex::platform::ThreadPriority::kAboveNormal);
+#endif
+          };
+          state->pad_refresher = std::make_unique<PadRefresher>(std::move(options));
+          if (state->pad_refresher->running()) {
+            REXHID_INFO("SDL pad fresh read: on (hid.sdl.pad_fresh_read true)");
+          } else {
+            REXHID_WARN(
+                "SDL pad fresh read: the refresh thread could not start, reads use the background "
+                "refresh");
+          }
+        } else {
+          REXHID_INFO("SDL pad fresh read: off (hid.sdl.pad_fresh_read false)");
+        }
 
         if (!mappings.empty()) {
           const std::filesystem::path path =
@@ -469,6 +540,23 @@ void SDL3InputDriver::Shutdown() {
     return;
   }
   state_->running = false;
+  if (state_->pad_refresher) {
+    const PadRefresher::Counts counts = state_->pad_refresher->counts();
+    const PadRefresher::RoundCost round_cost = PadRefresher::RoundCostOf(counts);
+    REXHID_INFO(
+        "SDL pad fresh read: {} fresh, {} recent, {} timed out, {} skipped, {} rounds, longest "
+        "round {} us, mean {} us, longest start delay {} us",
+        counts.fresh, counts.recent, counts.timed_out, counts.skipped, counts.rounds,
+        counts.longest_round_us, round_cost.mean_us, counts.longest_start_delay_us);
+    if (round_cost.warn) {
+      REXHID_WARN(
+          "SDL pad fresh read: pad refresh rounds took {} us on average; the game thread waits "
+          "that long for the pad every frame",
+          round_cost.mean_us);
+    }
+    state_->pad_refresher->Stop();
+    REXHID_INFO("SDL pad fresh read: pad thread stopped");
+  }
   state_->context->GetSettingsRegistry().Unregister(*this);
   std::shared_ptr<State> state = std::move(state_);
   const Result<void> ran = state->context->RunOnUIThread([state]() {
@@ -498,7 +586,11 @@ u64 SDL3InputDriver::GetDeviceRevision() const {
   if (!state_) {
     return 0;
   }
-  state_->Pump();
+  if (state_->pad_refresher) {
+    state_->PumpAsync();
+  } else {
+    state_->Pump();
+  }
   return state_->revision.load();
 }
 
@@ -507,7 +599,11 @@ void SDL3InputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
   if (!state_ || !state_->gamepad_up) {
     return;
   }
-  state_->Pump();
+  if (state_->pad_refresher) {
+    state_->PumpAsync();
+  } else {
+    state_->Pump();
+  }
   auto guard = state_->DrainAndLock();
   for (const State::Controller& controller : state_->controllers) {
     SDL_Gamepad* sdl = controller.sdl;
@@ -531,8 +627,51 @@ Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
   if (!state_ || !state_->gamepad_up) {
     return std::unexpected(NotConnected());
   }
-  state_->Pump();
+  if (state_->pad_refresher) {
+    bool allow_recent = true;
+    const u64 rounds_before = state_->pad_refresher->counts().rounds;
+    if (rounds_before != 0) {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      const State::Controller* controller = state_->FindByID(id);
+      if (controller && controller->last_read_round == rounds_before) {
+        allow_recent = false;
+      }
+    }
+    state_->WaitForFreshPads(allow_recent);
+    state_->PumpAsync();
+  } else {
+    state_->Pump();
+  }
   auto guard = state_->DrainAndLock();
+  State::Controller* controller = state_->FindByID(id);
+  if (!controller) {
+    return std::unexpected(NotConnected());
+  }
+  if (state_->pad_refresher) {
+    controller->last_read_round = state_->pad_refresher->counts().rounds;
+  }
+  return controller->state;
+}
+
+Result<PadState> SDL3InputDriver::TryGetDeviceState(PadDeviceID id) {
+  if (!state_ || !state_->gamepad_up) {
+    return std::unexpected(NotConnected());
+  }
+  state_->PumpAsync();
+  std::unique_lock<std::mutex> guard(state_->mutex, std::try_to_lock);
+  if (!guard.owns_lock()) {
+    return Err<PadState>(ErrorCategory::kRuntime, "the pad driver is busy", kBusyErrorCode);
+  }
+  {
+    std::vector<SDL_Event> events;
+    {
+      std::lock_guard<std::mutex> event_guard(state_->event_mutex);
+      events.swap(state_->pending);
+    }
+    for (const SDL_Event& event : events) {
+      state_->ProcessEventLocked(event);
+    }
+  }
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());
@@ -556,7 +695,11 @@ Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
   if (!state_ || !state_->gamepad_up) {
     return std::unexpected(NotConnected());
   }
-  state_->Pump();
+  if (state_->pad_refresher) {
+    state_->PumpAsync();
+  } else {
+    state_->Pump();
+  }
   auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
@@ -605,7 +748,11 @@ Result<void> SDL3InputDriver::SetDeviceVibration(PadDeviceID id, const PadVibrat
   if (!state_ || !state_->gamepad_up) {
     return std::unexpected(NotConnected());
   }
-  state_->Pump();
+  if (state_->pad_refresher) {
+    state_->PumpAsync();
+  } else {
+    state_->Pump();
+  }
   auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {

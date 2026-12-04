@@ -15,7 +15,9 @@
 
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/pad_remap.h>
 #include <rex/hid/input_system.h>
+#include <rex/netplay/hid_control.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 
@@ -26,7 +28,8 @@ REXLOG_TABLE(kInputLog, hid)
 namespace rex::hid {
 
 /** Merges the pads of the selected drivers. The app starts and stops it. */
-class InputSystem final : public rex::hid::IInputSystem {
+class InputSystem final : public rex::hid::IInputSystem,
+                          public rex::netplay::IHidTitleControl {
  public:
   InputSystem();
   ~InputSystem() override;
@@ -71,6 +74,21 @@ class InputSystem final : public rex::hid::IInputSystem {
   void SetInputCaptured(bool captured) override;
   PointerMode GetPointerModeToApply() const override;
   [[nodiscard]] ScopeGuard SetPointerModeListener(MoveOnlyFunction<void()> listener) override;
+
+  // rex::netplay::IHidTitleControl
+  [[nodiscard]] rex::netplay::RawPadReading GetRawPadState(u32 user) override;
+  void SetUserNeutralHold(u32 user, bool held) override;
+  [[nodiscard]] bool IsUserNeutralHeld(u32 user) const override;
+  void HoldKeysDownNow() override;
+  [[nodiscard]] rex::hid::PadRemap GetPadRemap(u32 user) const override;
+  [[nodiscard]] Result<void> SetPadRemap(u32 user, const rex::hid::PadRemap& remap) override;
+  [[nodiscard]] std::string GetPadRemapText(u32 user) const override;
+  [[nodiscard]] Result<void> SetPadRemapText(u32 user, std::string_view text) override;
+  [[nodiscard]] bool GetSlotVibration(u32 user) const override;
+  [[nodiscard]] Result<void> SetSlotVibration(u32 user, bool enabled) override;
+  [[nodiscard]] u32 GetKeyboardUserIndex() const override;
+  [[nodiscard]] Result<void> SetKeyboardUserIndex(u32 user) override;
+  void SetTestButtons(u16 bits) override;
 
   [[nodiscard]] Result<void> RegisterBindings(ISettingsRegistry& settings);
   void UnregisterBindings();

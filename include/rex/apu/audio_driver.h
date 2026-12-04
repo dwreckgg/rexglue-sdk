@@ -52,6 +52,30 @@ class IAudioDriver : public IDriver {
   virtual void CloseDevice() = 0;
 
   virtual bool IsDeviceLost() const = 0;
+
+  /**
+   * Opens the default output device with explicit stereo-fallback control. When
+   * `allow_stereo_fallback` is false and `channels` > 2, the driver keeps `channels` even on a
+   * stereo device (letting the backend convert) instead of reopening at 2 channels.
+   */
+  [[nodiscard]] virtual Result<u32> OpenDeviceWithMode(u32 channels, bool allow_stereo_fallback,
+                                                       AudioFill fill) {
+    (void)allow_stereo_fallback;
+    return OpenDevice(channels, std::move(fill));
+  }
+
+  /**
+   * Returns the channel count reported by the OS default playback device (0 if unknown / closed).
+   */
+  virtual u32 GetDeviceChannels() const { return 0; }
+
+  /**
+   * Sets the playback frequency ratio (1.0 = normal speed). Must not be called from AudioFill.
+   */
+  virtual bool SetFrequencyRatio(f32 ratio) {
+    (void)ratio;
+    return false;
+  }
 };
 
 }  // namespace rex::apu

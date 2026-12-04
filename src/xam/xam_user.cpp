@@ -35,6 +35,7 @@
 #include <rex/kernel/types/status.h>
 #include "xam/stub_log.h"
 #include <rex/kernel/types/content.h>
+#include "xam/live_hooks_internal.h"
 #include "xam/xam_bodies.h"
 
 namespace rex {
@@ -780,15 +781,16 @@ u32 XamSessionRefObjByHandle_entry(u32 handle, MappedU32 obj_ptr) {
 }  // namespace xam
 }  // namespace rex
 
-REX_XAM_BODY(__imp__XamUserGetXUID, rex::xam::XamUserGetXUID_entry)
-REX_XAM_BODY(__imp__XamUserGetSigninState, rex::xam::XamUserGetSigninState_entry)
+REX_XAM_LIVE_BODY(__imp__XamUserGetXUID, rex::xam::XamUserGetXUID_entry, kXuid)
+REX_XAM_LIVE_BODY(__imp__XamUserGetSigninState, rex::xam::XamUserGetSigninState_entry, kSigninState)
 REX_XAM_BODY(__imp__XamUserGetSigninInfo, rex::xam::XamUserGetSigninInfo_entry)
-REX_XAM_BODY(__imp__XamUserGetName, rex::xam::XamUserGetName_entry)
+REX_XAM_LIVE_BODY(__imp__XamUserGetName, rex::xam::XamUserGetName_entry, kName)
 REX_XAM_BODY(__imp__XamUserGetGamerTag, rex::xam::XamUserGetGamerTag_entry)
-REX_XAM_BODY(__imp__XamUserReadProfileSettings, rex::xam::XamUserReadProfileSettings_entry)
+REX_XAM_LIVE_BODY(__imp__XamUserReadProfileSettings, rex::xam::XamUserReadProfileSettings_entry,
+                  kNone)
 REX_XAM_BODY(__imp__XamUserReadProfileSettingsEx, rex::xam::XamUserReadProfileSettingsEx_entry)
 REX_XAM_BODY(__imp__XamUserWriteProfileSettings, rex::xam::XamUserWriteProfileSettings_entry)
-REX_XAM_BODY(__imp__XamUserCheckPrivilege, rex::xam::XamUserCheckPrivilege_entry)
+REX_XAM_LIVE_BODY(__imp__XamUserCheckPrivilege, rex::xam::XamUserCheckPrivilege_entry, kPrivilege)
 REX_XAM_BODY(__imp__XamUserContentRestrictionGetFlags,
              rex::xam::XamUserContentRestrictionGetFlags_entry)
 REX_XAM_BODY(__imp__XamUserContentRestrictionGetRating,
@@ -797,13 +799,15 @@ REX_XAM_BODY(__imp__XamUserContentRestrictionCheckAccess,
              rex::xam::XamUserContentRestrictionCheckAccess_entry)
 REX_XAM_BODY(__imp__XamUserIsOnlineEnabled, rex::xam::XamUserIsOnlineEnabled_entry)
 REX_XAM_BODY(__imp__XamUserGetMembershipTier, rex::xam::XamUserGetMembershipTier_entry)
-REX_XAM_BODY(__imp__XamUserAreUsersFriends, rex::xam::XamUserAreUsersFriends_entry)
-REX_XAM_BODY(__imp__XamShowSigninUI, rex::xam::XamShowSigninUI_entry)
-REX_XAM_BODY(__imp__XamUserCreateAchievementEnumerator,
-             rex::xam::XamUserCreateAchievementEnumerator_entry)
-REX_XAM_BODY(__imp__XamUserCreateStatsEnumerator, rex::xam::XamUserCreateStatsEnumerator_entry)
+REX_XAM_LIVE_BODY(__imp__XamUserAreUsersFriends, rex::xam::XamUserAreUsersFriends_entry, kNone)
+REX_XAM_LIVE_BODY(__imp__XamShowSigninUI, rex::xam::XamShowSigninUI_entry, kUi)
+REX_XAM_LIVE_BODY(__imp__XamUserCreateAchievementEnumerator,
+                  rex::xam::XamUserCreateAchievementEnumerator_entry, kNone)
+// (title, type, pivot: 64-bit in r5, rows, specs count, specs, size pointer, handle pointer)
+REX_XAM_LIVE_NET_ARGS_BODY(__imp__XamUserCreateStatsEnumerator,
+                           rex::xam::XamUserCreateStatsEnumerator_entry, 0x4)
 REX_XAM_BODY(__imp__XamParseGamerTileKey, rex::xam::XamParseGamerTileKey_entry)
 REX_XAM_BODY(__imp__XamReadTileToTexture, rex::xam::XamReadTileToTexture_entry)
 REX_XAM_BODY(__imp__XamWriteGamerTile, rex::xam::XamWriteGamerTile_entry)
-REX_XAM_BODY(__imp__XamSessionCreateHandle, rex::xam::XamSessionCreateHandle_entry)
-REX_XAM_BODY(__imp__XamSessionRefObjByHandle, rex::xam::XamSessionRefObjByHandle_entry)
+REX_XAM_LIVE_BODY(__imp__XamSessionCreateHandle, rex::xam::XamSessionCreateHandle_entry, kNone)
+REX_XAM_LIVE_BODY(__imp__XamSessionRefObjByHandle, rex::xam::XamSessionRefObjByHandle_entry, kNone)

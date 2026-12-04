@@ -220,9 +220,63 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
     REXUI_FAIL(false, "Failed to create a DXGI factory");
   }
 
+  // Choose the adapter. Automatic (-1): prefer a discrete GPU over integrated, then most dedicated
+  // video memory. Explicit index or WARP (-2) falls through to the loop below.
   u32 adapter_index = 0;
   IDXGIAdapter1* adapter = nullptr;
-  while (dxgi_factory->EnumAdapters1(adapter_index, &adapter) == S_OK) {
+  {
+    const bool automatic = adapter_index_wanted == -1;
+    bool best_discrete = false;
+    u64 best_memory = 0;
+    IDXGIAdapter1* listed = nullptr;
+    for (u32 i = 0; dxgi_factory->EnumAdapters1(i, &listed) == S_OK; ++i) {
+      DXGI_ADAPTER_DESC1 desc;
+      bool usable = false;
+      bool uma = false;
+      if (SUCCEEDED(listed->GetDesc1(&desc))) {
+        const bool software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+        if (!software) {
+          ID3D12Device* probe_device = nullptr;
+          if (SUCCEEDED(pfn_d3d12_create_device_(listed, D3D_FEATURE_LEVEL_11_0,
+                                                 IID_PPV_ARGS(&probe_device)))) {
+            usable = true;
+            D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+            if (SUCCEEDED(probe_device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,
+                                                            &architecture, sizeof(architecture)))) {
+              uma = architecture.UMA != 0;
+            }
+            probe_device->Release();
+          }
+        }
+        char name[256] = {};
+        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr,
+                            nullptr);
+        const u64 memory = desc.DedicatedVideoMemory;
+        REXGPU_INFO("DXGI adapter {}: {} ({} MB dedicated, {})", i, name, memory / (1024 * 1024),
+                    software ? "software"
+                    : !usable ? "no Direct3D 12"
+                    : uma ? "integrated"
+                          : "discrete");
+        const bool discrete = usable && !uma;
+        if (automatic && usable &&
+            (adapter == nullptr || (discrete && !best_discrete) ||
+             (discrete == best_discrete && memory > best_memory))) {
+          if (adapter != nullptr) {
+            adapter->Release();
+          }
+          adapter = listed;
+          listed = nullptr;
+          best_discrete = discrete;
+          best_memory = memory;
+        }
+      }
+      if (listed != nullptr) {
+        listed->Release();
+        listed = nullptr;
+      }
+    }
+  }
+  while (adapter == nullptr && dxgi_factory->EnumAdapters1(adapter_index, &adapter) == S_OK) {
     DXGI_ADAPTER_DESC1 adapter_desc;
     if (SUCCEEDED(adapter->GetDesc1(&adapter_desc))) {
       if (SUCCEEDED(pfn_d3d12_create_device_(adapter, D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device),

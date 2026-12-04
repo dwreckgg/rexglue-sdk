@@ -70,8 +70,11 @@ std::array<std::vector<DeviceKey>, kMaxUsers> AssignUsers(const std::vector<Devi
                                                           bool shared) {
   std::array<std::vector<DeviceKey>, kMaxUsers> users;
   for (const Device& device : devices) {
-    if (shared || device.synthetic) {
+    if (shared) {
       users[0].push_back(device.key);
+    } else if (device.synthetic) {
+      const u32 slot = device.synthetic_user < kMaxUsers ? device.synthetic_user : 0;
+      users[slot].push_back(device.key);
     } else if (device.ordinal < kMaxUsers) {
       users[device.ordinal].push_back(device.key);
     }

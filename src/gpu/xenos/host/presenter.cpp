@@ -229,6 +229,13 @@ bool Presenter::RefreshGuestOutput(
   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
+  if (driver_.IsLagMarksEnabled()) {
+    writable_properties.lag_swap_index = driver_.LagGpuSwapIndex();
+    writable_properties.lag_gpu = driver_.LagGpuLastSwap();
+  } else {
+    writable_properties.lag_swap_index = 0;
+    writable_properties.lag_gpu = {};
+  }
   bool is_active = writable_properties.IsActive();
   if (is_active) {
     if (!DriverRefreshGuestOutput(guest_output_mailbox_writable_, frontbuffer_width,

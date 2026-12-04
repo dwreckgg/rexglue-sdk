@@ -175,6 +175,18 @@ class DXBCShaderTranslator : public ShaderTranslator {
      */
     kSysFlagROVDepthStencilEarlyWriteShift,
 
+    // Min / max blending with a SRC_ALPHA source factor: Xenos applies blend factors before
+    // min / max, while D3D12 / ROV take the unmultiplied colors. When set, the pixel shader
+    // multiplies RGB (color) or A (alpha) by source alpha after exponent bias in both RTV and ROV.
+    kSysFlagMinMaxSrcAlphaColor0Shift,
+    kSysFlagMinMaxSrcAlphaColor1Shift,
+    kSysFlagMinMaxSrcAlphaColor2Shift,
+    kSysFlagMinMaxSrcAlphaColor3Shift,
+    kSysFlagMinMaxSrcAlphaAlpha0Shift,
+    kSysFlagMinMaxSrcAlphaAlpha1Shift,
+    kSysFlagMinMaxSrcAlphaAlpha2Shift,
+    kSysFlagMinMaxSrcAlphaAlpha3Shift,
+
     kSysFlagCount,
 
     kSysFlagSharedMemoryIsUAV = 1u << kSysFlagSharedMemoryIsUAVShift,
@@ -198,6 +210,8 @@ class DXBCShaderTranslator : public ShaderTranslator {
     kSysFlagROVDepthWrite = 1u << kSysFlagROVDepthWriteShift,
     kSysFlagROVStencilTest = 1u << kSysFlagROVStencilTestShift,
     kSysFlagROVDepthStencilEarlyWrite = 1u << kSysFlagROVDepthStencilEarlyWriteShift,
+    kSysFlagMinMaxSrcAlphaColor0 = 1u << kSysFlagMinMaxSrcAlphaColor0Shift,
+    kSysFlagMinMaxSrcAlphaAlpha0 = 1u << kSysFlagMinMaxSrcAlphaAlpha0Shift,
   };
   static_assert(kSysFlagCount <= 32, "Too many flags in the system constants");
 
@@ -824,6 +838,7 @@ class DXBCShaderTranslator : public ShaderTranslator {
    * because alpha can be exponent biased.
    */
   void CompletePixelShaderAlphaToMask();
+  void CompletePixelShaderApplyMinMaxSrcAlpha(u32 rt_index);
   void CompletePixelShaderWriteToRTVs();
   void CompletePixelShaderDSVDepthTo24Bit();
   void CompletePixelShaderWriteToROV();

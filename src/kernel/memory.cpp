@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -880,6 +881,39 @@ static rex::memory::PageAccess HostAccessFor(const BaseHeap& heap, u32 protect) 
   return IsRawPhysicalView(heap) ? rex::memory::PageAccess::kReadWrite : ToPageAccess(protect);
 }
 
+constexpr u32 kHostKeptWritableBit = 1u;
+
+bool CheapPhysicalProtectEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("REX_CHEAP_PHYSICAL_PROTECT");
+    return !env || !env[0] || env[0] != '0';
+  }();
+  return enabled;
+}
+
+bool IsProtectClassRead(u32 protect) {
+  return (protect & kernel::kMemoryProtectRead) && !(protect & kernel::kMemoryProtectWrite) &&
+         !(protect & kernel::kMemoryProtectNoCache);
+}
+
+bool IsProtectClassReadWrite(u32 protect) {
+  return (protect & kernel::kMemoryProtectRead) && (protect & kernel::kMemoryProtectWrite) &&
+         !(protect & kernel::kMemoryProtectNoCache);
+}
+
+u32 PageAccessRank(rex::memory::PageAccess access) {
+  switch (access) {
+    case rex::memory::PageAccess::kReadWrite:
+    case rex::memory::PageAccess::kExecuteReadWrite:
+      return 2;
+    case rex::memory::PageAccess::kReadOnly:
+    case rex::memory::PageAccess::kExecuteReadOnly:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 u32 FromPageAccess(rex::memory::PageAccess protect) {
   switch (protect) {
     case memory::PageAccess::kNoAccess:
@@ -1230,6 +1264,7 @@ bool BaseHeap::AllocFixedLocked(u32 base_address, u32 size, u32 alignment, u32 a
     page_entry.allocation_protect = protect;
     page_entry.current_protect = protect;
     page_entry.state = kernel::kMemoryAllocationReserve | allocation_type;
+    page_entry.reserved &= ~kHostKeptWritableBit;
     StorePageEntry(page_table_[page_number], page_entry);
   }
 
@@ -1381,6 +1416,7 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
     page_entry.current_protect = protect;
     page_entry.state = kernel::kMemoryAllocationReserve | allocation_type;
     page_entry.title = title_pages != 0;
+    page_entry.reserved &= ~kHostKeptWritableBit;
     StorePageEntry(page_table_[page_number], page_entry);
   }
 
@@ -1417,6 +1453,7 @@ bool BaseHeap::DecommitLocked(u32 address, u32 size) {
       OnPageDecommitted(page_number);
     }
     page_entry.state &= ~kernel::kMemoryAllocationCommit;
+    page_entry.reserved &= ~kHostKeptWritableBit;
     StorePageEntry(page_table_[page_number], page_entry);
   }
   memory_->ReleaseBudgetPages(released * (page_size_ >> 12));
@@ -1646,6 +1683,7 @@ bool BaseHeap::ProtectLocked(u32 address, u32 size, u32 protect, u32* old_protec
   for (u32 page_number = start_page_number; page_number <= end_page_number; ++page_number) {
     PageEntry page_entry = page_table_[page_number];
     page_entry.current_protect = protect;
+    page_entry.reserved &= ~kHostKeptWritableBit;
     StorePageEntry(page_table_[page_number], page_entry);
   }
 
@@ -1950,28 +1988,102 @@ bool PhysicalHeap::Release(u32 base_address, u32* out_region_size) {
 bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect) {
   std::lock_guard lock(memory_->watch_mutex_);
 
-  u32 start_page_number;
-  u32 end_page_number;
+  u32 parent_start_page;
+  u32 parent_end_page;
+  const u32 parent_address = GetPhysicalAddress(address);
   {
     std::lock_guard<std::recursive_mutex> parent_lock(parent_heap_->heap_mutex_);
-    if (!parent_heap_->CheckProtectRangeLocked(GetPhysicalAddress(address), size,
-                                               &start_page_number, &end_page_number)) {
+    if (!parent_heap_->CheckProtectRangeLocked(parent_address, size, &parent_start_page,
+                                               &parent_end_page)) {
       return false;
     }
   }
+  u32 view_start_page;
+  u32 view_end_page;
   {
     std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
-    if (!CheckProtectRangeLocked(address, size, &start_page_number, &end_page_number)) {
+    if (!CheckProtectRangeLocked(address, size, &view_start_page, &view_end_page)) {
       return false;
     }
   }
 
   // Only invalidate when making writable again, not when marking a range immutable.
+  bool any_watched = false;
   if (protect & kernel::kMemoryProtectWrite) {
-    TriggerCallbacksLocked(address, size, true, true, false);
+    any_watched = TriggerCallbacksLocked(address, size, true, true, false);
   }
 
-  if (!parent_heap_->ProtectLocked(GetPhysicalAddress(address), size, protect, old_protect)) {
+  // cheap_physical_protect: skip redundant host VirtualProtect when toggling physical pages
+  // between read-only and read/write and no page in the range is write-watched or would loosen
+  // host protection beyond what the host already grants.
+  const bool to_read_write = IsProtectClassReadWrite(protect);
+  const bool to_read = !to_read_write && IsProtectClassRead(protect);
+  if (CheapPhysicalProtectEnabled() && !old_protect &&
+      page_size_ >= memory_->system_page_size_ &&
+      parent_heap_->page_size_ >= memory_->system_page_size_ &&
+      ((to_read_write && !any_watched) || to_read)) {
+    std::lock_guard<std::recursive_mutex> view_lock(heap_mutex_);
+    std::lock_guard<std::recursive_mutex> parent_lock(parent_heap_->heap_mutex_);
+
+    bool can_skip_host_protect = true;
+    if (!to_read_write) {
+      const u64 first_byte =
+          (static_cast<u64>(view_start_page) << page_size_shift_) + GetHostAddressOffset();
+      const u64 last_byte =
+          ((static_cast<u64>(view_end_page) + 1) << page_size_shift_) - 1 + GetHostAddressOffset();
+      const u32 sys_first = static_cast<u32>(first_byte / system_page_size_);
+      const u32 sys_last =
+          std::min(static_cast<u32>(last_byte / system_page_size_), system_page_count_ - 1);
+      for (u32 i = sys_first; i <= sys_last; ++i) {
+        if (system_page_flags_[i >> 6].notify_on_invalidation &
+            (static_cast<u64>(1) << (i & 63))) {
+          can_skip_host_protect = false;
+          break;
+        }
+      }
+    }
+
+    const u32 new_access_rank = PageAccessRank(ToPageAccess(protect));
+    auto check_table = [&](const std::vector<PageEntry>& table, u32 first, u32 last) {
+      for (u32 p = first; p <= last; ++p) {
+        const PageEntry& entry = table[p];
+        const bool cur_rw = IsProtectClassReadWrite(entry.current_protect);
+        if (!cur_rw && !IsProtectClassRead(entry.current_protect)) {
+          return false;
+        }
+        const bool kept_writable = (entry.reserved & kHostKeptWritableBit) != 0;
+        if (!kept_writable && PageAccessRank(ToPageAccess(entry.current_protect)) < new_access_rank) {
+          return false;
+        }
+        if (to_read_write && !cur_rw && !kept_writable) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (can_skip_host_protect &&
+        check_table(page_table_, view_start_page, view_end_page) &&
+        check_table(parent_heap_->page_table_, parent_start_page, parent_end_page)) {
+      auto commit_table = [&](std::vector<PageEntry>& table, u32 first, u32 last) {
+        for (u32 p = first; p <= last; ++p) {
+          PageEntry entry = table[p];
+          if (to_read_write) {
+            entry.reserved &= ~kHostKeptWritableBit;
+          } else if (IsProtectClassReadWrite(entry.current_protect)) {
+            entry.reserved |= kHostKeptWritableBit;
+          }
+          entry.current_protect = protect;
+          StorePageEntry(table[p], entry);
+        }
+      };
+      commit_table(parent_heap_->page_table_, parent_start_page, parent_end_page);
+      commit_table(page_table_, view_start_page, view_end_page);
+      return true;
+    }
+  }
+
+  if (!parent_heap_->ProtectLocked(parent_address, size, protect, old_protect)) {
     REXSYS_FAIL(false, "PhysicalHeap::Protect failed due to parent heap failure");
   }
 

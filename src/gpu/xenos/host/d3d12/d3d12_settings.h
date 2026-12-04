@@ -23,7 +23,8 @@ class D3D12Settings : public SettingOwner {
  public:
   D3D12Settings() : SettingOwner("gpu.d3d12") {}
 
-  REX_SETTING(i32, adapter, -1, "Adapter index, -1 picks the first hardware adapter, -2 picks WARP",
+  REX_SETTING(i32, adapter, -1,
+              "Adapter index, -1 prefers a discrete GPU then first hardware adapter, -2 picks WARP",
               Range{-2, 15}, kInitOnly);
   REX_SETTING(bool, debug_markers, false,
               "Insert debug markers into GPU command streams for tools like PIX and RenderDoc. "
@@ -60,6 +61,17 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(i32, queue_priority, 1,
               "Graphics command queue priority, 0 for normal, 1 for high, 2 for realtime",
               Range{0, 2});
+  REX_SETTING(bool, constant_alpha_blend_factor, true,
+              "Replicate blend constant alpha to RGB for Xenos constant-alpha blend factors "
+              "(14 and 15) on the D3D12 host render target path");
+  REX_SETTING(bool, clear_depth_via_drawing, false,
+              "Draw depth and stencil resolve clears instead of ClearDepthStencilView on any GPU",
+              kInitOnly);
+  REX_SETTING(bool, clear_depth_via_drawing_intel, true,
+              "Draw depth and stencil resolve clears on Intel GPUs so automatic path uses RTV",
+              kInitOnly);
+  REX_SETTING(bool, gpu_timing, false,
+              "Log periodic D3D12 GPU timestamp breakdown and command-thread CPU time every 10s");
 };
 
 }  // namespace rex::gpu::d3d12

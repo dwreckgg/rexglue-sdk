@@ -9,6 +9,8 @@
 #include <rex/logging/log_category.h>
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/pad_remap.h>
+#include <rex/hid/pad_vibration.h>
 #include <rex/utility.h>
 
 #include "hid/binding_set.h"
@@ -54,7 +56,15 @@ struct InputSystem::State {
         listeners(std::make_shared<ListenerList>()),
         bindings(detail::kKeyBindDescs, "hid"),
         keyboard_mouse(
-            std::make_unique<detail::KeyboardMousePad>(system.GetSettings(), bindings, focused)) {}
+            std::make_unique<detail::KeyboardMousePad>(system.GetSettings(), bindings, focused)) {
+    InputSettings& s = system.GetSettings();
+    std::array<Setting<std::string>*, detail::kMaxUsers> remap_settings = {
+        &s.pad_remap_p1, &s.pad_remap_p2, &s.pad_remap_p3, &s.pad_remap_p4};
+    for (u32 slot = 0; slot < detail::kMaxUsers; ++slot) {
+      remap_watches[slot] = remap_settings[slot]->Bind(
+          [this, slot](const std::string& text) { LoadRemap(slot, text); });
+    }
+  }
 
   InputSystem& owner;
   std::mutex mutex;
@@ -81,6 +91,39 @@ struct InputSystem::State {
   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
   std::array<u64, detail::kMaxUsers> last_signature{};
   std::atomic<i32> ui_blocks{0};
+  std::array<std::atomic<bool>, detail::kMaxUsers> held_neutral{};
+  std::atomic<u16> test_buttons{0};
+  std::atomic<u32> test_log_last{0};
+
+  mutable std::mutex remaps_mutex;
+  std::array<PadRemap, detail::kMaxUsers> remaps{};
+  std::array<ScopeGuard, detail::kMaxUsers> remap_watches{};
+
+  void LoadRemap(u32 slot, std::string_view text) {
+    PadRemap parsed;
+    if (!ParsePadRemap(text, &parsed)) {
+      REXHID_WARN("{}: skipped invalid entries in \"{}\"", kPadRemapSettings[slot], text);
+    }
+    if (!parsed.IsIdentity()) {
+      REXHID_INFO("{} = {}", kPadRemapSettings[slot], FormatPadRemap(parsed));
+    }
+    std::lock_guard lock(remaps_mutex);
+    remaps[slot] = parsed;
+  }
+
+  PadRemap GetRemap(u32 user) const {
+    if (user >= detail::kMaxUsers) {
+      return PadRemap{};
+    }
+    std::lock_guard lock(remaps_mutex);
+    return remaps[user];
+  }
+
+  std::array<bool, detail::kMaxUsers> SlotVibrations() const {
+    const InputSettings& s = owner.GetSettings();
+    return {s.pad_vibration_p1.Get(), s.pad_vibration_p2.Get(), s.pad_vibration_p3.Get(),
+            s.pad_vibration_p4.Get()};
+  }
 
   std::atomic<bool> focused{true};
   std::atomic<bool> captured{true};
@@ -157,6 +200,10 @@ void InputSystem::State::RefreshDevicesLocked(std::vector<ConnectionEvent>& even
       device.synthetic = synthetic;
       device.counts =
           is_idle ? false : (is_keyboard_mouse ? !keyboard_mouse->IsPassthrough() : true);
+      if (is_keyboard_mouse) {
+        device.synthetic_user = static_cast<u32>(std::clamp(
+            owner.GetSettings().mnk_user_index.Get(), 0, static_cast<i32>(detail::kMaxUsers - 1)));
+      }
       device.pad = std::move(pad);
       seen.push_back(std::move(device));
     }
@@ -219,6 +266,10 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
   if (user >= detail::kMaxUsers || users[user].empty()) {
     return std::unexpected(NotFound("no pad is assigned to the user"));
   }
+  const PadRemap remap = GetRemap(user);
+  const bool apply_remap = !remap.IsIdentity();
+  const bool blocked = ui_blocks.load(std::memory_order_acquire) > 0 ||
+                       held_neutral[user].load(std::memory_order_acquire);
   rex::hid::PadState merged;
   bool any = false;
   for (const detail::DeviceKey& key : users[user]) {
@@ -226,11 +277,21 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
     if (!state) {
       continue;
     }
-    if (key.source == keyboard_mouse_source && !IsActive()) {
+    const bool is_keyboard = key.source == keyboard_mouse_source;
+    const bool is_hardware = !is_keyboard && key.source != idle_source;
+    if (is_keyboard && !IsActive()) {
       *state = rex::hid::PadState{};
+    }
+    if (is_hardware && apply_remap) {
+      *state = ApplyPadRemap(remap, *state);
     }
     active.Observe(user, key, *state);
     u16 pressed = sources[key.source]->TakeDevicePresses(key.id);
+    if (is_hardware && apply_remap && pressed != 0) {
+      rex::hid::PadState tmp{};
+      tmp.buttons = pressed;
+      pressed = ApplyPadRemap(remap, tmp).buttons;
+    }
     for (detail::Device& device : devices) {
       if (device.key == key) {
         pressed |= static_cast<u16>(state->buttons & ~device.seen_buttons);
@@ -238,7 +299,7 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
         break;
       }
     }
-    if (ui_blocks.load() == 0 && !(key.source == keyboard_mouse_source && !IsActive())) {
+    if (!blocked && !(is_keyboard && !IsActive())) {
       presses[user] |= pressed;
     }
     if (!any) {
@@ -265,11 +326,33 @@ Result<InputSystem::PadReading> InputSystem::State::ReadUserLocked(u32 user) {
     return std::unexpected(raw.error());
   }
   rex::hid::PadState state = *raw;
-  if (ui_blocks.load() > 0) {
+  if (ui_blocks.load(std::memory_order_acquire) > 0 ||
+      held_neutral[user].load(std::memory_order_acquire)) {
     state = {};
   } else if (consumed[user] != 0) {
     consumed[user] &= state.buttons;
     state.buttons = static_cast<u16>(state.buttons & ~consumed[user]);
+  }
+  if (user == 0) {
+    const u16 test_bits = test_buttons.load(std::memory_order_relaxed);
+    if (test_bits != 0) {
+      state.buttons = static_cast<u16>(state.buttons | test_bits);
+      if (!owner.GetSettings().guide_button.Get()) {
+        state.buttons = static_cast<u16>(state.buttons & ~rex::hid::kPadGuide);
+      }
+    }
+    u32 last = test_log_last.load(std::memory_order_relaxed);
+    if (test_bits != 0 || last != 0) {
+      TestLogEdge step = NextTestLogEdge(user, test_bits, state.buttons, last);
+      while (step.log) {
+        if (test_log_last.compare_exchange_weak(last, step.next, std::memory_order_relaxed)) {
+          REXHID_INFO("[input][TEST] test bits 0x{:04X} -> guest buttons 0x{:04X}", test_bits,
+                      state.buttons);
+          break;
+        }
+        step = NextTestLogEdge(user, test_bits, state.buttons, last);
+      }
+    }
   }
   u64 signature = 0xCBF29CE484222325ull;
   for (const detail::DeviceKey& key : users[user]) {
@@ -386,6 +469,11 @@ void InputSystem::Stop() {
   state.users = {};
   state.revisions.clear();
   state.connected = {};
+  for (auto& flag : state.held_neutral) {
+    flag.store(false, std::memory_order_release);
+  }
+  state.test_buttons.store(0, std::memory_order_relaxed);
+  state.test_log_last.store(0, std::memory_order_relaxed);
   state.started = false;
 }
 
@@ -415,7 +503,8 @@ Result<u16> InputSystem::TakePadPresses(u32 user) {
       auto raw = state.ReadRawLocked(user);
       if (raw) {
         u16 taken = std::exchange(state.presses[user], u16{0});
-        if (state.ui_blocks.load() > 0) {
+        if (state.ui_blocks.load(std::memory_order_acquire) > 0 ||
+            state.held_neutral[user].load(std::memory_order_acquire)) {
           taken = 0;
         }
         if (!settings_.guide_button.Get()) {
@@ -462,7 +551,7 @@ Result<void> InputSystem::SetVibration(u32 user, const rex::hid::PadVibration& m
     std::lock_guard lock(state.mutex);
     if (state.started) {
       state.RefreshDevicesLocked(events);
-      rex::hid::PadVibration applied = motors;
+      rex::hid::PadVibration applied = VibrationToSend(user, motors, state.SlotVibrations());
       if (!settings_.vibration.Get()) {
         applied = {};
       }
@@ -518,6 +607,12 @@ Result<rex::hid::PadKeystroke> InputSystem::GetKeystroke(u32 user, KeystrokeSour
             });
         if (has_keyboard && HasFlags(sources, KeystrokeSource::kKeyboard)) {
           result = state.keyboard_mouse->TakeKeystroke();
+          if (result &&
+              (state.ui_blocks.load(std::memory_order_acquire) > 0 ||
+               state.held_neutral[candidate].load(std::memory_order_acquire)) &&
+              !(result->flags & detail::kKeystrokeKeyUp)) {
+            result = std::unexpected(NotFound("no keystroke is waiting"));
+          }
         }
         if (!result && HasFlags(sources, KeystrokeSource::kPad)) {
           auto reading = state.ReadUserLocked(candidate);
@@ -798,6 +893,166 @@ ScopeGuard InputSystem::SetPointerModeListener(MoveOnlyFunction<void()> listener
       state->pointer_listener = {};
     }
   });
+}
+
+rex::netplay::RawPadReading InputSystem::GetRawPadState(u32 user) {
+  State& state = *state_;
+  if (user >= detail::kMaxUsers) {
+    return {};
+  }
+  std::vector<ConnectionEvent> events;
+  rex::netplay::RawPadReading out{};
+  {
+    std::unique_lock lock(state.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      out.status = rex::netplay::RawPadStatus::kBusy;
+      return out;
+    }
+    if (!state.started) {
+      return out;
+    }
+    state.RefreshDevicesLocked(events);
+    rex::hid::PadState merged{};
+    bool any = false;
+    for (const detail::DeviceKey& key : state.users[user]) {
+      const detail::Device* device = state.FindDeviceLocked(key);
+      if (!device || device->synthetic) {
+        continue;
+      }
+      auto raw = state.sources[key.source]->TryGetDeviceState(key.id);
+      if (!raw) {
+        if (raw.error().category == ErrorCategory::kRuntime &&
+            raw.error().code == IInputDriver::kBusyErrorCode) {
+          out.status = rex::netplay::RawPadStatus::kBusy;
+          out.state = {};
+          any = false;
+          break;
+        }
+        continue;
+      }
+      if (!any) {
+        merged = *raw;
+        any = true;
+      } else {
+        detail::MergeInto(merged, *raw);
+      }
+    }
+    if (any) {
+      out.status = rex::netplay::RawPadStatus::kOk;
+      out.state = merged;
+    }
+  }
+  state.Fire(events);
+  return out;
+}
+
+void InputSystem::SetUserNeutralHold(u32 user, bool held) {
+  if (user < detail::kMaxUsers) {
+    state_->held_neutral[user].store(held, std::memory_order_release);
+  }
+}
+
+bool InputSystem::IsUserNeutralHeld(u32 user) const {
+  return user < detail::kMaxUsers && state_->held_neutral[user].load(std::memory_order_acquire);
+}
+
+void InputSystem::HoldKeysDownNow() {
+  state_->keyboard_mouse->HoldKeysDownNow();
+}
+
+rex::hid::PadRemap InputSystem::GetPadRemap(u32 user) const {
+  return state_->GetRemap(user);
+}
+
+Result<void> InputSystem::SetPadRemap(u32 user, const rex::hid::PadRemap& remap) {
+  return SetPadRemapText(user, FormatPadRemap(remap));
+}
+
+std::string InputSystem::GetPadRemapText(u32 user) const {
+  return FormatPadRemap(GetPadRemap(user));
+}
+
+Result<void> InputSystem::SetPadRemapText(u32 user, std::string_view text) {
+  if (user >= detail::kMaxUsers) {
+    return Err(ErrorCategory::kValidation, "user index out of range");
+  }
+  Setting<std::string>* setting = nullptr;
+  switch (user) {
+    case 0:
+      setting = &settings_.pad_remap_p1;
+      break;
+    case 1:
+      setting = &settings_.pad_remap_p2;
+      break;
+    case 2:
+      setting = &settings_.pad_remap_p3;
+      break;
+    case 3:
+      setting = &settings_.pad_remap_p4;
+      break;
+    default:
+      std::unreachable();
+  }
+  return setting->Set(std::string(text));
+}
+
+bool InputSystem::GetSlotVibration(u32 user) const {
+  switch (user) {
+    case 0:
+      return settings_.pad_vibration_p1.Get();
+    case 1:
+      return settings_.pad_vibration_p2.Get();
+    case 2:
+      return settings_.pad_vibration_p3.Get();
+    case 3:
+      return settings_.pad_vibration_p4.Get();
+    default:
+      return true;
+  }
+}
+
+Result<void> InputSystem::SetSlotVibration(u32 user, bool enabled) {
+  if (user >= detail::kMaxUsers) {
+    return Err(ErrorCategory::kValidation, "user index out of range");
+  }
+  Setting<bool>* setting = nullptr;
+  switch (user) {
+    case 0:
+      setting = &settings_.pad_vibration_p1;
+      break;
+    case 1:
+      setting = &settings_.pad_vibration_p2;
+      break;
+    case 2:
+      setting = &settings_.pad_vibration_p3;
+      break;
+    case 3:
+      setting = &settings_.pad_vibration_p4;
+      break;
+    default:
+      std::unreachable();
+  }
+  REX_TRY_VOID(setting->Set(enabled));
+  if (!enabled) {
+    static_cast<void>(SetVibration(user, PadVibration{}));
+  }
+  return Ok();
+}
+
+u32 InputSystem::GetKeyboardUserIndex() const {
+  return static_cast<u32>(
+      std::clamp(settings_.mnk_user_index.Get(), 0, static_cast<i32>(detail::kMaxUsers - 1)));
+}
+
+Result<void> InputSystem::SetKeyboardUserIndex(u32 user) {
+  if (user >= detail::kMaxUsers) {
+    return Err(ErrorCategory::kValidation, "user index out of range");
+  }
+  return settings_.mnk_user_index.Set(static_cast<i32>(user));
+}
+
+void InputSystem::SetTestButtons(u16 bits) {
+  state_->test_buttons.store(bits, std::memory_order_relaxed);
 }
 
 }  // namespace rex::hid

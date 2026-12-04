@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <rex/gpu/xenos_graphics_driver.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/pace_stats.h>
 #include <rex/guest.h>
 #include <rex/title.h>
 #include <rex/utility.h>
@@ -84,6 +86,27 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) override;
   u32 ReadRegister(u32 index) override;
   void WriteRegister(u32 index, u32 value) override;
+
+  // IXenosGraphicsDriver title control / telemetry overrides.
+  u64 GetSwapCount() const override;
+  u32 GetGuestWriteProgress() const override;
+  bool WaitForGuestWriteProgress(u32 seen, u32 timeout_us) override;
+  void SetSwapPostEffect(std::string_view effect) override;
+  void SetReadbackResolve(std::string_view mode) override;
+  void SetLagMarksEnabled(bool on) override;
+  u32 DrainLagMarks(pace_stats::LagPresentMark* out, u32 max_count) override;
+  u64 GetLagMarksDropped() const override;
+  u32 GetLastGuestSwap(i64* qpc_out) const override;
+  bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;
+  bool CaptureGuestOutput(CapturedFrame& out) override;
+
+  // Lag-mark state shared between CommandProcessor (GPU thread), VSync thread, and Presenter.
+  bool IsLagMarksEnabled() const { return lag_marks_on_.load(std::memory_order_relaxed); }
+  void PushLagMark(const pace_stats::LagPresentMark& mark) const;
+  i64 GetLagLastVblankQpc() const { return lag_last_vblank_qpc_.load(std::memory_order_relaxed); }
+  u32& LagGpuSwapIndex() const { return lag_gpu_swap_index_; }
+  pace_stats::LagGpuSwap& LagGpuPending() const { return lag_gpu_pending_; }
+  pace_stats::LagGpuSwap& LagGpuLastSwap() const { return lag_gpu_last_swap_; }
 
   ::rex::gpu::Presenter* GetHostPresenter() const {
     return presentation_ ? presentation_->GetPresenter() : nullptr;
@@ -186,6 +209,18 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   std::condition_variable frame_signal_;
   u64 swap_count_ = 0;
   u64 swap_seen_ = 0;
+
+  // Lag-trace present mark ring and per-driver state (single-producer presenter, single-consumer drainer).
+  static constexpr u32 kLagMarkCount = 4096;
+  std::atomic<bool> lag_marks_on_{false};
+  std::atomic<i64> lag_last_vblank_qpc_{0};
+  mutable std::array<pace_stats::LagPresentMark, kLagMarkCount> lag_marks_{};
+  mutable std::atomic<u32> lag_mark_head_{0};
+  mutable std::atomic<u32> lag_mark_tail_{0};
+  mutable std::atomic<u64> lag_marks_dropped_{0};
+  mutable u32 lag_gpu_swap_index_ = 0;
+  mutable pace_stats::LagGpuSwap lag_gpu_pending_{};
+  mutable pace_stats::LagGpuSwap lag_gpu_last_swap_{};
 };
 
 }  // namespace rex::gpu
