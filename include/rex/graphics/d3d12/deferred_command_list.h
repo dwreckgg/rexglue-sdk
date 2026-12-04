@@ -26,6 +26,9 @@ namespace rex::graphics::d3d12 {
 using namespace ::rex::literals;
 
 class D3D12CommandProcessor;
+namespace unlocked {  // unlocked
+struct ListAccess;    // unlocked: src/graphics/d3d12/unlocked_frames.cpp walks a kept stream's commands through it
+}  // namespace unlocked  // unlocked
 
 class DeferredCommandList {
  public:
@@ -451,6 +454,9 @@ class DeferredCommandList {
     args.label_length = static_cast<uint32_t>(label_len);
     std::memcpy(args_ptr + sizeof(DebugMarkerHeader), label_name, label_len + 1);
   }
+
+  const std::vector<uintmax_t>& unlocked_command_stream() const { return command_stream_; }  // unlocked: Keep
+  friend struct unlocked::ListAccess;  // unlocked: the private Command kinds and argument structs
 
  private:
   enum class Command {

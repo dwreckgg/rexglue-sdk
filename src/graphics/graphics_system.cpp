@@ -33,6 +33,7 @@
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
+#include <rex/graphics/unlocked/scene.h>  // unlocked
 
 #if REX_PLATFORM_WIN32
 #include <windows.h>
@@ -385,6 +386,7 @@ void GraphicsSystem::MarkVblank() {
   // SCOPE_profile_cpu_f("gpu");
 
   pace_stats::Mark(pace_stats::kVblank);
+  if (unlocked::Instrumented()) unlocked::StoreVblankStamp();  // unlocked: late_ms's guest vblank (design 7)
   if (pace_stats::LagOn()) {  // lag marks (pace_stats.h): the GPU thread stamps its wait wakes with it
     pace_stats::LagLastVblankQpc().store(int64_t(rex::chrono::Clock::host_tick_count_platform()),
                                          std::memory_order_relaxed);

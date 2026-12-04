@@ -60,6 +60,8 @@ REXCVAR_DEFINE_BOOL(d3d12_clear_depth_via_drawing_intel, true, "GPU/D3D12",
                     "ClearDepthStencilView)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+#include "unlocked_frames.h"  // unlocked
+
 namespace rex::graphics::d3d12 {
 
 // Generated with `xb buildshaders`.
@@ -1375,6 +1377,10 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
           // Invalidate textures and mark the range as scaled if needed.
           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                             resolve_info.copy_dest_extent_length);
+          if (unlocked::Enabled()) {  // unlocked: a resolve range of the tick (design 1, `resolve`)
+            unlocked::NoteRange(resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,  // unlocked
+                                draw_resolution_scaled);  // unlocked: Task 5b, the scaled class at scale > 1
+          }  // unlocked
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
           copied = true;

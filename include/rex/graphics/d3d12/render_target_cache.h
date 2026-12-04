@@ -40,6 +40,8 @@ namespace rex::graphics::d3d12 {
 class D3D12CommandProcessor;
 
 class D3D12RenderTargetCache final : public RenderTargetCache {
+  friend struct unlocked::RtcAccess;  // unlocked: the RTs, their handles and states, the EDRAM buffer (Q3)
+
  public:
   D3D12RenderTargetCache(const RegisterFile& register_file, const memory::Memory& memory,
                          TraceWriter& trace_writer, uint32_t draw_resolution_scale_x,
@@ -226,6 +228,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
           resource_state_(resource_state) {}
 
     ID3D12Resource* resource() const { return resource_.Get(); }
+    D3D12_RESOURCE_STATES unlocked_resource_state() const { return resource_state_; }  // unlocked: Q3 saves
     const ui::d3d12::D3D12CpuDescriptorPool::Descriptor& descriptor_draw() const {
       return descriptor_draw_;
     }

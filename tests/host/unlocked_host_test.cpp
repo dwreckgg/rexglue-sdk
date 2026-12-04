@@ -1,0 +1,2364 @@
+// Host test for the unlocked frame rate's pure units (rex/graphics/unlocked/): the rate choice and stand-down
+// names (mode.h), draw pairing by constants (pairing.h), the prediction maths (predict_math.h) and pacing
+// (pacing.h). Built and run by run_unlocked_test.bat. Made-up numbers only (no values from a run log).
+//
+// CASE prints "CASE <name>" and labels every later check; a failing CHECK prints
+// "FAIL <file>:<line>: [<case>] <expr>". With UNLOCKED_TEST_PASS_LINES=1 a passing CHECK prints
+// "PASS <file>:<line>: [<case>] <expr>" (used to list every check of a run). The summary line carries the check and failure
+// counts; any failure exits 1. Each case names in a comment the wrong version it excludes (NOT ...).
+// Float fixtures avoid identity operands (no 1.0 factor, no +-0.0 addend) except the labelled t == 0 cases;
+// bit-pattern results are compared as uint32_t.
+
+#define _CRT_SECURE_NO_WARNINGS  // std::getenv
+
+#include <rex/graphics/unlocked/const_copies.h>
+#include <rex/graphics/unlocked/gpu_time.h>
+#include <rex/graphics/unlocked/mode.h>
+#include <rex/graphics/unlocked/pacing.h>
+#include <rex/graphics/unlocked/pairing.h>
+#include <rex/graphics/unlocked/pass_rules.h>
+#include <rex/graphics/unlocked/predict_math.h>
+#include <rex/graphics/unlocked/reclaim.h>
+#include <rex/graphics/unlocked/scene.h>
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <vector>
+
+#ifdef _WIN32
+// A crashing mutant must end the process, not wait on an error dialog.
+extern "C" __declspec(dllimport) unsigned int __stdcall SetErrorMode(unsigned int mode);
+#endif
+
+static int g_failures = 0;
+static int g_checks = 0;
+static const char* g_case = "";
+static bool g_pass_lines = false;
+
+#define CASE(name)                      \
+  do {                                  \
+    g_case = name;                      \
+    std::printf("CASE %s\n", g_case);   \
+    std::fflush(stdout);                \
+  } while (0)
+
+#define CHECK(...)                                                                    \
+  do {                                                                                \
+    ++g_checks;                                                                       \
+    if (!(__VA_ARGS__)) {                                                             \
+      std::printf("FAIL %s:%d: [%s] %s\n", __FILE__, __LINE__, g_case, #__VA_ARGS__); \
+      std::fflush(stdout);                                                            \
+      ++g_failures;                                                                   \
+    } else if (g_pass_lines) {                                                        \
+      std::printf("PASS %s:%d: [%s] %s\n", __FILE__, __LINE__, g_case, #__VA_ARGS__); \
+    }                                                                                 \
+  } while (0)
+
+using namespace rex::graphics::unlocked;
+
+namespace {
+
+uint32_t Bits(float f) { return std::bit_cast<uint32_t>(f); }
+float FromBits(uint32_t b) { return std::bit_cast<float>(b); }
+bool Eq(const char* a, const char* b) { return a != nullptr && b != nullptr && std::strcmp(a, b) == 0; }
+const float kInf = std::numeric_limits<float>::infinity();
+const float kNaN = std::numeric_limits<float>::quiet_NaN();
+const uint32_t N = kNoPartner;
+
+// ---------------------------------------------------------------------------------------------------------------
+// mode.h
+
+void RateOff(const char* name, int32_t v) {
+  CASE(name);
+  const RateChoice c = ChooseRate(v);
+  CHECK(c.rate == Rate::k60);
+  CHECK(!c.offered);
+}
+
+void TestChooseRate() {
+  // Excludes "any value above 60 turns it on" (240, 119, 121, 61) and ">= 120" (240).
+  CASE("rate.120");
+  {
+    const RateChoice c = ChooseRate(120);
+    CHECK(c.rate == Rate::k120);
+    CHECK(c.offered);
+  }
+  CASE("rate.60");
+  {
+    const RateChoice c = ChooseRate(60);
+    CHECK(c.rate == Rate::k60);
+    CHECK(c.offered);
+  }
+  RateOff("rate.240", 240);
+  RateOff("rate.0", 0);
+  RateOff("rate.-1", -1);
+  RateOff("rate.119", 119);
+  RateOff("rate.121", 121);
+  RateOff("rate.61", 61);
+}
+
+void TestStandDownName() {
+  CASE("standdown.count");
+  // The count is pinned: a new enumerator moves kPassFailed's value or needs the count changed.
+  CHECK(kStandDownCount == 14);
+  CHECK(uint32_t(StandDown::kPassFailed) + 1 == kStandDownCount);
+
+  CASE("standdown.names");  // the csv's action texts (brief R1), in enumerator order
+  CHECK(Eq(StandDownName(StandDown::kNone), "none"));
+  CHECK(Eq(StandDownName(StandDown::kOff), "off"));
+  CHECK(Eq(StandDownName(StandDown::kScene), "scene"));
+  CHECK(Eq(StandDownName(StandDown::kNoEarlyPresent), "noearly"));
+  CHECK(Eq(StandDownName(StandDown::kCacheClear), "cacheclear"));
+  CHECK(Eq(StandDownName(StandDown::kAsyncShaders), "async"));
+  CHECK(Eq(StandDownName(StandDown::kPrefetch), "prefetch"));
+  CHECK(Eq(StandDownName(StandDown::kPresentVsync), "vsync"));
+  CHECK(Eq(StandDownName(StandDown::kNoHeadroom), "noheadroom"));
+  CHECK(Eq(StandDownName(StandDown::kNoPrevTick), "noprev"));
+  CHECK(Eq(StandDownName(StandDown::kNoCamera), "nocamera"));
+  CHECK(Eq(StandDownName(StandDown::kCut), "cut"));
+  CHECK(Eq(StandDownName(StandDown::kLate), "late"));
+  CHECK(Eq(StandDownName(StandDown::kPassFailed), "passfailed"));
+
+  CASE("standdown.unknown");  // an out-of-range value returns the fixed text "unknown"
+  CHECK(Eq(kStandDownUnknown, "unknown"));
+  CHECK(Eq(StandDownName(static_cast<StandDown>(kStandDownCount)), kStandDownUnknown));
+  CHECK(Eq(StandDownName(static_cast<StandDown>(255)), kStandDownUnknown));
+
+  CASE("standdown.distinct");
+  {
+    // Every one of the 14 is non-empty and differs from the out-of-range text (a new enumerator without a case
+    // gets that text), and all 14 differ from each other.
+    const char* unknown = StandDownName(static_cast<StandDown>(kStandDownCount));
+    int nonempty = 0, differ_unknown = 0, distinct_pairs = 0;
+    for (uint32_t i = 0; i < 14; ++i) {
+      const char* a = StandDownName(static_cast<StandDown>(i));
+      if (a != nullptr && a[0] != '\0') ++nonempty;
+      if (!Eq(a, unknown)) ++differ_unknown;
+      for (uint32_t j = i + 1; j < 14; ++j) {
+        if (!Eq(a, StandDownName(static_cast<StandDown>(j)))) ++distinct_pairs;
+      }
+    }
+    CHECK(nonempty == 14);
+    CHECK(differ_unknown == 14);
+    CHECK(distinct_pairs == 14 * 13 / 2);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Register storage for DrawConsts: 48 floats, c21-c24 then c50-c57, 4 components each. Unset components hold
+// 0.75 on both sides, so they add nothing to a distance.
+
+constexpr int C21 = 0;   // component 0 of c21
+constexpr int C50 = 16;  // component 0 of c50 (register slot 4)
+constexpr int C51 = 20;  // component 0 of c51 (slot 5)
+constexpr int C57 = 44;  // component 0 of c57 (slot 11)
+constexpr uint16_t kAll = 0x0FFF;
+constexpr uint16_t kCamBits = 0x000F;
+constexpr DrawKey kKeyA{0x1111222233334444ull, 0x5555666677778888ull, 4, 36};
+constexpr DrawKey kKeyB{0x9999aaaabbbbccccull, 0xddddeeeeffff0000ull, 4, 48};
+
+struct Regs {
+  std::array<float, 48> v;
+};
+
+Regs Base() {
+  Regs r;
+  r.v.fill(0.75f);
+  return r;
+}
+
+Regs At(int index, float x) {
+  Regs r = Base();
+  r.v[index] = x;
+  return r;
+}
+
+Regs At2(int i0, float x0, int i1, float x1) {
+  Regs r = Base();
+  r.v[i0] = x0;
+  r.v[i1] = x1;
+  return r;
+}
+
+struct Tick {
+  std::deque<Regs> store;  // deque: push_back keeps earlier records' pointers valid
+  std::vector<DrawConsts> recs;
+  void Add(const Regs& r, uint16_t used = kAll, const DrawKey& key = kKeyA) {
+    store.push_back(r);
+    recs.push_back(DrawConsts{key, store.back().v.data(), used});
+  }
+};
+
+std::vector<uint32_t> Pair(const Tick& cur, const Tick& prev) {
+  std::vector<uint32_t> out(7, 12345u);  // old contents and size must be ignored
+  PairByConstants(cur.recs, prev.recs, out);
+  return out;
+}
+
+std::vector<uint32_t> Identity(uint32_t n) {
+  std::vector<uint32_t> v(n);
+  for (uint32_t i = 0; i < n; ++i) v[i] = i;
+  return v;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// RegsDistance
+
+void TestRegsDistance() {
+  CASE("regs.sum");  // NOT 0.5 (a maximum)
+  {
+    Regs a = Base(), b = Base();
+    a.v[C21 + 1] = 1.25f;
+    b.v[C21 + 1] = 1.75f;
+    a.v[C50 + 2] = 2.5f;
+    b.v[C50 + 2] = 2.25f;
+    const DrawConsts da{kKeyA, a.v.data(), kAll}, db{kKeyA, b.v.data(), kAll};
+    CHECK(RegsDistance(da, db) == 0.75);
+  }
+  CASE("regs.one_side");  // c50 used on one side only -> 0.5, NOT 0.75 (an OR of the masks)
+  {
+    Regs a = Base(), b = Base();
+    a.v[C21 + 1] = 1.25f;
+    b.v[C21 + 1] = 1.75f;
+    a.v[C50 + 2] = 2.5f;
+    b.v[C50 + 2] = 2.25f;
+    const DrawConsts da{kKeyA, a.v.data(), kAll}, db{kKeyA, b.v.data(), uint16_t(kAll & ~(1u << 4))};
+    CHECK(RegsDistance(da, db) == 0.5);
+  }
+  CASE("regs.nan");  // NaN in c21 component 1 -> that component adds nothing: 0.75, NOT 0.25 (register dropped)
+  {
+    Regs a = Base(), b = Base();
+    a.v[C21 + 0] = 1.25f;
+    b.v[C21 + 0] = 1.75f;
+    a.v[C21 + 1] = kNaN;
+    b.v[C21 + 1] = 1.5f;
+    a.v[C50 + 0] = 2.5f;
+    b.v[C50 + 0] = 2.25f;
+    const DrawConsts da{kKeyA, a.v.data(), kAll}, db{kKeyA, b.v.data(), kAll};
+    CHECK(RegsDistance(da, db) == 0.75);
+  }
+  CASE("regs.inf");  // +infinity on one side adds nothing: 0.25, NOT infinity (isnan in place of !isfinite)
+  {
+    Regs a = Base(), b = Base();
+    a.v[C50 + 1] = kInf;
+    b.v[C50 + 1] = 1.5f;
+    a.v[C50 + 0] = 2.5f;
+    b.v[C50 + 0] = 2.25f;
+    const DrawConsts da{kKeyA, a.v.data(), kAll}, db{kKeyA, b.v.data(), kAll};
+    CHECK(RegsDistance(da, db) == 0.25);
+  }
+  CASE("regs.unused_slot");  // a register neither uses adds nothing: 0.25, NOT 2.25 (all 48 floats)
+  {
+    Regs a = Base(), b = Base();
+    a.v[C57 + 0] = 0.5f;
+    b.v[C57 + 0] = 2.5f;
+    a.v[C50 + 0] = 2.5f;
+    b.v[C50 + 0] = 2.25f;
+    const uint16_t used = uint16_t(kAll & ~(1u << 11));
+    const DrawConsts da{kKeyA, a.v.data(), used}, db{kKeyA, b.v.data(), used};
+    CHECK(RegsDistance(da, db) == 0.25);
+  }
+  CASE("regs.last_reg");  // the last component of the last register (c57.w, float 47) counts: 0.25,
+  {                       // NOT 0 (a loop that stops one register or one component short)
+    Regs a = Base(), b = Base();
+    a.v[47] = 2.5f;
+    b.v[47] = 2.25f;
+    const DrawConsts da{kKeyA, a.v.data(), kAll}, db{kKeyA, b.v.data(), kAll};
+    CHECK(RegsDistance(da, db) == 0.25);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// PredictBits
+
+void TestPredictBits() {
+  CASE("predict.formula");  // 3 + 0.5 * (3 - 1) = 4, NOT p + t*(n-p) = 2, NOT n - t*(n-p) = 2
+  CHECK(PredictBits(Bits(3.0f), Bits(1.0f), 0.5f) == Bits(4.0f));
+  CASE("predict.formula2");  // 2.5 + 0.75 * (2.5 - 4.5) = 1, NOT 3 (p + t*(n-p)), NOT 4 (n - t*(n-p))
+  CHECK(PredictBits(Bits(2.5f), Bits(4.5f), 0.75f) == Bits(1.0f));
+  CASE("predict.t0_negzero");  // t == 0 branch case (labelled exception to the identity rule): the arithmetic
+                               // gives +0.0; the branch keeps -0.0's bits. NOT "no t == 0 branch".
+  CHECK(PredictBits(0x80000000u, Bits(-1.0f), 0.0f) == 0x80000000u);
+  CASE("predict.t0_denormal");  // documents the branch under flush-to-zero; not a discriminator on this host
+  CHECK(PredictBits(0x00000001u, Bits(1.5f), 0.0f) == 0x00000001u);
+  CASE("predict.n_snan");  // signalling NaN n: the unguarded formula returns the quieted 0x7FC00001
+  CHECK(PredictBits(0x7F800001u, Bits(1.5f), 0.5f) == 0x7F800001u);
+  CASE("predict.p_nan");  // NaN p: the unguarded formula returns p's NaN
+  CHECK(PredictBits(Bits(2.5f), 0x7FC12345u, 0.5f) == Bits(2.5f));
+  CASE("predict.n_inf");  // n infinite: documents the rule (the unguarded formula gives the same infinity)
+  CHECK(PredictBits(0x7F800000u, Bits(1.5f), 0.5f) == 0x7F800000u);
+  CASE("predict.p_inf");  // p = -infinity: the unguarded formula gives +infinity
+  CHECK(PredictBits(Bits(2.5f), 0xFF800000u, 0.5f) == Bits(2.5f));
+  CASE("predict.overflow");  // 3e38 + 0.5 * 6e38 overflows: n's bits, NOT +infinity
+  CHECK(PredictBits(Bits(3e38f), Bits(-3e38f), 0.5f) == Bits(3e38f));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// SelectCamera, CameraStep, IsCut
+
+Regs Cam(float base) {
+  Regs r = Base();
+  for (int i = 0; i < 16; ++i) r.v[i] = base + 0.25f * float(i);
+  return r;
+}
+
+bool SameBits(const float* a, const float* b) {
+  for (int i = 0; i < 16; ++i) {
+    if (Bits(a[i]) != Bits(b[i])) return false;
+  }
+  return true;
+}
+
+void TestSelectCamera() {
+  const Regs A = Cam(1.5f), B = Cam(3.5f);
+  CASE("camera.majority");  // B A A B A A B A: A on 5, B on 3 -> A, NOT B (record 0's value)
+  {
+    Tick t;
+    for (const Regs* r : {&B, &A, &A, &B, &A, &A, &B, &A}) t.Add(*r);
+    float out[16] = {};
+    CHECK(SelectCamera(t.recs, out));
+    CHECK(SameBits(out, A.v.data()));
+  }
+  CASE("camera.tie");  // A at 0, 5, 6, 7 and B at 1-4 -> A, NOT B (ties to the value whose last record is earlier)
+  {
+    Tick t;
+    for (const Regs* r : {&A, &B, &B, &B, &B, &A, &A, &A}) t.Add(*r);
+    float out[16] = {};
+    CHECK(SelectCamera(t.recs, out));
+    CHECK(SameBits(out, A.v.data()));
+  }
+  CASE("camera.partial_used");  // A x4; B x3 plus 2 B records using three of c21-c24 -> A, NOT B (5 if counted)
+  {
+    Tick t;
+    for (int i = 0; i < 4; ++i) t.Add(A);
+    for (int i = 0; i < 3; ++i) t.Add(B);
+    for (int i = 0; i < 2; ++i) t.Add(B, uint16_t(kAll & ~0x8u));
+    float out[16] = {};
+    CHECK(SelectCamera(t.recs, out));
+    CHECK(SameBits(out, A.v.data()));
+  }
+  CASE("camera.none");  // no record uses all four of c21-c24 -> false
+  {
+    Tick t;
+    t.Add(A, 0x7);
+    t.Add(A, 0xFF0);
+    t.Add(B, 0);
+    float out[16] = {};
+    CHECK(!SelectCamera(t.recs, out));
+  }
+  CASE("camera.sign_of_zero");  // 3 x A(+0.0), 2 x A(-0.0), 4 x B -> B, NOT A (comparing as floats merges to 5)
+  {
+    Regs ap = A, an = A;
+    ap.v[6] = 0.0f;
+    an.v[6] = -0.0f;
+    Tick t;
+    for (int i = 0; i < 3; ++i) t.Add(ap);
+    for (int i = 0; i < 2; ++i) t.Add(an);
+    for (int i = 0; i < 4; ++i) t.Add(B);
+    float out[16] = {};
+    CHECK(SelectCamera(t.recs, out));
+    CHECK(SameBits(out, B.v.data()));
+  }
+  CASE("camera.last_elem");  // 3 x A, 2 x A' (A with only element 15 changed), 4 x B -> B, NOT A (a compare that
+  {                          // stops short of element 15 merges A and A' to 5)
+    Regs a2 = A;
+    a2.v[15] += 0.125f;
+    Tick t;
+    for (int i = 0; i < 3; ++i) t.Add(A);
+    for (int i = 0; i < 2; ++i) t.Add(a2);
+    for (int i = 0; i < 4; ++i) t.Add(B);
+    float out[16] = {};
+    CHECK(SelectCamera(t.recs, out));
+    CHECK(SameBits(out, B.v.data()));
+  }
+  CASE("camera.owner_change");  // N-1: A on 0-4; N: C on 0-2, B (A moved 0.125) on 3-7 -> B, step 0.125
+  {
+    Regs b = A;
+    b.v[5] += 0.125f;
+    const Regs C = Cam(5.5f);
+    Tick prev, cur;
+    for (int i = 0; i < 5; ++i) prev.Add(A);
+    for (int i = 0; i < 3; ++i) cur.Add(C);
+    for (int i = 0; i < 5; ++i) cur.Add(b);
+    float on[16] = {}, op[16] = {};
+    CHECK(SelectCamera(cur.recs, on));
+    CHECK(SelectCamera(prev.recs, op));
+    CHECK(SameBits(on, b.v.data()));  // NOT C (record 0's value)
+    CHECK(SameBits(op, A.v.data()));
+    CHECK(CameraStep(on, op) == 0.125f);
+  }
+}
+
+void TestCameraStep() {
+  const Regs P = Cam(1.5f);
+  CASE("camstep.max");  // changes of -0.25 and +0.125 -> 0.25, NOT 0.375 (sum), 0.2795 (root of squares),
+                        // 0.125 (no absolute value)
+  {
+    Regs n = P;
+    n.v[3] -= 0.25f;
+    n.v[9] += 0.125f;
+    CHECK(CameraStep(n.v.data(), P.v.data()) == 0.25f);
+  }
+  CASE("camstep.nan");  // a NaN element -> +infinity, and IsCut then true
+  {
+    Regs n = P;
+    n.v[7] = kNaN;
+    const float s = CameraStep(n.v.data(), P.v.data());
+    CHECK(std::isinf(s) && s > 0.0f);
+    CHECK(IsCut(s, 2.0f));
+  }
+  CASE("camstep.nan_p");  // the NaN on the other side
+  {
+    Regs p = P;
+    p.v[12] = kNaN;
+    const float s = CameraStep(P.v.data(), p.v.data());
+    CHECK(std::isinf(s) && s > 0.0f);
+  }
+  CASE("camstep.last");  // only element 15 moved by 0.25 -> 0.25, NOT 0 (a loop that stops at element 14)
+  {
+    Regs n = P;
+    n.v[15] += 0.25f;
+    CHECK(CameraStep(n.v.data(), P.v.data()) == 0.25f);
+  }
+  CASE("camstep.same");  // equal values -> 0
+  CHECK(CameraStep(P.v.data(), P.v.data()) == 0.0f);
+}
+
+void TestIsCut() {
+  CASE("iscut.equal");  // NOT >=
+  CHECK(!IsCut(2.0f, 2.0f));
+  CASE("iscut.above");
+  CHECK(IsCut(2.0001f, 2.0f));
+  CASE("iscut.next");  // one float above: NOT "> nextafter(threshold)"
+  CHECK(IsCut(std::nextafter(2.0f, kInf), 2.0f));
+  CASE("iscut.below");
+  CHECK(!IsCut(1.5f, 2.0f));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DrawStep
+
+float Step(const Regs& n, uint16_t nu, const Regs& p, uint16_t pu) {
+  const DrawConsts dn{kKeyA, n.v.data(), nu}, dp{kKeyA, p.v.data(), pu};
+  return DrawStep(dn, dp);
+}
+
+void TestDrawStep() {
+  CASE("drawstep.ratio");  // |n| = 4, |n - p| = 2 -> 0.5
+  CHECK(Step(At(C50, 4.0f), kAll, At(C50, 2.0f), kAll) == 0.5f);
+  CASE("drawstep.floor");  // |n| = 0.5, |n - p| = 0.25 -> 0.25, NOT 0.5 (no max(1, .) floor)
+  CHECK(Step(At(C50, 0.5f), kAll, At(C50, 0.25f), kAll) == 0.25f);
+  CASE("drawstep.negative_n");  // n = -4, p = -2 -> 0.5, NOT 2 (|n| not taken)
+  CHECK(Step(At(C50, -4.0f), kAll, At(C50, -2.0f), kAll) == 0.5f);
+  CASE("drawstep.max_not_sum");  // comp 0: 2/4 = 0.5, comp 1: 0.25/1 = 0.25 -> 0.5, NOT 0.75 (sum)
+  CHECK(Step(At2(C50, 4.0f, C50 + 1, 0.5f), kAll, At2(C50, 2.0f, C50 + 1, 0.25f), kAll) == 0.5f);
+  CASE("drawstep.one_side");  // c51 used by n only is ignored: 0.5/4 = 0.125, NOT 4/6 (an OR of the masks)
+  CHECK(Step(At2(C50, 4.0f, C51, 6.0f), uint16_t((1u << 4) | (1u << 5)), At2(C50, 3.5f, C51, 2.0f),
+             uint16_t(1u << 4)) == 0.125f);
+  CASE("drawstep.none_shared");  // no register both use -> 0
+  CHECK(Step(At(C50, 4.0f), uint16_t(1u << 4), At(C50, 2.0f), uint16_t(1u << 5)) == 0.0f);
+  CASE("drawstep.nonfinite_n");  // a NaN component of a register both use -> +infinity (brief R3)
+  {
+    const float s = Step(At2(C50, kNaN, C50 + 1, 2.5f), kAll, At2(C50, 1.5f, C50 + 1, 2.25f), kAll);
+    CHECK(std::isinf(s) && s > 0.0f);
+  }
+  CASE("drawstep.nonfinite_p");  // an infinite component on the p side -> +infinity
+  {
+    const float s = Step(At2(C50, 1.5f, C50 + 1, 2.5f), kAll, At2(C50, 1.75f, C50 + 1, kInf), kAll);
+    CHECK(std::isinf(s) && s > 0.0f);
+  }
+  CASE("drawstep.last_comp");  // only c50.w (n 4, p 2) -> 0.5, NOT 0 (a loop that stops one component short)
+  CHECK(Step(At(C50 + 3, 4.0f), kAll, At(C50 + 3, 2.0f), kAll) == 0.5f);
+  CASE("drawstep.last_reg");  // only c57.x (n 4, p 2) -> 0.5, NOT 0 (a loop that stops one register short)
+  CHECK(Step(At(C57, 4.0f), kAll, At(C57, 2.0f), kAll) == 0.5f);
+  CASE("drawstep.inf_n");  // +infinity on the n side -> +infinity, NOT a finite step (isnan in place of
+  {                        // !isfinite: inf / max(1, inf) is NaN and would be skipped)
+    const float s = Step(At2(C50, kInf, C50 + 1, 2.5f), kAll, At2(C50, 1.5f, C50 + 1, 2.25f), kAll);
+    CHECK(std::isinf(s) && s > 0.0f);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DampFor
+
+void TestDampFor() {
+  CASE("damp.reverse");  // pp 1.5, p 3.5, n 2.5: dot(-1, 2) < 0 -> damp
+  {
+    const float n[] = {2.5f}, p[] = {3.5f}, pp[] = {1.5f};
+    CHECK(DampFor(n, p, pp, 1, 0.375) == 0.375);
+  }
+  CASE("damp.steady");  // pp 1.5, p 2.5, n 3.5 -> 1.0
+  {
+    const float n[] = {3.5f}, p[] = {2.5f}, pp[] = {1.5f};
+    CHECK(DampFor(n, p, pp, 1, 0.375) == 1.0);
+  }
+  CASE("damp.shrink");  // pp 0.5, p 4.5, n 5.5: same direction, smaller step -> 1.0, NOT "damps when it shrinks"
+  {
+    const float n[] = {5.5f}, p[] = {4.5f}, pp[] = {0.5f};
+    CHECK(DampFor(n, p, pp, 1, 0.375) == 1.0);
+  }
+  CASE("damp.zero_step");  // n == p: dot 0 -> 1.0, NOT damp (<= 0)
+  {
+    const float n[] = {2.5f}, p[] = {2.5f}, pp[] = {1.5f};
+    CHECK(DampFor(n, p, pp, 1, 0.375) == 1.0);
+  }
+  CASE("damp.one");  // damp 1.0 on a reversing triple -> 1.0 (the spec's formula)
+  {
+    const float n[] = {2.5f}, p[] = {3.5f}, pp[] = {1.5f};
+    CHECK(DampFor(n, p, pp, 1, 1.0) == 1.0);
+  }
+  CASE("damp.dot_neg");  // n-p (1, -3), p-pp (1, 1): dot -2 -> damp, NOT 1.0 (first component only)
+  {
+    const float n[] = {2.5f, -0.5f}, p[] = {1.5f, 2.5f}, pp[] = {0.5f, 1.5f};
+    CHECK(DampFor(n, p, pp, 2, 0.375) == 0.375);
+  }
+  CASE("damp.dot_pos");  // n-p (3, -1), p-pp (1, 1): dot 2 -> 1.0, NOT damp (any component reversing)
+  {
+    const float n[] = {4.5f, 1.5f}, p[] = {1.5f, 2.5f}, pp[] = {0.5f, 1.5f};
+    CHECK(DampFor(n, p, pp, 2, 0.375) == 1.0);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// PairByConstants (values dyadic, so every distance sum is exact)
+
+void TestPairing() {
+  CASE("pair.constants");  // brief R5: the margin and the cap, pinned literally
+  CHECK(kPairMargin == 0.5);
+  CHECK(kPairGroupCap == 64);
+  CHECK(kNoPartner == UINT32_MAX);
+
+  CASE("pair.resize");  // partner_out is resized to cur.size(); old contents ignored
+  {
+    Tick cur, prev;
+    for (int i = 0; i < 3; ++i) cur.Add(At(C50, 1.5f + float(i)), kAll, kKeyB);
+    std::vector<uint32_t> out(7, 12345u);
+    PairByConstants(cur.recs, prev.recs, out);
+    CHECK(out.size() == 3);
+  }
+  CASE("pair.empty");
+  {
+    Tick cur, prev;
+    prev.Add(At(C50, 1.5f));
+    CHECK(Pair(cur, prev).empty());
+  }
+  CASE("pair.single");  // one record each side -> its occurrence partner
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f));
+    prev.Add(At(C50, 3.5f));
+    CHECK(Pair(cur, prev) == std::vector<uint32_t>{0});
+  }
+  CASE("pair.absent_key");  // a cur key absent from prev -> kNoPartner
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f), kAll, kKeyB);
+    prev.Add(At(C50, 1.5f), kAll, kKeyA);
+    CHECK(Pair(cur, prev) == std::vector<uint32_t>{N});
+  }
+  CASE("pair.1_cross");  // (1) two records whose constants cross -> {1, 0}, NOT occurrence {0, 1}
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f));
+    cur.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 1.5f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{1, 0}));
+  }
+  CASE("pair.2_two_passes");  // (2) cur A B A B, prev B' A' B' A' -> {1, 0, 3, 2}; relies on the tie order's
+                              // last key (lower prev index); NOT {3, 2, 1, 0}
+  {
+    Tick cur, prev;
+    for (float x : {1.5f, 5.5f, 1.5f, 5.5f}) cur.Add(At(C50, x));
+    for (float x : {5.75f, 1.75f, 5.75f, 1.75f}) prev.Add(At(C50, x));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{1, 0, 3, 2}));
+  }
+  CASE("pair.3_camera_only");  // (3) c21-c24 equal on every record of a tick, moving between ticks -> occurrence
+  {
+    Tick cur, prev;
+    cur.Add(At2(C21, 2.5f, C50, 1.5f));
+    cur.Add(At2(C21, 2.5f, C50, 3.5f));
+    prev.Add(At2(C21, 2.25f, C50, 1.5f));
+    prev.Add(At2(C21, 2.25f, C50, 3.5f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1}));
+  }
+  CASE("pair.4_margin_reject");  // (4) (c50.x, c50.y): cur (1, 1), (2.5, 0.5); prev (5, 1), (1, 3):
+  {                              // d00 4, d11 4, d01 2, d10 3 -> re-paired total 5 against 8 -> occurrence kept,
+                                 // NOT {1, 0} (margin 0.625 or more)
+    Tick cur, prev;
+    cur.Add(At2(C50, 1.0f, C50 + 1, 1.0f));
+    cur.Add(At2(C50, 2.5f, C50 + 1, 0.5f));
+    prev.Add(At2(C50, 5.0f, C50 + 1, 1.0f));
+    prev.Add(At2(C50, 1.0f, C50 + 1, 3.0f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1}));
+  }
+  CASE("pair.4_margin_accept");  // (4) cur (1.5, 1.5), (3.5, 0.5); prev (5.5, 1.5), (1.5, 2.5): d00 4, d11 4,
+  {                              // d01 1, d10 3 -> 4 against 8 -> re-paired {1, 0}, NOT occurrence (margin <)
+    Tick cur, prev;
+    cur.Add(At2(C50, 1.5f, C50 + 1, 1.5f));
+    cur.Add(At2(C50, 3.5f, C50 + 1, 0.5f));
+    prev.Add(At2(C50, 5.5f, C50 + 1, 1.5f));
+    prev.Add(At2(C50, 1.5f, C50 + 1, 2.5f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{1, 0}));
+  }
+  CASE("pair.5_c21_only");  // (5) the records differ only in c21-c24 -> still re-paired {1, 0} (NOT from c50)
+  {
+    Tick cur, prev;
+    cur.Add(At(C21, 1.5f));
+    cur.Add(At(C21, 3.5f));
+    prev.Add(At(C21, 3.5f));
+    prev.Add(At(C21, 1.5f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{1, 0}));
+  }
+  CASE("pair.6_unused_reg");  // (6) only c57 (used by neither) swaps -> occurrence, NOT {1, 0} (all 48 floats)
+  {
+    const uint16_t used = uint16_t(kAll & ~(1u << 11));
+    Tick cur, prev;
+    cur.Add(At(C57, 0.5f), used);
+    cur.Add(At(C57, 2.5f), used);
+    prev.Add(At(C57, 2.5f), used);
+    prev.Add(At(C57, 0.5f), used);
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1}));
+  }
+  CASE("pair.7_unequal_counts");  // (7) 3 against 2 -> every record kNoPartner, NOT {0, 1, kNoPartner}
+  {
+    Tick cur, prev;
+    for (float x : {1.5f, 2.5f, 3.5f}) cur.Add(At(C50, x));
+    for (float x : {1.5f, 2.5f}) prev.Add(At(C50, x));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{N, N, N}));
+  }
+  CASE("pair.7b_other_key_kept");  // another key in the same ticks keeps its partner
+  {
+    Tick cur, prev;
+    for (float x : {1.5f, 2.5f, 3.5f}) cur.Add(At(C50, x));
+    cur.Add(At(C50, 4.5f), kAll, kKeyB);
+    prev.Add(At(C50, 4.5f), kAll, kKeyB);
+    for (float x : {1.5f, 2.5f}) prev.Add(At(C50, x));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{N, N, N, 0}));
+  }
+  auto cap_case = [](uint32_t n, Tick& cur, Tick& prev) {
+    // records 0 and 1 cross (c50.x 1.5 / 3.5); the other n - 2 hold one equal value in both ticks
+    cur.Add(At(C50, 1.5f));
+    cur.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 1.5f));
+    for (uint32_t i = 2; i < n; ++i) {
+      cur.Add(At(C50, 0.75f + 0.5f));
+      prev.Add(At(C50, 0.75f + 0.5f));
+    }
+  };
+  CASE("pair.8_cap_65");  // (8) 65 records -> occurrence, NOT the crossing re-paired (cap removed or > 65)
+  {
+    Tick cur, prev;
+    cap_case(65, cur, prev);
+    CHECK(cur.recs.size() == 65 && cur.recs.size() > kPairGroupCap);
+    CHECK(Pair(cur, prev) == Identity(65));
+  }
+  CASE("pair.8b_cap_64");  // (8b) 64 records -> the crossing re-paired, NOT occurrence (cap >= 64)
+  {
+    Tick cur, prev;
+    cap_case(64, cur, prev);
+    CHECK(cur.recs.size() == kPairGroupCap);
+    std::vector<uint32_t> want = Identity(64);
+    want[0] = 1;
+    want[1] = 0;
+    CHECK(Pair(cur, prev) == want);
+  }
+  CASE("pair.9_masks_differ");  // (9) masks differ in c51, share c50, c50 crosses -> occurrence, NOT {1, 0}
+  {
+    const uint16_t mc = uint16_t((1u << 4) | (1u << 5)), mp = uint16_t(1u << 4);
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f), mc);
+    cur.Add(At(C50, 3.5f), mc);
+    prev.Add(At(C50, 3.5f), mp);
+    prev.Add(At(C50, 1.5f), mp);
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1}));
+  }
+  CASE("pair.10_tie_own");  // (10) cur 3.5, 1.5; prev 0.5, 2.5 -> {0, 1}, NOT {1, 0} (tie without own preference)
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 3.5f));
+    cur.Add(At(C50, 1.5f));
+    prev.Add(At(C50, 0.5f));
+    prev.Add(At(C50, 2.5f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1}));
+  }
+  CASE("pair.r9_used0_keeps");  // R9: record 0 uses no predicted register; 1 and 2 cross -> {0, 2, 1}
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 2.5f), 0);
+    cur.Add(At(C50, 1.5f));
+    cur.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 2.5f), 0);
+    prev.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 1.5f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 2, 1}));
+  }
+  CASE("pair.r9_slot_not_offered");  // R9: record 1's exact match is the used == 0 record's slot 0; that slot is
+                                     // offered to no one -> {0, 2, 1}, NOT {0, 1, 1} (slot offered)
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 2.5f), 0);
+    cur.Add(At(C50, 1.5f));
+    cur.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 1.5f));
+    prev.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 1.75f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 2, 1}));
+  }
+  CASE("pair.whole_rule");  // M2 item 5: three eligible, prev slot 2 has another mask; 0 and 1 cross ->
+                            // occurrence (one eligible record gets no slot), NOT {1, 0, 2}
+  {
+    const uint16_t other = uint16_t(kAll & ~(1u << 11));
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f));
+    cur.Add(At(C50, 3.5f));
+    cur.Add(At(C50, 5.5f));
+    prev.Add(At(C50, 3.5f));
+    prev.Add(At(C50, 1.5f));
+    prev.Add(At(C50, 5.5f), other);
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1, 2}));
+  }
+  CASE("pair.closure");  // M2 item 6: a 4-cycle 0->1->2->3->0 at distance 0 in which records 2 and 3's own
+                         // partners have another mask (no own distance) -> occurrence, NOT {1, 2, 3, 0}
+  {
+    const uint16_t a = kAll, b = uint16_t(kAll & ~(1u << 11));
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f), a);
+    cur.Add(At(C50, 3.5f), a);
+    cur.Add(At(C50, 5.5f), b);
+    cur.Add(At(C50, 7.5f), a);
+    prev.Add(At(C50, 7.5f), a);
+    prev.Add(At(C50, 1.5f), a);
+    prev.Add(At(C50, 3.5f), a);
+    prev.Add(At(C50, 5.5f), b);
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1, 2, 3}));
+  }
+  // The key is all four fields: two keys that differ in one field only are two groups. Each sub-case: cur
+  // [K 1.5, K' 3.5], prev [K' 1.5, K 3.5] -> {1, 0}; NOT {0, 1} (the field left out of the key).
+  auto key_case = [](const DrawKey& k2) {
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f), kAll, kKeyA);
+    cur.Add(At(C50, 3.5f), kAll, k2);
+    prev.Add(At(C50, 1.5f), kAll, k2);
+    prev.Add(At(C50, 3.5f), kAll, kKeyA);
+    return Pair(cur, prev);
+  };
+  CASE("pair.key_vs");
+  CHECK(key_case(DrawKey{kKeyA.vs + 1, kKeyA.ps, kKeyA.primitive, kKeyA.index_count}) ==
+        (std::vector<uint32_t>{1, 0}));
+  CASE("pair.key_ps");
+  CHECK(key_case(DrawKey{kKeyA.vs, kKeyA.ps + 1, kKeyA.primitive, kKeyA.index_count}) ==
+        (std::vector<uint32_t>{1, 0}));
+  CASE("pair.key_primitive");
+  CHECK(key_case(DrawKey{kKeyA.vs, kKeyA.ps, kKeyA.primitive + 1, kKeyA.index_count}) ==
+        (std::vector<uint32_t>{1, 0}));
+  CASE("pair.key_index_count");
+  CHECK(key_case(DrawKey{kKeyA.vs, kKeyA.ps, kKeyA.primitive, kKeyA.index_count + 1}) ==
+        (std::vector<uint32_t>{1, 0}));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// pacing.h
+
+void TestPacing() {
+  const PaceLimits L{10'000'000};
+  const int64_t R = 1'000'000;  // not 0, so "offset only" fails
+  CASE("pace.halftick");
+  CHECK(HalfTick(R, L) == R + 83'333);
+  CASE("pace.latest");  // NOT qpc / 240 * 3 (124,998)
+  CHECK(LatestShow(R, L) == R + 125'000);
+  CASE("pace.before_half");  // one before HalfTick, pass complete -> kWait
+  CHECK(AtCheck(R + 83'332, R, true, false, L) == PaceAction::kWait);
+  CASE("pace.early_incomplete");
+  CHECK(AtCheck(R + 10'000, R, false, false, L) == PaceAction::kWait);
+  CASE("pace.at_half");  // HalfTick itself -> kPresent (NOT <=)
+  CHECK(AtCheck(R + 83'333, R, true, false, L) == PaceAction::kPresent);
+  CASE("pace.at_latest");  // LatestShow inclusive -> kPresent (NOT <)
+  CHECK(AtCheck(R + 125'000, R, true, false, L) == PaceAction::kPresent);
+  CASE("pace.window_incomplete");  // inside the window, pass not complete -> kWait
+  CHECK(AtCheck(R + 100'000, R, false, false, L) == PaceAction::kWait);
+  CASE("pace.after_latest");  // one after LatestShow -> kLate
+  CHECK(AtCheck(R + 125'001, R, true, false, L) == PaceAction::kLate);
+  CASE("pace.after_latest_incomplete");  // NOT kWait
+  CHECK(AtCheck(R + 125'001, R, false, false, L) == PaceAction::kLate);
+  CASE("pace.vblank");  // vblank_woke wins, over a complete pass too
+  CHECK(AtCheck(R + 100'000, R, true, true, L) == PaceAction::kDrop);
+  CHECK(AtCheck(R + 10'000, R, false, true, L) == PaceAction::kDrop);
+  CHECK(AtCheck(R + 200'000, R, false, true, L) == PaceAction::kDrop);
+}
+
+void Feed(LateWindow& w, int count, bool made, bool late) {
+  for (int i = 0; i < count; ++i) w.Note(made, late);
+}
+
+void TestLateWindow() {
+  CASE("late.new");  // brief R4: a new window is allowed
+  {
+    LateWindow w(60, 6, 600);
+    CHECK(w.Allowed());
+  }
+  CASE("late.5of60");  // 5 late of 60 -> allowed (NOT limit - 1)
+  {
+    LateWindow w(60, 6, 600);
+    Feed(w, 5, true, true);
+    Feed(w, 55, true, false);
+    CHECK(w.Allowed());
+  }
+  CASE("late.6of60");  // allowed after the 59th, trips at the 6th late (the 60th call); NOT limit + 1
+  {
+    LateWindow w(60, 6, 600);
+    Feed(w, 54, true, false);
+    Feed(w, 5, true, true);
+    CHECK(w.Allowed());
+    w.Note(true, true);
+    CHECK(!w.Allowed());
+  }
+  CASE("late.not_cumulative");  // 5 late, 60 clean, 1 late -> allowed (NOT a cumulative count)
+  {
+    LateWindow w(60, 6, 600);
+    Feed(w, 5, true, true);
+    Feed(w, 60, true, false);
+    Feed(w, 1, true, true);
+    CHECK(w.Allowed());
+  }
+  CASE("late.window_accept");  // C x4, L, C x55, L x5: the first L is the 61st-newest -> allowed (NOT window 61)
+  {
+    LateWindow w(60, 6, 600);
+    Feed(w, 4, true, false);
+    Feed(w, 1, true, true);
+    Feed(w, 55, true, false);
+    Feed(w, 5, true, true);
+    CHECK(w.Allowed());
+  }
+  CASE("late.window_reject");  // C x5, L, C x54, L x5: the first L is the 60th-newest -> not allowed (NOT 59)
+  {
+    LateWindow w(60, 6, 600);
+    Feed(w, 5, true, false);
+    Feed(w, 1, true, true);
+    Feed(w, 54, true, false);
+    Feed(w, 5, true, true);
+    CHECK(!w.Allowed());
+  }
+  CASE("late.unmade_ignored");  // brief R4: Note(false, x) ignores x -> 6 x Note(false, true) still allowed
+  {
+    LateWindow w(60, 6, 600);
+    Feed(w, 6, false, true);
+    CHECK(w.Allowed());
+  }
+  CASE("late.unmade_not_in_window");  // a tick with no pass does not enter the window (PLAN 645-646): 5 late made
+  {                                   // ticks, 60 unmade, 1 late made -> the window (made ticks only) holds 6
+                                      // late -> asserts NOT allowed. A window over all ticks would have pushed
+                                      // the 5 early late ticks out and allowed it; w2 repeats with the unmade
+                                      // ticks passing late = true (it must be ignored for them)
+    LateWindow w(60, 6, 600);
+    Feed(w, 5, true, true);
+    Feed(w, 60, false, false);
+    w.Note(true, true);
+    CHECK(!w.Allowed());
+    LateWindow w2(60, 6, 600);  // the same with the unmade ticks reporting late
+    Feed(w2, 5, true, true);
+    Feed(w2, 60, false, true);
+    w2.Note(true, true);
+    CHECK(!w2.Allowed());
+  }
+  CASE("late.hold_unmade");  // after the trip, 599 calls with no pass -> not allowed; the 600th -> allowed
+  {                          // (NOT "only made ticks count the hold"; NOT hold 599 or 601)
+    LateWindow w(60, 6, 600);
+    Feed(w, 6, true, true);
+    Feed(w, 599, false, false);
+    CHECK(!w.Allowed());
+    w.Note(false, false);
+    CHECK(w.Allowed());
+    w.Note(true, true);  // after the hold, 1 late -> allowed (the window was emptied)
+    CHECK(w.Allowed());
+  }
+  CASE("late.hold_made_late");  // brief R4: made late calls during the hold neither enter the window nor
+  {                             // restart the hold
+    LateWindow w(60, 6, 600);
+    Feed(w, 6, true, true);
+    Feed(w, 599, true, true);
+    CHECK(!w.Allowed());
+    w.Note(true, true);
+    CHECK(w.Allowed());
+    Feed(w, 5, true, true);  // 5 more late: allowed only if the window is empty after the hold
+    CHECK(w.Allowed());
+  }
+  CASE("late.reset_empties");  // brief R4: 5 late, Reset(), 1 late -> allowed (Reset empties the window)
+  {
+    LateWindow w(60, 6, 600);
+    Feed(w, 5, true, true);
+    w.Reset();
+    w.Note(true, true);
+    CHECK(w.Allowed());
+  }
+  CASE("late.reset_window_entries");  // Reset empties the window's entries too, not only its late count: 5 late,
+  {                                   // Reset, 55 clean, 6 late -> trips at the 6th (NOT the old entries popped
+                                      // later and taken off the new count)
+    LateWindow w(60, 6, 600);
+    Feed(w, 5, true, true);
+    w.Reset();
+    Feed(w, 55, true, false);
+    Feed(w, 5, true, true);
+    CHECK(w.Allowed());
+    w.Note(true, true);
+    CHECK(!w.Allowed());
+  }
+  CASE("late.hold_window_entries");  // the same after a hold: trip, 600 calls, 55 clean, 5 late -> allowed;
+  {                                  // 1 more late -> not allowed
+    LateWindow w(60, 6, 600);
+    Feed(w, 6, true, true);
+    Feed(w, 600, false, false);
+    CHECK(w.Allowed());
+    Feed(w, 55, true, false);
+    Feed(w, 5, true, true);
+    CHECK(w.Allowed());
+    w.Note(true, true);
+    CHECK(!w.Allowed());
+  }
+  CASE("late.reset_clears_trip");  // brief R4: a tripped (60, 6, 0) window, Reset() -> allowed
+  {
+    LateWindow w(60, 6, 0);
+    Feed(w, 6, true, true);
+    CHECK(!w.Allowed());
+    w.Reset();
+    CHECK(w.Allowed());
+  }
+  CASE("late.stage1_params");  // Stage 1's parameters, pinned literally and through LateWindow itself
+  {
+    CHECK(kStage1LateWindow == 60);
+    CHECK(kStage1LateLimit == 6);
+    CHECK(kStage1LateHold == 0);
+    LateWindow a(kStage1LateWindow, kStage1LateLimit, kStage1LateHold);  // window accept edge (M5)
+    Feed(a, 4, true, false);
+    Feed(a, 1, true, true);
+    Feed(a, 55, true, false);
+    Feed(a, 5, true, true);
+    CHECK(a.Allowed());
+    LateWindow r(kStage1LateWindow, kStage1LateLimit, kStage1LateHold);  // window reject edge (M5)
+    Feed(r, 5, true, false);
+    Feed(r, 1, true, true);
+    Feed(r, 54, true, false);
+    Feed(r, 5, true, true);
+    CHECK(!r.Allowed());
+  }
+  CASE("late.stage1");  // Stage 1's (60, 6, 0): stays not allowed until Reset(), whatever the calls
+  {
+    LateWindow w(kStage1LateWindow, kStage1LateLimit, kStage1LateHold);
+    Feed(w, 6, true, true);
+    CHECK(!w.Allowed());
+    Feed(w, 1000, true, false);
+    CHECK(!w.Allowed());
+    Feed(w, 1000, false, false);
+    CHECK(!w.Allowed());
+    w.Reset();
+    CHECK(w.Allowed());
+    Feed(w, 5, true, true);  // the window starts empty after Reset
+    CHECK(w.Allowed());
+  }
+}
+
+// The scene gate (scene.h). Expected values from the rule (ledger V33 D-M8, plan Task 4 "Threads", design 4): a pass
+// only when allows was read true at this swap and at the swap before; an equal frame stamp at the two reads is a
+// stale word (false); the default is false. Never from running the code.
+void TestSceneGate() {
+  {
+    CASE("scene.never_called");
+    // "The default is false: a route that never calls it gets no pass": every swap reads the default word.
+    // NOT: a default word with allows set and no stale test (mutant scene_never; either alone keeps this false).
+    CHECK(!SceneGate(kSceneWordDefault, kSceneWordDefault));
+  }
+  {
+    CASE("scene.stale_stamp");
+    // "if the frame stamp read at this tick equals the one read at the tick before ... no pass": allows true at both
+    // reads, stamp 5 both times. NOT: a gate on the two allows bits alone (mutant scene_stale).
+    CHECK(!SceneGate(PackScene(true, 5), PackScene(true, 5)));
+    // The same allows with stamps 5 then 6: true, so the false above is the stamp's doing.
+    CHECK(SceneGate(PackScene(true, 6), PackScene(true, 5)));
+  }
+  {
+    CASE("scene.two_ticks");
+    // allows false at swap 1, true at 2 and 3: false at the first true read, true at the second.
+    // NOT: a gate on this swap's allows only (mutant scene_prev).
+    const uint64_t s1 = PackScene(false, 1);
+    const uint64_t s2 = PackScene(true, 2);
+    const uint64_t s3 = PackScene(true, 3);
+    CHECK(!SceneGate(s2, s1));
+    CHECK(SceneGate(s3, s2));
+  }
+  {
+    CASE("scene.single_load");
+    // The gate's inputs are whole packed words (allows and frame from one load). NOT: a word without allows in it
+    // (mutant scene_pack: the first check goes false).
+    CHECK(SceneGate(PackScene(true, 8), PackScene(true, 7)));
+    CHECK(!SceneGate(PackScene(true, 8), PackScene(false, 8)));
+    // Frames 0 and 0x80000000 differ only in the frame's top bit. NOT: a word packed in 32 bits, which loses that bit
+    // and reads the two as one stale stamp (mutant scene_pack32).
+    CHECK(SceneGate(PackScene(true, 0x80000000u), PackScene(true, 0)));
+  }
+  // Task 4 Step 10 fix round 1 (review A I1, ledger V70, s5check SDK-M1): the sticky kSceneFalseSeen. The word is
+  // carried as the product carries it: Write = SetSceneAllows (SceneWrite on the current word), Read = ReadScene
+  // (returns the word, leaves SceneReadClear(word)), the gate on (now, prev as read). Required: after a false is written
+  // (seen or overtaken by a newer true before the read), the gate needs the next two reads true. Expected values from
+  // that rule (the controller's model sdd/fr1_scene_model.py gives the same verdicts), never from running the code.
+  uint64_t w = kSceneWordDefault, prev = kSceneWordDefault;
+  auto write = [&w](bool allows, uint32_t frame) { w = SceneWrite(w, allows, frame); };
+  auto read = [&w, &prev]() {
+    const uint64_t now = w;
+    w = SceneReadClear(w);
+    const bool gate = SceneGate(now, prev);
+    prev = now;
+    return gate;
+  };
+  {
+    CASE("fr1.scene_a");
+    // read (true,1); write (false,2), write (true,3); read -> false. NOT: a newest-wins word (true: (true,3) after
+    // (true,1)); a SceneWrite that drops old's bit; one that never sets it.
+    write(true, 1);
+    read();
+    write(false, 2);
+    write(true, 3);
+    CHECK(!read());
+  }
+  {
+    CASE("fr1.scene_b");
+    // The next read after (a), a new (true,4): false (prev carried the bit: the first true read after the false).
+    // NOT: a gate that tests only now's bit (SceneAllows on prev replaced by bit 0).
+    write(true, 4);
+    CHECK(!read());
+  }
+  {
+    CASE("fr1.scene_c");
+    // A further (true,5): true (the second true read after the false). NOT: a SceneReadClear that keeps the bit (the
+    // gate stays false); a SceneWrite that ORs the new pack into the old word (its frame bits stay 7 = 3|4|5 at both
+    // reads: a stale word).
+    write(true, 5);
+    CHECK(read());
+  }
+  {
+    CASE("fr1.scene_d");
+    // A fresh word: write (true,1), write (false,2) before any read. The read word is exactly PackScene(false,2) |
+    // kSceneFalseSeen and the stored word after it exactly PackScene(false,2); gate false. Then (true,3) read false,
+    // (true,4) read true. NOT: a SceneWrite that ORs into the old word (keeps allows and frame bits from (true,1)); one
+    // that never sets the bit; a SceneReadClear that keeps it.
+    w = kSceneWordDefault;
+    prev = kSceneWordDefault;
+    write(true, 1);
+    write(false, 2);
+    const uint64_t now = w;
+    CHECK(now == (PackScene(false, 2) | kSceneFalseSeen));
+    CHECK(!read());
+    CHECK(w == PackScene(false, 2));
+    write(true, 3);
+    CHECK(!read());
+    write(true, 4);
+    CHECK(read());
+  }
+  {
+    // pass_rules.h CarryAllowed (fix round 1, B3b m1, V70), kept beside the scene cases: carry only when the tick is not
+    // malformed, not mixed and had no cache clear. Each input alone true gives false. NOT: a rule that ignores
+    // malformed; one that ignores mixed; one that ignores cache_clear (the round-0 condition at UF 1404).
+    CASE("fr1.carry_allowed");
+    CHECK(CarryAllowed(false, false, false));
+    CHECK(!CarryAllowed(true, false, false));
+    CHECK(!CarryAllowed(false, true, false));
+    CHECK(!CarryAllowed(false, false, true));
+  }
+  {
+    // pass_rules.h PassBlockName (fix round 1, B-m1, s5check SDK-m6): every PassBlock besides kNone has a distinct
+    // non-empty name. NOT: a table with an enumerator left to the default ("unknown"), or two blocks sharing a name.
+    CASE("fr1.passblock_name");
+    // Fix round 2 (S2): kPassBlockCount = kCount counts kNone plus the 16 real blocks; the sentinel kCount is not a
+    // block and has no name. (Completeness of the names is also a static_assert in pass_rules.h.)
+    CHECK(kPassBlockCount == 1 + 16);
+    CHECK(Eq(PassBlockName(PassBlock::kCount), kPassBlockUnnamed));
+    uint32_t named = 0, distinct = 0;
+    for (uint32_t i = 1; i < kPassBlockCount; ++i) {
+      const char* a = PassBlockName(PassBlock(i));
+      if (a && a[0] && !Eq(a, "unknown") && !Eq(a, "none")) ++named;
+      for (uint32_t j = i + 1; j < kPassBlockCount; ++j) {
+        if (!Eq(a, PassBlockName(PassBlock(j)))) ++distinct;
+      }
+    }
+    CHECK(named == 16);
+    CHECK(distinct == 16 * 15 / 2);
+    CHECK(Eq(PassBlockName(PassBlock::kNotKept), "not_kept"));
+    CHECK(Eq(PassBlockName(PassBlock::kObjects), "objects"));
+  }
+}
+
+// The capped frame-opening reclaims (reclaim.h). Expected values from the rule (ledger V36 M6, brief task-4b2 "Capped
+// frame-opening reclaims"): each frame-indexed reclaim gets min(frame_completed, F_safe); F_safe is the last frame
+// whose pass is complete or which had no pass; reclaim_deferred counts openings (once each) where the cap was below
+// frame_completed; a reclaim with no frame value is skipped while F_safe < frame_completed. Never from running the code.
+void TestReclaimCap() {
+  {
+    CASE("reclaim.cap_min");
+    // min(frame_completed, F_safe). NOT: the reclaim handed frame_completed whatever the cap (mutant reclaim_nocap).
+    CHECK(CappedReclaimFrame(10, 7) == 7);
+    CHECK(CappedReclaimFrame(5, 7) == 5);
+    CHECK(CappedReclaimFrame(10, kNoReclaimCap) == 10);
+  }
+  {
+    CASE("reclaim.safe_frame");
+    // A pass in flight whose first frame is 9: frames up to 8 had no pass or a complete one, so F_safe = 8.
+    // NOT: F_safe = the pass's own first frame, which would release its pages (mutant reclaim_safe_off1).
+    CHECK(SafeFrame(true, 9) == 8);
+    // No pass in flight: no cap. NOT: a cap taken whether or not a pass is in flight (mutant reclaim_ignore_flight).
+    CHECK(SafeFrame(false, 9) == kNoReclaimCap);
+  }
+  {
+    CASE("reclaim.capped_test");
+    // Skipped (and counted) only while F_safe < frame_completed. NOT: <= (mutant reclaim_capped_le), which would skip
+    // the no-frame-value reclaim when the cap equals frame_completed and so holds nothing back.
+    CHECK(ReclaimCapped(10, 7));
+    CHECK(!ReclaimCapped(7, 7));
+    CHECK(!ReclaimCapped(5, 7));
+  }
+  {
+    CASE("reclaim.once_per_opening");
+    // An opening asks four times (three frame-indexed reclaims and the skip test): counted once.
+    // NOT: a count per reclaim call (mutant reclaim_count_each).
+    OpeningCounter c;
+    c.BeginOpening();
+    for (int i = 0; i < 4; ++i) c.Note(true);
+    CHECK(c.deferred == 1);
+    c.BeginOpening();
+    for (int i = 0; i < 4; ++i) c.Note(false);
+    CHECK(c.deferred == 1);
+    c.BeginOpening();
+    c.Note(true);
+    CHECK(c.deferred == 2);
+  }
+  {
+    CASE("reclaim.no_pass_no_defer");
+    // Stage (3) makes no pass: every reclaim gets frame_completed unchanged and nothing is deferred (brief:
+    // "reclaim_deferred 0, and the base's reclaim timing unchanged"). NOT: mutant reclaim_ignore_flight.
+    const uint64_t f = SafeFrame(false, 3);
+    const uint64_t completed[3] = {0, 5, kNoReclaimCap - 1};
+    for (uint64_t fc : completed) {
+      CHECK(CappedReclaimFrame(fc, f) == fc);
+      CHECK(!ReclaimCapped(fc, f));
+    }
+  }
+}
+
+// The base's release block as CheckSubmissionFence runs it at rate 120 (CP: return when the submission fence did not
+// advance and no release is forced; return when HoldReclaim holds; else the reclaims run). True = the block ran.
+bool ReleaseRuns(HoldMachine& m, bool advanced, bool tick_kept, uint32_t lists) {
+  if (!advanced && !m.ForceRelease()) return false;
+  if (m.HoldReclaim(tick_kept, lists)) return false;
+  return true;
+}
+
+// The hold state machine (reclaim.h HoldMachine; Task 5 pre-flight A-M1, review A M1). Expected values from the rules
+// as unlocked_frames.cpp ran them at 78abea71 (EndPassHold, HoldReclaim, ForceRelease, OnEndSubmission's clear,
+// StartTick's hold part, PassInFlight), worked by hand. RED was taken against a stub whose every decision returns its
+// type's default.
+void TestHoldMachine() {
+  {
+    CASE("hold.mid_tick_no_release");
+    // (a) The pass completes mid-tick while the kept tick has handed lists over: the hold ends with no release, and
+    // the kept tick's own hold keeps the reclaims. NOT: HoldReclaim on pass_hold only (mutant H1), which releases the
+    // kept tick's one-use descriptors; NOT: EndPassHold's condition inverted (mutant H3), which forces a release here.
+    // A struct-level state: the unit does not reach it today (outside StartTick, pass_hold implies !tick_kept: CloseTick
+    // starts the hold and unkeeps; a kept tick's StartTick ends the hold or unkeeps the tick). The reachable form (the
+    // hold ends at StartTick with lists 0, then a list is handed over, then the fence advances) is pinned in
+    // hold.release_once_consumed and hold.end_submission_clears.
+    for (uint32_t lists : {1u, 2u}) {  // 1: the accept edge of lists > 0
+      HoldMachine m;
+      m.BeginHold();
+      CHECK(m.pass_hold);
+      CHECK(m.EndIfComplete([] { return true; }, true, lists));
+      CHECK(!m.pass_hold);
+      CHECK(!m.ForceRelease());
+      CHECK(!ReleaseRuns(m, true, true, lists));
+      CHECK(!ReleaseRuns(m, true, true, lists));
+    }
+  }
+  {
+    CASE("hold.unkept_one_release");
+    // (b) The next tick is not kept: while the pass runs nothing is released (by force or by an advanced fence); once
+    // it is seen complete, exactly one forced release runs. NOT: H3 (no release: 0); NOT: release_once never consumed
+    // (mutant H4: 4 releases).
+    HoldMachine m;
+    m.BeginHold();
+    CHECK(!m.EndIfComplete([] { return false; }, false, 0));
+    CHECK(m.pass_hold);
+    CHECK(!m.ForceRelease());
+    CHECK(!ReleaseRuns(m, true, false, 0));
+    CHECK(m.EndIfComplete([] { return true; }, false, 0));
+    int released = 0;
+    for (int i = 0; i < 4; ++i) released += ReleaseRuns(m, false, false, 0) ? 1 : 0;
+    CHECK(released == 1);
+  }
+  {
+    CASE("hold.release_once_consumed");
+    // (c) A kept tick's StartTick ends the hold (pass already complete: no wait) before any list: one release. The
+    // first HoldReclaim consumes it; the second holds (the kept tick). NOT: release_once never consumed (H4).
+    HoldMachine m;
+    m.BeginHold();
+    int asked = 0;
+    int waits = 0;
+    const HoldStart r = m.StartKeptTick([&] { return ++asked > 0; }, [&] { return ++waits > 0; }, 0);
+    CHECK(r == HoldStart::kEnded);
+    CHECK(asked == 1 && waits == 0);
+    CHECK(m.ForceRelease());
+    CHECK(!m.HoldReclaim(true, 0));
+    CHECK(!m.ForceRelease());
+    CHECK(m.HoldReclaim(true, 0));
+  }
+  {
+    CASE("hold.end_submission_clears");
+    // (d) OnEndSubmission (a list of the recording tick goes to the GPU) clears the pending release: no forced block,
+    // and an advanced fence is held by the kept tick. NOT: release_once not cleared there (mutant H2).
+    HoldMachine m;
+    m.BeginHold();
+    CHECK(m.EndIfComplete([] { return true; }, true, 0));
+    CHECK(m.ForceRelease());
+    m.ListSubmitted();
+    CHECK(!m.ForceRelease());
+    CHECK(!ReleaseRuns(m, false, true, 1));
+    CHECK(!ReleaseRuns(m, true, true, 1));
+  }
+  {
+    CASE("hold.list_while_holding");
+    // An unkept tick's list goes to the GPU while the earlier kept tick's pass is in flight: the hold stays and an
+    // advanced fence is still held. NOT: ListSubmitted also ending the hold (mutant L1), which releases what the pass
+    // reads.
+    HoldMachine m;
+    m.BeginHold();
+    m.ListSubmitted();
+    CHECK(m.pass_hold);
+    CHECK(m.HoldReclaim(false, 0));
+  }
+  {
+    CASE("hold.force_window");
+    // (e) ForceRelease is true only between a hold's end (with no list of a kept tick handed over) and the release's
+    // consumption; asking does not consume. NOT: ForceRelease true while holding, or after the consumption.
+    HoldMachine m;
+    CHECK(!m.ForceRelease());
+    m.BeginHold();
+    CHECK(!m.ForceRelease());
+    m.EndHold(false, 0);
+    CHECK(m.ForceRelease());
+    CHECK(m.ForceRelease());
+    CHECK(!m.HoldReclaim(false, 0));
+    CHECK(!m.ForceRelease());
+    m.BeginHold();
+    m.EndHold(true, 3);
+    CHECK(!m.ForceRelease());
+  }
+  {
+    CASE("hold.wait_failed_keeps");
+    // (f) Fix round 1 A-M5: a failed wait at a kept tick's StartTick keeps the hold, releases nothing and makes the
+    // tick unkept (kWaitFailed: the unit counts wait_failed); the next kept tick waits again and a reached wait ends
+    // it. NOT: the failed wait ends the hold (mutant H6).
+    HoldMachine m;
+    m.BeginHold();
+    int asked = 0;
+    int waits = 0;
+    const HoldStart r = m.StartKeptTick([&] { return ++asked < 0; }, [&] { return ++waits < 0; }, 0);
+    CHECK(r == HoldStart::kWaitFailed);
+    CHECK(asked == 1 && waits == 1);
+    CHECK(m.pass_hold);
+    CHECK(!m.ForceRelease());
+    CHECK(m.InFlight([] { return false; }));
+    const HoldStart r2 = m.StartKeptTick([&] { return ++asked < 0; }, [&] { return ++waits > 0; }, 0);
+    CHECK(r2 == HoldStart::kEnded);
+    CHECK(asked == 2 && waits == 2);
+    CHECK(!m.pass_hold);
+    CHECK(m.ForceRelease());
+  }
+  {
+    CASE("hold.start_no_hold");
+    // StartTick with no hold: the fence is not asked, nothing waits, nothing is released. NOT: a release forced at
+    // every kept tick's start.
+    HoldMachine m;
+    int asked = 0;
+    int waits = 0;
+    CHECK(m.StartKeptTick([&] { return ++asked > 0; }, [&] { return ++waits > 0; }, 0) == HoldStart::kNoHold);
+    CHECK(asked == 0 && waits == 0);
+    CHECK(!m.ForceRelease());
+    CHECK(!m.pass_hold);
+  }
+  {
+    CASE("hold.in_flight");
+    // PassInFlight: a hold whose pass is not complete; with no hold the fence is not asked (the unit's test has side
+    // effects). EndIfComplete likewise asks only while holding. NOT: in flight whatever the fence.
+    HoldMachine m;
+    int asked = 0;
+    CHECK(!m.InFlight([&] { return ++asked < 0; }));
+    CHECK(!m.EndIfComplete([&] { return ++asked > 0; }, false, 0));
+    CHECK(asked == 0);
+    CHECK(!m.ForceRelease());
+    m.BeginHold();
+    CHECK(m.InFlight([] { return false; }));
+    CHECK(!m.InFlight([] { return true; }));
+  }
+  {
+    CASE("hold.held_in_tick");
+    // held_in_tick: release blocks HoldReclaim skips while the recording tick is kept and has handed a list over.
+    // NOT: counted while kept with no list, or while only the pass holds (mutant H5 and its pass_hold form).
+    HoldMachine m;
+    CHECK(m.HoldReclaim(true, 0));
+    CHECK(m.held_in_tick == 0);
+    m.BeginHold();
+    CHECK(m.HoldReclaim(false, 0));
+    CHECK(m.HoldReclaim(false, 5));
+    CHECK(m.held_in_tick == 0);
+    CHECK(m.HoldReclaim(true, 1));
+    CHECK(m.held_in_tick == 1);
+    CHECK(m.HoldReclaim(true, 3));
+    CHECK(m.held_in_tick == 2);
+    HoldMachine n;  // the one forced release is not a skip, even met with a kept tick's list (struct rule; unreached)
+    n.BeginHold();
+    n.EndHold(false, 0);
+    CHECK(!n.HoldReclaim(true, 2));
+    CHECK(n.held_in_tick == 0);
+  }
+}
+
+// The predicted pass's pure decisions (pass_rules.h). Expected values from the rules (brief task-4b3b rev 2: m1's cap,
+// M4's coverage, m3's order, the shot rule of real_<n>, the spike's replay-time union mx@9d961717:5724-5752), worked by
+// hand from the fixtures; never from running the code.
+void TestPassRules() {
+  {
+    CASE("pass.range_cap");
+    // 256 MiB allowed, one byte past refused. NOT: a strict `<` (mutant cap_lt).
+    CHECK(RangeBytesAllowed(kRangeCap));
+    CHECK(!RangeBytesAllowed(kRangeCap + 1));
+    CHECK(kRangeCap == 268435456ull);
+  }
+  {
+    CASE("pass.merge");
+    // Sorted: 0x1000+0x100, 0x1040+0x10 (inside), 0x1100+0x80 (touching: merged to 0x1000+0x180), 0x2000+0x100 (its
+    // own, at offset 0x180), 0x3000+0 (empty, left out); 0x280 bytes. NOT: touching ranges kept apart (mutant
+    // merge_no_touch: three ranges, the second at offset 0x100).
+    std::vector<GuestRange> in = {{0x2000, 0x100}, {0x1000, 0x100}, {0x1100, 0x80}, {0x1040, 0x10}, {0x3000, 0}};
+    std::vector<MergedRange> out;
+    CHECK(MergeRanges(in, out) == 0x280);
+    CHECK(out.size() == 2);
+    CHECK(out.size() >= 1 && out[0].address == 0x1000 && out[0].length == 0x180);
+    CHECK(out.size() >= 2 && out[1].offset == 0x180);
+  }
+  {
+    CASE("pass.cover_ranges");
+    // Start save 0x1000+0x180 (offset 0) and 0x2000+0x100 (offset 0x180). NOT: a range counted covered when only its
+    // start lies inside (mutant cover_begin_only: 0x1170+0x20 ends at 0x1190, past 0x1180).
+    const std::vector<MergedRange> start = {{0x1000, 0x180, 0}, {0x2000, 0x100, 0x180}};
+    const std::vector<MergedRange> covered = {{0x1000, 0x80, 0}, {0x1100, 0x80, 0}, {0x2010, 0x10, 0}};
+    const std::vector<MergedRange> one_out = {{0x1000, 0x80, 0}, {0x1170, 0x20, 0}};
+    const std::vector<MergedRange> empty_start;
+    const std::vector<MergedRange> need = {{0x1000, 0x10, 0}};
+    CHECK(CountUncoveredRanges(start, covered) == 0);
+    CHECK(CountUncoveredRanges(start, one_out) == 1);
+    CHECK(CountUncoveredRanges(empty_start, need) == 1);  // the empty predecessor
+    CHECK(StartOffsetFor(start, 0x2010, 0x10) == 0x190);
+    CHECK(StartOffsetFor(start, 0x3000, 0x10) == kNotCovered);
+  }
+  {
+    CASE("pass.cover_textures");
+    // Start copies of (1,0), (1,1), (2,0). NOT: a match on the resource alone (mutant tex_resource_only: (2,1) found).
+    const std::vector<TexKey> have = {{1, 0}, {1, 1}, {2, 0}};
+    CHECK(CountMissingTextures(have, {{1, 1}, {2, 0}}) == 0);
+    CHECK(CountMissingTextures(have, {{1, 1}, {3, 0}}) == 1);
+    CHECK(CountMissingTextures(have, {{2, 1}}) == 1);
+    CHECK(CountMissingTextures({}, {{1, 0}}) == 1);  // the empty predecessor
+    // Fix round 1 (I2): the product's lookup. NOT: mutant tex_resource_only finds (2,1) at (2,0)'s index.
+    CHECK(FindTexture(have, {2, 0}) == 2);
+    CHECK(FindTexture(have, {2, 1}) == kNoTexture);
+  }
+  {
+    CASE("pass.tex_union");
+    // Fix round 1 (I1): N-1's (2,0), (3,0), then N-2's (1,0); N-2's (2,0) is already there. A destination of N-2 only
+    // is covered. NOT: N-1 alone (mutant union_newer_only: two members, (1,0) missing).
+    const std::vector<TexKey> newer = {{2, 0}, {3, 0}};
+    const std::vector<TexKey> older = {{1, 0}, {2, 0}};
+    std::vector<TexPick> out;
+    UnionTextures(newer, older, out);
+    CHECK(out.size() == 3);
+    CHECK(out.size() >= 1 && out[0].newer && out[0].index == 0);
+    CHECK(out.size() >= 3 && !out[2].newer && out[2].index == 0);
+    std::vector<TexKey> keys;
+    for (const TexPick& p : out) keys.push_back(p.newer ? newer[p.index] : older[p.index]);
+    CHECK(CountMissingTextures(keys, {{1, 0}}) == 0);
+  }
+  {
+    CASE("pass.fence_marks");
+    // Fix round 1 (m2): a pass signals 1, its tick's successor's start save 2; with 1 complete the next pass may reuse
+    // the pass's objects. NOT: the reuse test on the last signal (mutant reuse_last_signal).
+    FenceMarks m;
+    CHECK(m.Signal(true) == 1);
+    CHECK(m.Signal(false) == 2);
+    CHECK(m.last_pass == 1);
+    CHECK(!PassReuseBlocked(m, 1));
+    CHECK(PassReuseBlocked(m, 0));
+  }
+  {
+    CASE("pass.block_order");
+    // m3's order, the first true fact named. NOT: cache clear and malformed tested the other way (mutant order_swap).
+    PassFacts none;
+    CHECK(FirstBlock(none) == PassBlock::kNone);
+    PassFacts scale;
+    scale.scaled = true;
+    CHECK(FirstBlock(scale) == PassBlock::kScale);
+    PassFacts cc;
+    cc.cache_clear = true;
+    cc.malformed = true;
+    CHECK(FirstBlock(cc) == PassBlock::kCacheClear);
+    PassFacts stop;
+    stop.not_kept = true;
+    stop.stopped = true;
+    CHECK(FirstBlock(stop) == PassBlock::kStopped);
+    PassFacts cover;
+    cover.range_cap = true;
+    cover.start_save_missing = true;
+    CHECK(FirstBlock(cover) == PassBlock::kStartSaveMissing);
+    PassFacts rt;
+    rt.no_start_save = true;
+    rt.unmapped_rt = true;
+    CHECK(FirstBlock(rt) == PassBlock::kUnmappedRt);
+    CHECK(StandDownFor(PassBlock::kCacheClear) == StandDown::kCacheClear);
+    CHECK(StandDownFor(PassBlock::kScale) == StandDown::kPassFailed);
+    CHECK(StandDownFor(PassBlock::kNone) == StandDown::kNone);
+  }
+  {
+    CASE("pass.shot_swap");
+    // n listed, or n - 1 listed (real_<n>'s rule); swap 0 never matches UINT32_MAX. NOT: n - 1 ignored (mutant
+    // shot_prev_off).
+    const uint32_t shots[2] = {4075, 4190};
+    const uint32_t wrap[1] = {UINT32_MAX};
+    CHECK(ShotSwap(shots, 2, 4075));
+    CHECK(ShotSwap(shots, 2, 4076));
+    CHECK(!ShotSwap(shots, 2, 4077));
+    CHECK(!ShotSwap(wrap, 1, 0));
+  }
+  {
+    CASE("pass.replay_union");
+    // Left out when the keep-time set holds it or the destination is a readback buffer now. NOT: the keep-time set
+    // alone (mutant union_keep_only).
+    CHECK(!DropAtReplay(false, false));
+    CHECK(DropAtReplay(true, false));
+    CHECK(DropAtReplay(false, true));
+    CHECK(DropAtReplay(true, true));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// pass_rules.h, Task 5b: the `scaled` class (design sdd/task-5b-design.md 9(a) H1-H9). Expected values by hand.
+
+constexpr uint64_t kGiB = 1ull << 30;
+constexpr uint64_t kMiB = 1ull << 20;
+
+bool ScaledPiecesAre(const std::vector<ScaledPiece>& got, std::initializer_list<ScaledPiece> want) {
+  if (got.size() != want.size()) return false;
+  size_t i = 0;
+  for (const ScaledPiece& w : want) {
+    if (got[i].buffer != w.buffer || got[i].offset != w.offset || got[i].length != w.length) return false;
+    ++i;
+  }
+  return true;
+}
+
+void TestScaledClass() {
+  {
+    CASE("scaled.span");
+    // H1: 0x10000000 + 0x1000 at A 16 -> [0x100000000, 0x100010000). NOT: a 32-bit product (begin wraps to 0); Ensure's
+    // end (s + L - 1) * A (0x10000FFF0, 16 bytes short). A 4 on a small range: the end alone separates.
+    const ScaledBytes s = ScaledSpan(0x10000000u, 0x1000u, 16);
+    CHECK(s.begin == 0x100000000ull);
+    CHECK(s.end == 0x100010000ull);
+    const ScaledBytes t = ScaledSpan(0x1000u, 0x10u, 4);
+    CHECK(t.begin == 0x4000ull && t.end == 0x4040ull);
+  }
+  {
+    CASE("scaled.buffer_count");
+    // H2: (space - 1) >> 30. NOT: space >> 30 (2 at A 4, 8 at A 16; A 9 gives 4 either way, so A 4 and A 16 are the
+    // separating values). A 1: no buffer.
+    CHECK(ScaledBufferCount(4) == 1);
+    CHECK(ScaledBufferCount(9) == 4);
+    CHECK(ScaledBufferCount(16) == 7);
+    CHECK(ScaledBufferCount(1) == 0);
+    // Sizes min(2 GiB, space - b GiB); 0 for a buffer that does not exist.
+    CHECK(ScaledBufferSize(3, 9) == kGiB + kGiB / 2);
+    CHECK(ScaledBufferSize(0, 4) == 2 * kGiB);
+    CHECK(ScaledBufferSize(1, 4) == 0);
+    CHECK(ScaledBufferSize(6, 16) == 2 * kGiB);
+    CHECK(ScaledBufferSize(7, 16) == 0);
+  }
+  {
+    CASE("scaled.split");
+    // H3: buffer min(S >> 30, count - 1) per piece. NOT: begin >> 30 without the min (buffer 1 at A 4, buffer 7 at
+    // A 16: neither exists).
+    std::vector<ScaledPiece> out;
+    CHECK(SplitScaledSpan(0x50000000ull, 0x50010000ull, 4, out));
+    CHECK(ScaledPiecesAre(out, {{0, 0x50000000ull, 0x10000ull}}));
+    out.clear();
+    // A 16, the last half gigabyte of the 8 GiB space: buffer 6 (6-8 GiB).
+    CHECK(SplitScaledSpan(7 * kGiB + kGiB / 2, 8 * kGiB, 16, out));
+    CHECK(ScaledPiecesAre(out, {{6, kGiB + kGiB / 2, kGiB / 2}}));
+    out.clear();
+    // A 9, [1.75 GiB, 3.25 GiB): buffer 1 to its end at 3 GiB, then buffer 3. NOT: one piece past buffer 1's end.
+    CHECK(SplitScaledSpan(kGiB + 3 * kGiB / 4, 3 * kGiB + kGiB / 4, 9, out));
+    CHECK(ScaledPiecesAre(out, {{1, 3 * kGiB / 4, kGiB + kGiB / 4}, {3, 0, kGiB / 4}}));
+    out.clear();
+    // A 9, [4.25 GiB, 4.5 GiB): buffer 3 (3-4.5 GiB), nothing past 4.5 GiB.
+    CHECK(SplitScaledSpan(4 * kGiB + kGiB / 4, 4 * kGiB + kGiB / 2, 9, out));
+    CHECK(ScaledPiecesAre(out, {{3, kGiB + kGiB / 4, kGiB / 4}}));
+    out.clear();
+    // A 16, the whole space: four pieces (0, 2, 4, 6), within the count + 1 bound.
+    CHECK(SplitScaledSpan(0, 8 * kGiB, 16, out));
+    CHECK(ScaledPiecesAre(out, {{0, 0, 2 * kGiB}, {2, 0, 2 * kGiB}, {4, 0, 2 * kGiB}, {6, 0, 2 * kGiB}}));
+    out.clear();
+    // Refusals: a span past the 4.5 GiB space (the structural bound), and A 1 (no buffer). An empty span is true.
+    CHECK(!SplitScaledSpan(4 * kGiB + kGiB / 4, 4 * kGiB + 3 * kGiB / 4, 9, out));
+    out.clear();
+    CHECK(!SplitScaledSpan(0, 0x1000, 1, out));
+    CHECK(SplitScaledSpan(0x1000, 0x1000, 4, out) && out.empty());
+    // Mutant round survivor S1 (the empty-span return removed): an empty span is true at A 1 as well.
+    CHECK(SplitScaledSpan(0x1000, 0x1000, 1, out) && out.empty());
+    // A 2 (2x1): the cache's count is 0 ((1 GiB - 1) >> 30), yet it resolves through buffer 0 (its max index
+    // count - 1 wraps, TCH 435-441, so every index is min(g, SIZE_MAX) = g = 0; Ensure makes it, TC 1143-1148), whose
+    // size is the whole 1 GiB space. NOT: count 0 read as "no buffer" (a refusal at 2x1). A 3: count 1, buffer 0.
+    CHECK(ScaledBufferCount(2) == 0 && ScaledBufferCount(3) == 1);
+    CHECK(ScaledBufferSize(0, 2) == kGiB && ScaledBufferSize(0, 3) == kGiB + kGiB / 2 && ScaledBufferSize(1, 3) == 0);
+    out.clear();
+    CHECK(SplitScaledSpan(0x100, 0x200, 2, out));
+    CHECK(ScaledPiecesAre(out, {{0, 0x100, 0x100}}));
+    out.clear();
+    CHECK(SplitScaledSpan(kGiB + kGiB / 4, kGiB + kGiB / 2, 3, out));
+    CHECK(ScaledPiecesAre(out, {{0, kGiB + kGiB / 4, kGiB / 4}}));
+    out.clear();
+  }
+  {
+    CASE("scaled.start_offset");
+    // H4: A x the unscaled packed offset. Start {0x1000, 0x2000} at 0, {0x8000, 0x1000} at 0x2000; need 0x8800 + 0x400
+    // sits at unscaled 0x2800. NOT: the unscaled offset used in the scaled buffer. kNotCovered passes through.
+    const std::vector<MergedRange> start = {{0x1000, 0x2000, 0}, {0x8000, 0x1000, 0x2000}};
+    CHECK(ScaledStartOffsetFor(start, 0x8800, 0x400, 16) == 16ull * 0x2800);
+    CHECK(ScaledStartOffsetFor(start, 0x9000, 0x10, 16) == kNotCovered);
+    CHECK(ScaledStartOffsetFor(start, 0x1010, 0x10, 1) == 0x10);
+  }
+  {
+    CASE("scaled.clip");
+    // H5: the committed prefix. NOT: no clip.
+    const std::vector<uint8_t> hole = {1, 0, 1};
+    // 0x100 bytes of heap 0 and 0x10 into heap 1 (not committed): clipped at 16 MiB, 0x10 clipped.
+    ClippedSpan c = ClipToCommitted(0xFFFF00ull, 0x1000010ull, hole);
+    CHECK(c.begin == 0xFFFF00ull && c.end == 0x1000000ull && c.clipped == 0x10);
+    // Fully committed: unchanged, 0 clipped.
+    const std::vector<uint8_t> all = {1, 1, 1};
+    c = ClipToCommitted(0x800000ull, 0x2800000ull, all);
+    CHECK(c.begin == 0x800000ull && c.end == 0x2800000ull && c.clipped == 0);
+    // The loop's last step: a span ending one byte into a committed heap keeps that byte.
+    c = ClipToCommitted(0x0ull, 0x1000001ull, all);
+    CHECK(c.end == 0x1000001ull && c.clipped == 0);
+    // Past the table (fix round 1, review M4: no read past a vector's size()): a 3-entry array viewed with count 2.
+    // Index 2 is in the array and committed, but excluded by the count. Clipped at 32 MiB. NOT: `>` for `>=` on the
+    // heap index (K1: reads [2] and keeps the 0x10 bytes past 32 MiB).
+    const uint8_t three[3] = {1, 1, 1};
+    c = ClipToCommitted(0x1800000ull, 0x2000010ull, three, 2);
+    CHECK(c.end == 0x2000000ull && c.clipped == 0x10);
+    // A span starting in a heap that is not committed: nothing kept.
+    const std::vector<uint8_t> first_out = {0, 1};
+    c = ClipToCommitted(0x10ull, 0x1000010ull, first_out);
+    CHECK(c.end == 0x10ull && c.clipped == 0x1000000ull);
+    // An empty span.
+    c = ClipToCommitted(0x40ull, 0x40ull, all);
+    CHECK(c.begin == 0x40ull && c.end == 0x40ull && c.clipped == 0);
+    // Mutant round survivor K3 (the empty-span return removed): a reversed span (domain-forbidden; UF never passes one)
+    // clips nothing rather than wrapping `clipped`.
+    c = ClipToCommitted(0x50ull, 0x40ull, all);
+    CHECK(c.end == 0x50ull && c.clipped == 0);
+  }
+  {
+    CASE("scaled.caps");
+    // H6 (V97 O2): texture kRangeCap at A 1 (today's), 1 GiB at A > 1 (A 2 included); scaled 1 GiB. Each cap allowed,
+    // one byte past refused. NOT: texture 1 GiB at A 1; scaled bytes against 256 MiB (refuses 300 MiB).
+    CHECK(TextureBytesAllowed(kRangeCap, 1));
+    CHECK(!TextureBytesAllowed(kRangeCap + 1, 1));
+    CHECK(TextureBytesAllowed(kGiB, 16));
+    CHECK(!TextureBytesAllowed(kGiB + 1, 16));
+    CHECK(TextureBytesAllowed(kRangeCap + 1, 2));
+    CHECK(ScaledBytesAllowed(kGiB));
+    CHECK(!ScaledBytesAllowed(kGiB + 1));
+    CHECK(ScaledBytesAllowed(300 * kMiB));
+    CHECK(kTextureCapScaled == kGiB && kScaledCap == kGiB);
+  }
+  {
+    CASE("scaled.scale_offered");
+    // H7 (V97 O5): 1..7 per axis. NOT: the old `sx > 1 || sy > 1` rule inverted (4x4 false).
+    CHECK(ScaleOffered(4, 4));
+    CHECK(ScaleOffered(2, 2));
+    CHECK(ScaleOffered(3, 3));
+    CHECK(ScaleOffered(1, 1));
+    CHECK(ScaleOffered(7, 7));
+    CHECK(ScaleOffered(1, 7));
+    CHECK(!ScaleOffered(8, 1));
+    CHECK(!ScaleOffered(0, 1));
+    CHECK(!ScaleOffered(1, 8));
+    CHECK(!ScaleOffered(1, 0));
+    PassFacts f;
+    f.scaled = !ScaleOffered(4, 4);
+    CHECK(FirstBlock(f) == PassBlock::kNone);
+  }
+  {
+    CASE("scaled.copy_tally");
+    // H8: the pass's copies in UF's order (saves: resolve, scaled, texture, edram, rt, downscale; rewinds: resolve,
+    // scaled, texture; restores: resolve, scaled, texture, edram, rt, downscale). Um 1 MiB, Us 2 MiB at A 16 (32 MiB),
+    // T 3 MiB, E1 10 MiB at A 16 (160 MiB), sum R 4 MiB at A 16 (64 MiB), D 1 MiB: 3 + 96 + 9 + 320 + 128 + 2 = 558 MiB.
+    // NOT: save-only counting of the ranged classes (486 MiB).
+    CopyTally t;
+    t.Add(CopyClass::kShm, CopyStep::kSave, 1 * kMiB);
+    t.Add(CopyClass::kScaled, CopyStep::kSave, 32 * kMiB);
+    t.Add(CopyClass::kTexture, CopyStep::kSave, 3 * kMiB);
+    t.Add(CopyClass::kEdram, CopyStep::kSave, 160 * kMiB);
+    t.Add(CopyClass::kRt, CopyStep::kSave, 64 * kMiB);
+    t.Add(CopyClass::kDownscale, CopyStep::kSave, 1 * kMiB);
+    t.Add(CopyClass::kShm, CopyStep::kRewind, 1 * kMiB);
+    t.Add(CopyClass::kScaled, CopyStep::kRewind, 32 * kMiB);
+    t.Add(CopyClass::kTexture, CopyStep::kRewind, 3 * kMiB);
+    t.Add(CopyClass::kShm, CopyStep::kRestore, 1 * kMiB);
+    t.Add(CopyClass::kScaled, CopyStep::kRestore, 32 * kMiB);
+    t.Add(CopyClass::kTexture, CopyStep::kRestore, 3 * kMiB);
+    t.Add(CopyClass::kEdram, CopyStep::kRestore, 160 * kMiB);
+    t.Add(CopyClass::kRt, CopyStep::kRestore, 64 * kMiB);
+    t.Add(CopyClass::kDownscale, CopyStep::kRestore, 1 * kMiB);
+    CHECK(t.Of(CopyClass::kShm) == 3 * kMiB);
+    CHECK(t.Of(CopyClass::kScaled) == 96 * kMiB);
+    CHECK(t.Of(CopyClass::kTexture) == 9 * kMiB);
+    CHECK(t.Of(CopyClass::kEdram) == 320 * kMiB);
+    CHECK(t.Of(CopyClass::kRt) == 128 * kMiB);
+    CHECK(t.Of(CopyClass::kDownscale) == 2 * kMiB);
+    CHECK(t.Total() == 558 * kMiB);
+    char buf[32] = {};
+    t.Mib3(buf, sizeof(buf));
+    CHECK(Eq(buf, "558.000"));
+    // The tick's start save (1.5 MiB) counts in Total and copy_mb; clipped bytes do not.
+    t.Add(CopyClass::kScaled, CopyStep::kStart, kMiB + kMiB / 2);
+    t.Clip(0x10);
+    CHECK(t.start == kMiB + kMiB / 2 && t.clipped == 0x10);
+    CHECK(t.Total() == 558 * kMiB + kMiB + kMiB / 2);
+    t.Mib3(buf, sizeof(buf));
+    CHECK(Eq(buf, "559.500"));
+    t.Reset();
+    CHECK(t.Total() == 0 && t.clipped == 0);
+    t.Mib3(buf, sizeof(buf));
+    CHECK(Eq(buf, "0.000"));
+  }
+  {
+    CASE("scaled.copy_tally_const");
+    // Fix round 1 (review M1, M2): the private constant copies are a class of their own (the last), counted in Total and
+    // copy_mb; the unit's running totals add every class; the dev lines' fields in order with const. NOT: const not
+    // added (AddTally's loop one class short, the last one; the text without const).
+    CopyTally a;
+    a.Add(CopyClass::kConst, CopyStep::kSave, 7);
+    CHECK(a.Of(CopyClass::kConst) == 7 && a.Total() == 7);
+    a.Add(CopyClass::kShm, CopyStep::kSave, 1);
+    a.Add(CopyClass::kScaled, CopyStep::kRewind, 2);
+    a.Add(CopyClass::kTexture, CopyStep::kRestore, 3);
+    a.Add(CopyClass::kEdram, CopyStep::kSave, 4);
+    a.Add(CopyClass::kRt, CopyStep::kSave, 5);
+    a.Add(CopyClass::kDownscale, CopyStep::kRestore, 6);
+    a.Add(CopyClass::kShm, CopyStep::kStart, 8);
+    a.Clip(9);
+    CHECK(a.Total() == 36);
+    CopyTally b;
+    for (uint32_t i = 0; i < uint32_t(CopyClass::kCount); ++i) b.Add(CopyClass(i), CopyStep::kSave, 10ull * (i + 1));
+    b.Add(CopyClass::kShm, CopyStep::kStart, 80);
+    b.Clip(90);
+    CopyTally totals;
+    totals.AddTally(a);
+    totals.AddTally(b);
+    CHECK(totals.Of(CopyClass::kShm) == 11 && totals.Of(CopyClass::kDownscale) == 66);
+    CHECK(totals.Of(CopyClass::kConst) == 77);
+    CHECK(totals.start == 88 && totals.clipped == 99);
+    char text[256] = {};
+    CopyTallyText(totals, text, sizeof(text));
+    CHECK(Eq(text, "shm 11 scaled 22 texture 33 edram 44 rt 55 downscale 66 const 77 start 88 clipped 99"));
+    char mib[32] = {};
+    CopyTally::MibText(3 * kMiB + kMiB / 2, mib, sizeof(mib));
+    CHECK(Eq(mib, "3.500"));
+  }
+  {
+    CASE("scaled.place");
+    // Fix round 1 (review M5): UF's placement through PlaceScaledRange. A 9 (count 4: buffers at 0, 1, 2, 3 GiB, the
+    // last 1.5 GiB), every heap of the 4.5 GiB committed. X = 192 MiB at 192 MiB, at 0x1000 in the pass's unscaled
+    // save: scaled [0x6C000000, 0xD8000000) is buffer 1 from 0x2C000000 to its end at 3 GiB (0x54000000 bytes), then
+    // buffer 3 from 0 (0x18000000 bytes). packed = 9 x 0x1000 = 0x9000, then 0x9000 + 0x54000000. The start range
+    // {176 MiB, 224 MiB} at 0x40 is wider than X: X sits at unscaled 0x40 + 16 MiB = 0x1000040 in it, so start_packed
+    // = 9 x 0x1000040 = 0x9000240, then + 0x54000000 (start_packed != packed). NOT: start_packed = packed (the start
+    // base ignored); an off-by-one on either offset; the second piece's distance without its buffer's base.
+    const std::vector<uint8_t> heaps(288, 1);
+    std::vector<ScaledPiece> pieces;
+    std::vector<ScaledPlaced> placed;
+    uint64_t clipped = 0;
+    const MergedRange x{0x0C000000u, 0x0C000000u, 0x1000};
+    const std::vector<MergedRange> start = {{0x0B000000u, 0x0E000000u, 0x40}};
+    CHECK(PlaceScaledRange(x, &start, 9, heaps, pieces, placed, clipped) == PlaceFail::kNone);
+    CHECK(placed.size() == 2 && clipped == 0);
+    if (placed.size() == 2) {
+      CHECK(placed[0].piece.buffer == 1 && placed[0].piece.offset == 0x2C000000ull &&
+            placed[0].piece.length == 0x54000000ull);
+      CHECK(placed[1].piece.buffer == 3 && placed[1].piece.offset == 0 && placed[1].piece.length == 0x18000000ull);
+      CHECK(placed[0].packed == 0x9000ull);
+      CHECK(placed[1].packed == 0x9000ull + 0x54000000ull);
+      CHECK(placed[0].start_packed == 0x9000240ull);
+      CHECK(placed[1].start_packed == 0x9000240ull + 0x54000000ull);
+    }
+    // No start (the start list's own placement): start_packed is the distance alone.
+    CHECK(PlaceScaledRange(x, nullptr, 9, heaps, pieces, placed, clipped) == PlaceFail::kNone);
+    CHECK(placed.size() == 2 && placed[1].start_packed == 0x54000000ull && placed[1].packed == 0x54009000ull);
+    // Clipped at heap 0xD0 (0xD0000000): `clipped` adds the 0x8000000 bytes left out to what it held; buffer 3's piece
+    // ends there. The outputs are refilled, not appended to.
+    std::vector<uint8_t> part(288, 1);
+    for (size_t i = 0xD0; i < part.size(); ++i) part[i] = 0;
+    clipped = 5;
+    CHECK(PlaceScaledRange(x, &start, 9, part, pieces, placed, clipped) == PlaceFail::kNone);
+    CHECK(clipped == 5 + 0x8000000ull && pieces.size() == 2 && placed.size() == 2);
+    CHECK(placed.size() == 2 && placed[1].piece.length == 0x10000000ull);
+    // Refusals: a start that does not hold X whole; A 1 (no buffer: the span cannot be split). `placed` empty.
+    const std::vector<MergedRange> narrow = {{0x0C000000u, 0x0BFFFFFFu, 0}};
+    CHECK(PlaceScaledRange(x, &narrow, 9, heaps, pieces, placed, clipped) == PlaceFail::kStartOffset);
+    CHECK(placed.empty());
+    CHECK(PlaceScaledRange(x, &start, 1, heaps, pieces, placed, clipped) == PlaceFail::kSplit);
+    CHECK(placed.empty());
+  }
+  {
+    CASE("scaled.carried_union");
+    // Fix round 1 (review M5): the start save's inputs at swap 10 are ticks 9 (slot 1) and 8 (slot 0). X (192 MiB at
+    // 192 MiB) is in tick 8's extents only; tick 9 holds {176 MiB, 16 MiB}, touching X. NOT: N-1 only (X missing, and
+    // the pass's X then has no start offset); a slot used without its swap number.
+    const uint32_t swaps[2] = {8, 9};
+    const std::vector<GuestRange> carry[2] = {{{0x0C000000u, 0x0C000000u}}, {{0x0B000000u, 0x01000000u}}};
+    std::vector<GuestRange> in = {{0x100, 0x100}};  // stale content: cleared first
+    GatherCarried(10, swaps, carry, in);
+    CHECK(in.size() == 2);
+    bool have_x = false, have_y = false;
+    for (const GuestRange& r : in) {
+      have_x = have_x || (r.address == 0x0C000000u && r.length == 0x0C000000u);
+      have_y = have_y || (r.address == 0x0B000000u && r.length == 0x01000000u);
+    }
+    CHECK(have_x && have_y);
+    // Through the merge and the placement: one start range {176 MiB, 208 MiB} at 0; X at unscaled 16 MiB in it.
+    std::vector<MergedRange> start;
+    CHECK(MergeRanges(in, start) == 0x0D000000ull);
+    const std::vector<uint8_t> heaps(288, 1);
+    std::vector<ScaledPiece> pieces;
+    std::vector<ScaledPlaced> placed;
+    uint64_t clipped = 0;
+    const MergedRange x{0x0C000000u, 0x0C000000u, 0};
+    CHECK(PlaceScaledRange(x, &start, 9, heaps, pieces, placed, clipped) == PlaceFail::kNone);
+    CHECK(placed.size() == 2 && placed[0].start_packed == 9ull * 0x01000000u);
+    // Tick 8's slot holding another swap's extents (stale): left out. Swap 1: tick 0 only (slot 0); slot 1 is not
+    // read even with a swap number of UINT32_MAX (= 1 - 2 wrapped; domain-forbidden with data in it).
+    const uint32_t stale[2] = {6, 9};
+    GatherCarried(10, stale, carry, in);
+    CHECK(in.size() == 1 && in[0].address == 0x0B000000u);
+    // Tick 9 not carried, slot 1 still holding tick 7 (N-3): left out. NOT: the loop one tick too far (back <= 3).
+    const uint32_t old[2] = {8, 7};
+    GatherCarried(10, old, carry, in);
+    CHECK(in.size() == 1 && in[0].address == 0x0C000000u);
+    const uint32_t first[2] = {0, UINT32_MAX};
+    GatherCarried(1, first, carry, in);
+    CHECK(in.size() == 1 && in[0].address == 0x0C000000u);
+    GatherCarried(0, first, carry, in);
+    CHECK(in.empty());
+  }
+  {
+    CASE("scaled.break_class");
+    // H9: exact match only. NOT: a prefix match ("scale" and "" found).
+    CHECK(Eq(BreakClassFor("scaled"), "scaled"));
+    CHECK(BreakClassFor("scale") == nullptr);
+    CHECK(BreakClassFor("scaledx") == nullptr);
+    CHECK(BreakClassFor("") == nullptr);
+    CHECK(BreakClassFor(nullptr) == nullptr);
+    CHECK(Eq(BreakClassFor("resolve"), "resolve"));
+    CHECK(Eq(BreakClassFor("texture"), "texture"));
+    CHECK(Eq(BreakClassFor("edram"), "edram"));
+    CHECK(Eq(BreakClassFor("rt"), "rt"));
+    CHECK(BreakClassFor("r") == nullptr);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// const_copies.h (Task 4 B3c). Expected values by hand from the rules in the header's comments.
+
+struct Regs48 {
+  std::array<float, 48> v{};
+};
+
+bool SamePieces(const std::vector<CopyPiece>& got, std::initializer_list<CopyPiece> want) {
+  if (got.size() != want.size()) return false;
+  size_t i = 0;
+  for (const CopyPiece& w : want) {
+    if (got[i].ring != w.ring || got[i].first != w.first || got[i].count != w.count) return false;
+    ++i;
+  }
+  return true;
+}
+
+void TestConstCopies() {
+  {
+    CASE("b3c.slot_valid");
+    // m2: a fresh slot (UINT32_MAX) at swap 0 is no N - 1 (NOT: slot == swap - back alone, UINT32_MAX == 0 - 1).
+    CHECK(!SlotValidFor(UINT32_MAX, 0, 1));
+    CHECK(SlotValidFor(0, 1, 1));    // swap 1 with slot swap 0: valid
+    CHECK(!SlotValidFor(3, 5, 1));   // a stale slot (tick 3) is not tick 4's
+    CHECK(SlotValidFor(5, 5, 0));    // the N slot
+    CHECK(SlotValidFor(3, 5, 2));    // the N - 2 slot
+    CHECK(!SlotValidFor(UINT32_MAX, 1, 2));  // swap 1 has no N - 2 (NOT: 1 - 2 wraps to UINT32_MAX)
+  }
+  {
+    CASE("b3c.split");
+    // M5's five cases, size 64 (four float4s). NOT: one copy per row ({1,2} gives 4), a 0-byte span between
+    // adjacent rows, a last span ending at size - 16.
+    std::vector<CopyPiece> out;
+    std::vector<uint32_t> rows;
+    rows = {0};  // a row at offset 0: ring(0,1), then pool bytes 16..63
+    CHECK(SplitBlock(64, rows, out));
+    CHECK(SamePieces(out, {{true, 0, 1}, {false, 16, 48}}));
+    rows = {3};  // a row at the block's last float4: pool 0..47, ring(3,1)
+    CHECK(SplitBlock(64, rows, out));
+    CHECK(SamePieces(out, {{false, 0, 48}, {true, 3, 1}}));
+    rows = {1, 2};  // two adjacent rows: pool 0..15, one ring run of 2, pool 48..63
+    CHECK(SplitBlock(64, rows, out));
+    CHECK(SamePieces(out, {{false, 0, 16}, {true, 1, 2}, {false, 48, 16}}));
+    rows = {};  // no rows: the whole block from the pool
+    CHECK(SplitBlock(64, rows, out));
+    CHECK(SamePieces(out, {{false, 0, 64}}));
+    rows = {4};  // a packed index at the block's end: refused, nothing out
+    CHECK(!SplitBlock(64, rows, out));
+    CHECK(out.empty());
+    rows = {0, 3};  // two rows apart: ring(0,1), pool 16..47, ring(3,1)
+    CHECK(SplitBlock(64, rows, out));
+    CHECK(SamePieces(out, {{true, 0, 1}, {false, 16, 32}, {true, 3, 1}}));
+    rows = {2, 1};  // unsorted: refused
+    CHECK(!SplitBlock(64, rows, out));
+  }
+  {
+    CASE("b3c.plan_copies");
+    // Draws by index: 0 C(200, paired, c21 = P), 1 A(100, paired, c21 = P), 2 I(400, paired, no rows),
+    // 3 B(100, paired, c21 differs from A: conflict), 4 D(200, paired, c21 = P, c22 differs from C: both carry only
+    // c21 -> no conflict), 5 E(200, unpaired: cbv_unpaired), 6 F(300, paired, no rows: no copy -> no_rows),
+    // 7 G(300, unpaired, no copy: nothing), 8 H(no block, paired: no_block), 9 J(400, paired, c21: defines 400;
+    // I neither defines nor is held). Defs sorted by address: (100, 1), (200, 0), (400, 9).
+    // NOT: last-wins (100 -> 3), a comparison over the union of rows (C/D conflict: 2), the first draw defines
+    // whatever its rows (400 -> 2), I counted no_rows (2).
+    std::array<uint32_t, 48> p{}, q{}, r{};
+    p[0] = 1, p[1] = 2, p[2] = 3, p[3] = 4;              // c21 of A, C
+    q = p, q[3] = 5;                                      // B: c21 differs
+    r = p, r[4] = 9, r[5] = 9, r[6] = 9, r[7] = 9;        // D: c21 equal, c22 differs from C's (0)
+    const std::vector<CopyDraw> draws = {
+        {200, true, true, 0x1, p.data()},   {100, true, true, 0x1, p.data()},  {400, true, true, 0, nullptr},
+        {100, true, true, 0x1, q.data()},   {200, true, true, 0x3, r.data()},  {200, true, false, 0, nullptr},
+        {300, true, true, 0, nullptr},      {300, true, false, 0, nullptr},    {50, false, true, 0x1, p.data()},
+        {400, true, true, 0x1, p.data()}};
+    std::vector<uint32_t> order;
+    std::vector<CopyDef> defs;
+    CopyCounts counts;
+    PlanCopies(draws, order, defs, counts);
+    CHECK(defs.size() == 3);
+    CHECK(defs.size() == 3 && defs[0].address == 100 && defs[0].draw == 1);
+    CHECK(defs.size() == 3 && defs[1].address == 200 && defs[1].draw == 0);
+    CHECK(defs.size() == 3 && defs[2].address == 400 && defs[2].draw == 9);
+    CHECK(counts.conflict == 1);
+    CHECK(counts.unpaired == 1);
+    CHECK(counts.no_block == 1);
+    CHECK(counts.no_rows == 1);
+    // Fix round 1 (V53): two paired draws of address 500 carrying only c57 (row bit 11), their predicted c57.w
+    // (word 47) different: one copy (draw 0 defines), cbv_conflict 1. NOT: the compare loop stopping one register
+    // early (`r + 1 < kPredRegCount`: 0).
+    std::array<uint32_t, 48> u{}, w{};
+    w[47] = 7;
+    const std::vector<CopyDraw> last = {{500, true, true, 0x800, u.data()}, {500, true, true, 0x800, w.data()}};
+    PlanCopies(last, order, defs, counts);
+    CHECK(defs.size() == 1);
+    CHECK(counts.conflict == 1);
+  }
+  {
+    CASE("b3c.reversing");
+    // M2: whole groups, 16 floats. Tick N draws: 0 reverses only in c24 (group 0's fourth register; count 4 misses
+    // it): counted; 1 reverses in group 0 but N - 2's record uses c21-c23 only: not counted; 2 reverses in c22 and c51
+    // (two groups): counted once; 3 moves forward (pp 0, p 1, n 2): not counted. Reversal = pp 0, p 1, n 0 in one
+    // component (dot -1 < 0). Identity partners. Expected 2.
+    std::vector<Regs48> rn(4), rp(4), rpp(4);
+    auto rev = [&](size_t d, size_t f) { rpp[d].v[f] = 0, rp[d].v[f] = 1, rn[d].v[f] = 0; };
+    rev(0, 3 * 4 + 0);  // c24.x
+    rev(1, 0 * 4 + 0);  // c21.x
+    rev(2, 1 * 4 + 1);  // c22.y
+    rev(2, 5 * 4 + 2);  // c51.z
+    rpp[3].v[0] = 0, rp[3].v[0] = 1, rn[3].v[0] = 2;  // forward
+    const DrawKey k{1, 2, 3, 4};
+    std::vector<DrawConsts> n, p2, pp;
+    for (size_t d = 0; d < 4; ++d) {
+      n.push_back(DrawConsts{k, rn[d].v.data(), 0xFFF});
+      p2.push_back(DrawConsts{k, rp[d].v.data(), 0xFFF});
+      pp.push_back(DrawConsts{k, rpp[d].v.data(), uint16_t(d == 1 ? 0x7 : 0xFFF)});
+    }
+    const std::vector<uint32_t> id = {0, 1, 2, 3};
+    CHECK(CountReversing(n, p2, pp, id, id) == 2);
+    CHECK(CountReversing(std::span(n).subspan(0, 1), p2, pp, id, id) == 1);  // NOT: count 4
+    CHECK(CountReversing(std::span(n).subspan(1, 1), std::span(p2).subspan(1, 1), std::span(pp).subspan(1, 1), id, id) == 0);
+    CHECK(CountReversing(std::span(n).subspan(2, 1), std::span(p2).subspan(2, 1), std::span(pp).subspan(2, 1), id, id) == 1);
+    // The chain: draw 0 of N pairs with draw 1 of N - 1, whose partner is draw 0 of N - 2 (NOT: p_to_pp[i]).
+    const std::vector<DrawConsts> cn = {n[1]}, cp = {p2[3], p2[1]};
+    const std::vector<DrawConsts> cpp = {DrawConsts{k, rpp[1].v.data(), 0xFFF}};
+    const std::vector<uint32_t> c_np = {1}, c_ppp = {N, 0};
+    CHECK(CountReversing(cn, cp, cpp, c_np, c_ppp) == 1);
+    const std::vector<uint32_t> c_ppp_none = {N, N};
+    CHECK(CountReversing(cn, cp, cpp, c_np, c_ppp_none) == 0);  // j has no partner in N - 2
+    // Fix round 1 (review I1): groups 1 and 2 decide alone. A draw reversing only at c51.z (float 5*4+2 = 22, group 1,
+    // group 0 static) is counted; a draw reversing only at c57.w (float 11*4+3 = 47, the last float of group 2) is
+    // counted. NOT: group 0 only (`g < 1`: both 0), groups read at 4*g floats (c57.w outside floats 0-23: 0).
+    Regs48 g1n, g1p, g1pp, g2n, g2p, g2pp;
+    g1pp.v[22] = 0, g1p.v[22] = 1, g1n.v[22] = 0;
+    g2pp.v[47] = 0, g2p.v[47] = 1, g2n.v[47] = 0;
+    const std::vector<DrawConsts> g1_n = {{k, g1n.v.data(), 0xFFF}}, g1_p = {{k, g1p.v.data(), 0xFFF}},
+                                  g1_pp = {{k, g1pp.v.data(), 0xFFF}};
+    const std::vector<DrawConsts> g2_n = {{k, g2n.v.data(), 0xFFF}}, g2_p = {{k, g2p.v.data(), 0xFFF}},
+                                  g2_pp = {{k, g2pp.v.data(), 0xFFF}};
+    CHECK(CountReversing(g1_n, g1_p, g1_pp, id, id) == 1);
+    CHECK(CountReversing(g2_n, g2_p, g2_pp, id, id) == 1);
+  }
+  {
+    CASE("b3c.top_steps");
+    // Paired steps: d0 1, d1 5, d3 5, d4 0, d5 3, d6 7, d7 2, d8 6, d9 4, d10 0.5; d2 (100) is unpaired. Top 8,
+    // largest first, ties to the lower index: 6, 8, 1, 3, 9, 5, 7, 0. NOT: ties to the higher index (3 before 1),
+    // the unpaired draw included, smallest first.
+    const std::vector<uint32_t> partner = {0, 1, N, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::vector<float> step = {1, 5, 100, 5, 0, 3, 7, 2, 6, 4, 0.5f};
+    uint32_t out[kPairLogTop] = {};
+    CHECK(TopSteps(partner, step, out) == 8);
+    const uint32_t want[kPairLogTop] = {6, 8, 1, 3, 9, 5, 7, 0};
+    CHECK(std::memcmp(out, want, sizeof(want)) == 0);
+    const std::vector<uint32_t> partner2 = {N, 0};
+    const std::vector<float> step2 = {9, 1};
+    uint32_t out2[kPairLogTop] = {};
+    CHECK(TopSteps(partner2, step2, out2) == 1);
+    CHECK(out2[0] == 1);
+  }
+  {
+    CASE("b3c.occurrence");
+    // Keys: 0 K, 1 K with index_count + 1 (another key), 2 K, 3 K, 4 L. NOT: a key of vs and ps only.
+    const DrawKey kk{1, 2, 3, 4}, k2{1, 2, 3, 5}, kl{7, 8, 3, 4};
+    Regs48 z;
+    const std::vector<DrawConsts> t = {{kk, z.v.data(), 0}, {k2, z.v.data(), 0}, {kk, z.v.data(), 0},
+                                       {kk, z.v.data(), 0}, {kl, z.v.data(), 0}};
+    CHECK(Occurrence(t, 1) == 0);
+    CHECK(Occurrence(t, 2) == 1);
+    CHECK(Occurrence(t, 3) == 2);
+    CHECK(Occurrence(t, 4) == 0);
+  }
+}
+
+// ---- B3d (6a): the GPU-time columns' pure rules and ledger (gpu_time.h) ----
+
+// ToStamp through volatile copies, so the product runs on the machine (a wrapped 64-bit product shows as a wrong
+// value instead of being folded at compile time).
+int64_t TimedStamp(uint64_t gpu, uint64_t gpu_cal, int64_t cpu_cal, uint64_t gpu_freq, int64_t qpc_freq) {
+  volatile uint64_t g = gpu, gc = gpu_cal, gf = gpu_freq;
+  volatile int64_t cc = cpu_cal, qf = qpc_freq;
+  return ::rex::graphics::unlocked::gpu::ToStamp(g, gc, cc, gf, qf);
+}
+
+void TestGpuTime() {
+  namespace g = ::rex::graphics::unlocked::gpu;
+  using g::Calibration;
+  using g::Cells;
+  using g::Ledger;
+  using g::UnitPart;
+  {
+    CASE("b3d.submission_tick");
+    // Inside IssueSwap n the counter is n + 1: its swap submission is tick n, a non-swap one tick n + 1.
+    // NOT: is_swap ignored (true, 5 -> 5).
+    CHECK(g::SubmissionTick(true, 5) == 4);
+    CHECK(g::SubmissionTick(false, 5) == 5);
+  }
+  {
+    CASE("b3d.flush_bound");
+    // kGpuHold = 3. NOT: no clamp (0 and 2 wrap to ~UINT32_MAX); swap - kGpuHold + 1 (3 -> 1, 4 -> 2); gpu_time
+    // ignored (7, false -> 4).
+    CHECK(g::FlushBound(0, true) == 0);
+    CHECK(g::FlushBound(2, true) == 0);
+    CHECK(g::FlushBound(3, true) == 0);
+    CHECK(g::FlushBound(4, true) == 1);
+    CHECK(g::FlushBound(7, false) == 7);
+  }
+  {
+    CASE("b3d.to_stamp");
+    const uint64_t G = uint64_t(1) << 60;
+    // At the calibration: cpu_cal. NOT: the absolute gpu converted.
+    CHECK(TimedStamp(1000, 1000, 5000, 1000000000, 10000000) == 5000);
+    // One second later: + qpc_freq. NOT: the ratio inverted.
+    CHECK(TimedStamp(1000 + 1000000000, 1000, 5000, 1000000000, 10000000) == 5000 + 10000000);
+    // One second before: - qpc_freq. NOT: an unsigned subtraction (d = 2^64 - 1e9).
+    CHECK(TimedStamp(10000000000ull - 1000000000ull, 10000000000ull, 5000, 1000000000, 10000000) == 5000 - 10000000);
+    // gpu_cal = 2^60, one hour either side at 1e9 / 1e7: +- 3.6e10. NOT: the plain signed delta product
+    // (3.6e12 * 1e7 = 3.6e19 > INT64_MAX).
+    CHECK(TimedStamp(G + 3600000000000ull, G, 5000, 1000000000, 10000000) == 5000 + 36000000000ll);
+    CHECK(TimedStamp(G - 3600000000000ull, G, 5000, 1000000000, 10000000) == 5000 - 36000000000ll);
+    // gpu_cal = 2^60, one second later (M4's case). NOT: a product of the absolute values that loses the delta. The
+    // wrapping absolute product passes here (its two wrapped terms still differ by exactly 1e16, a multiple of 1e9:
+    // b3d_mutants.py model); the hour cases and the non-integer cases below catch it.
+    CHECK(TimedStamp(G + 1000000000ull, G, 5000, 1000000000, 10000000) == 5000 + 10000000);
+    // The range's edge: gpu_freq 1e10, qpc_freq 1e8, d = 3600 s + (1e10 - 1) ticks: q = 3600 -> 3.6e11, r =
+    // 9,999,999,999 -> r * 1e8 = 999,999,999,900,000,000 (< 9.22e18) / 1e10 = 99,999,999.99 -> 99,999,999.
+    // Expected 360,099,999,999. NOT: the plain product (3.6e13 * 1e8 overflows).
+    CHECK(TimedStamp(G + 36000000000000ull + 9999999999ull, G, 0, 10000000000ull, 100000000) == 360099999999ll);
+    // Non-integer ratio gpu_freq 24,000,000, qpc_freq 10,000,000 (5/12), gpu_cal 1e6, cpu_cal 0:
+    // d = 132,000,000 (5.5 s): q = 5 -> 5e7, r = 12e6 -> 12e6 * 1e7 / 24e6 = 5e6 exactly -> 55,000,000.
+    // d = 7: q = 0, r = 7 -> 7e7 / 24e6 = 2.917 -> 2 (truncated). d = -7: -2.917 -> -2 (toward zero).
+    // d = 24e6 + 7: 1e7 + 2. NOT: the integer ratio qpc_freq / gpu_freq (= 0); rounding to nearest (3, -3); the
+    // absolute product's per-term truncation (gives 3, -3 and 1e7 + 3 here).
+    CHECK(TimedStamp(1000000 + 132000000, 1000000, 0, 24000000, 10000000) == 55000000);
+    CHECK(TimedStamp(1000000 + 7, 1000000, 0, 24000000, 10000000) == 2);
+    CHECK(TimedStamp(1000000 - 7, 1000000, 0, 24000000, 10000000) == -2);
+    CHECK(TimedStamp(1000000 + 24000000 + 7, 1000000, 0, 24000000, 10000000) == 10000002);
+  }
+  {
+    CASE("b3d.cell_rule");
+    // NOT: filled with no item; untimed ignored; pending ignored.
+    CHECK(!g::CellHave(0, 0, 0));
+    CHECK(g::CellHave(2, 0, 0));
+    CHECK(!g::CellHave(2, 1, 0));
+    CHECK(!g::CellHave(2, 0, 1));
+  }
+  {
+    CASE("b3d.pair_index");
+    // Real pairs by submission % 256; unit pairs after them, (tick % 8) * 2 + part. NOT: unit pairs inside the real
+    // ring; ticks not taken modulo 8.
+    CHECK(g::RealPair(7) == 7);
+    CHECK(g::RealPair(7 + g::kRealPairs) == 7);
+    CHECK(g::UnitPair(9, UnitPart::kPass) == 259);
+    CHECK(g::UnitPair(1, UnitPart::kStartSave) == 258);
+  }
+  // Readers for the ledger: pair i reads begin 1000 + 100 i, end begin + 7 (a span of 7 per pair).
+  int reads = 0;
+  auto rd = [&reads](uint32_t i, uint64_t& b, uint64_t& e) {
+    ++reads;
+    b = 1000 + 100 * uint64_t(i);
+    e = b + 7;
+  };
+  const Calibration cal{1000, 50000, 1000, 1000};  // ToStamp(x) = 50000 + (x - 1000)
+  {
+    CASE("b3d.ledger_disarm");
+    // (a) A stand-down after the begin stamp: the armed pair is never read, disarm frees it (counted), re-arm gets
+    // the same pair; after the Signal it is read once its value is passed. NOT: disarm leaving the slot armed; a
+    // harvest that reads armed pairs.
+    reads = 0;
+    Ledger L;
+    const uint32_t p = L.ArmUnit(UnitPart::kPass, 5);
+    CHECK(p == g::UnitPair(5, UnitPart::kPass));
+    CHECK(L.PairState(p) == Ledger::kArmed);
+    L.Harvest(100, 100, rd, cal);
+    CHECK(reads == 0);
+    L.DisarmUnit(UnitPart::kPass);
+    CHECK(L.PairState(p) == Ledger::kFree);
+    CHECK(L.totals().unit_unexecuted == 1);
+    L.Harvest(100, 100, rd, cal);
+    CHECK(reads == 0);
+    CHECK(L.ArmUnit(UnitPart::kPass, 5) == p);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.Harvest(100, 2, rd, cal);
+    CHECK(reads == 0);
+    L.Harvest(100, 3, rd, cal);
+    CHECK(reads == 1);
+    const Cells c = L.Take(5);
+    CHECK(c.have_pass && c.pass_ticks == 7);
+    CHECK(!c.have_real);
+    CHECK(L.totals().pass_ticks == 7 && L.totals().start_ticks == 0);
+    L.DisarmUnit(UnitPart::kStartSave);  // nothing armed: no count
+    CHECK(L.totals().unit_unexecuted == 1);
+  }
+  {
+    CASE("b3d.ledger_late");
+    // (b) Two submissions of tick 5 before row 5 is taken; tick 4's pair harvested after row 4 was taken: counted
+    // late, no accumulator re-opened. NOT: Take keeping the accumulator; a pending pair ignored at Take.
+    reads = 0;
+    Ledger L;
+    L.BeginReal(10, 4, true);  // fix round 2 (N1): tick 4 swap-seen, so c4 is empty only because 10 is pending
+    L.BeginReal(11, 5, false);
+    L.BeginReal(12, 5, true);  // fix round 1 (I1): tick 5's swap submission, so its cell can fill
+    const Cells c4 = L.Take(4);
+    CHECK(!c4.have_real);
+    L.Harvest(12, 0, rd, cal);
+    CHECK(L.totals().late == 1);
+    CHECK(!L.Holds(4));
+    const Cells c5 = L.Take(5);
+    CHECK(c5.have_real && c5.real_ticks == 14);
+    CHECK(L.totals().real_lists_max == 2);
+    // A submission of a written tick (never expected): no pair, late, still no accumulator.
+    CHECK(L.BeginReal(13, 4, false) == g::kNoPair);
+    CHECK(L.totals().late == 2);
+    CHECK(!L.Holds(4));
+  }
+  {
+    CASE("b3d.ledger_busy");
+    // (c) Submission 7 + 256 finds pair 7 busy: untimed (its tick's cell empty); submission 7 still harvested to
+    // tick 2. NOT: a busy slot overwritten.
+    reads = 0;
+    Ledger L;
+    CHECK(L.BeginReal(7, 2, true) == 7);  // fix round 1 (I1): a swap submission, so tick 2's cell can fill
+    CHECK(L.BeginReal(7 + g::kRealPairs, 3, false) == g::kNoPair);
+    CHECK(L.totals().real_untimed == 1);
+    // Fix round 2 (N1): tick 3's swap submission, stamped, so Take(3) is empty only through its untimed count.
+    // NOT (with ledger_late's c4): the busy path not counting the tick's untimed; Take ignoring real pending.
+    L.BeginReal(8, 3, true);
+    L.Harvest(8, 0, rd, cal);
+    const Cells c2 = L.Take(2);
+    CHECK(c2.have_real && c2.real_ticks == 7);
+    CHECK(!L.Take(3).have_real);
+    // A pair read with end < begin is untimed (the spike's rule, mx 3135-3139).
+    Ledger L2;
+    L2.BeginReal(1, 0, true);  // a swap submission: only the end < begin rule empties the cell
+    L2.Harvest(1, 0, [](uint32_t, uint64_t& b, uint64_t& e) { b = 50; e = 40; }, cal);
+    CHECK(!L2.Take(0).have_real);
+    CHECK(L2.totals().real_untimed == 1);
+  }
+  {
+    CASE("b3d.ledger_refresh");
+    // (d) The refresh's submission is the last real one, a swap submission of tick n. NOT: a non-swap or other-tick
+    // submission marked.
+    reads = 0;
+    Ledger L;
+    L.ClearLast();
+    L.BeginReal(20, 6, false);
+    CHECK(!L.MarkRefresh(6));
+    CHECK(L.totals().no_refresh_stamp == 1);
+    L.BeginReal(21, g::SubmissionTick(true, 8), true);  // tick 7
+    CHECK(!L.MarkRefresh(6));
+    CHECK(L.totals().no_refresh_stamp == 2);
+    L.BeginReal(22, 6, true);
+    CHECK(L.MarkRefresh(6));
+    L.SetVblank(6, 50000);
+    L.Harvest(22, 0, rd, cal);
+    const Cells c = L.Take(6);
+    // Pair 22: begin 3200, end 3207; ToStamp(3207) = 50000 + 2207; minus V 50000 = 2207.
+    CHECK(c.have_done && c.done_qpc == 2207);
+    CHECK(c.have_real && c.real_ticks == 14);  // submissions 20 and 22
+    // V = 0: empty.
+    Ledger L2;
+    L2.BeginReal(5, 1, true);
+    CHECK(L2.MarkRefresh(1));
+    L2.SetVblank(1, 0);
+    L2.Harvest(5, 0, rd, cal);
+    CHECK(!L2.Take(1).have_done);
+    // ClearLast (OnSwapEntry) forgets the last submission.
+    Ledger L3;
+    L3.BeginReal(5, 1, true);
+    L3.ClearLast();
+    CHECK(!L3.MarkRefresh(1));
+  }
+  {
+    CASE("b3d_f1.swap_seen");
+    // Fix round 1 (I1): real_gpu_ms needs tick n's own swap submission stamped. Pairs 30, 31, 32 read 7 each.
+    // NOT: the round-0 rule (non-swap submissions alone fill 14); the flag set by any submission; a swap submission
+    // of another tick marking this one.
+    reads = 0;
+    Ledger L;
+    L.BeginReal(30, 9, false);
+    L.BeginReal(31, 9, false);
+    L.Harvest(31, 0, rd, cal);
+    CHECK(!L.Take(9).have_real);
+    Ledger L2;
+    L2.BeginReal(30, 9, false);
+    L2.BeginReal(31, 9, false);
+    L2.BeginReal(32, 9, true);
+    L2.Harvest(32, 0, rd, cal);
+    const Cells c = L2.Take(9);
+    CHECK(c.have_real && c.real_ticks == 21);
+    Ledger L3;
+    L3.BeginReal(30, 9, false);
+    L3.BeginReal(31, 10, true);
+    L3.Harvest(31, 0, rd, cal);
+    CHECK(!L3.Take(9).have_real);
+    CHECK(L3.Take(10).have_real);
+  }
+  {
+    CASE("b3d_f1.pending_at_finish");
+    // Fix round 1 (M1): submitted pairs not yet harvested are counted; an armed pair is not. Real 40 and 41 (fence
+    // at 40), the pass of tick 3 submitted with 5 (unit fence at 4), the start save of tick 4 armed only.
+    // NOT: armed pairs counted (3, then 1).
+    Ledger L;
+    L.BeginReal(40, 3, true);
+    L.BeginReal(41, 3, false);
+    L.ArmUnit(UnitPart::kPass, 3);
+    L.SubmitUnit(UnitPart::kPass, 5);
+    L.ArmUnit(UnitPart::kStartSave, 4);
+    L.Harvest(40, 4, rd, cal);
+    CHECK(L.PendingCount() == 2);
+    L.Harvest(41, 5, rd, cal);
+    CHECK(L.PendingCount() == 0);
+  }
+  // Fix round 1 of Task 4 Step 10 (review B I1, ledger V70): pass_end_ms. Row n's cell = ToStamp(end stamp of swap n's
+  // pass pair) minus the reference SetPassRef gave tick n (done_ref, the real refresh's StampNow); empty when the pass
+  // pair is missing, untimed or pending at Take, or the reference is 0. The start save's pair never counts. Expected
+  // values from that rule and the readers' stated stamps, never from running the code. With cal, ToStamp(x) = 50000 +
+  // (x - 1000); the pass pair of tick 5 is 267 (rd: begin 27700, end 27707 -> 76707), its start save pair 266 (end
+  // 27607 -> 76607); tick 6's pass pair is 269 (end 27907 -> 76907).
+  {
+    CASE("fr1.pass_end_present");
+    // The pass's end, converted, minus the reference: 76707 - 51000 = 25707. NOT: no cell; the raw GPU end minus the
+    // reference (27707 - 51000); the pass's span (7).
+    Ledger L;
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 51000);
+    L.Harvest(0, 3, rd, cal);
+    const Cells c = L.Take(5);
+    CHECK(c.have_pass_end && c.pass_end_qpc == 25707);
+  }
+  {
+    CASE("fr1.pass_end_start_save_only");
+    // The start save alone was submitted and harvested (pass_gpu_ms fills from it): no pass_end cell. NOT: any unit
+    // part's end taken as the pass's.
+    Ledger L;
+    L.ArmUnit(UnitPart::kStartSave, 5);
+    L.SubmitUnit(UnitPart::kStartSave, 3);
+    L.SetPassRef(5, 51000);
+    L.Harvest(0, 3, rd, cal);
+    const Cells c = L.Take(5);
+    CHECK(c.have_pass && c.pass_ticks == 7);  // precondition: the start save was harvested into tick 5
+    CHECK(!c.have_pass_end);
+  }
+  {
+    CASE("fr1.pass_end_untimed");
+    // The pass pair read end < begin (untimed): no cell. NOT: the end stamp taken before the untimed test.
+    Ledger L;
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 51000);
+    L.Harvest(0, 3, [](uint32_t, uint64_t& b, uint64_t& e) { b = 5000; e = 4000; }, cal);
+    CHECK(L.totals().unit_untimed == 1);  // precondition: the pair was read and found untimed
+    CHECK(!L.Take(5).have_pass_end);
+  }
+  {
+    CASE("fr1.pass_end_pending");
+    // The pass pair is still pending at Take (its value 3 not reached): no cell. NOT: a cell from a stale field.
+    Ledger L;
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 51000);
+    L.Harvest(0, 2, rd, cal);
+    CHECK(L.PendingCount() == 1);  // precondition: the pass pair is unread
+    CHECK(!L.Take(5).have_pass_end);
+  }
+  {
+    CASE("fr1.pass_end_ref0");
+    // Reference 0 (swap n had no refresh stamp): no cell, though the end was harvested. NOT: a cell of end - 0.
+    Ledger L;
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 0);
+    L.Harvest(0, 3, rd, cal);
+    const Cells c = L.Take(5);
+    CHECK(c.have_pass && c.pass_ticks == 7);  // precondition: the pass was harvested
+    CHECK(!c.have_pass_end);
+  }
+  {
+    CASE("fr1.pass_end_negative");
+    // A reference later than the converted end: the negative value as computed (76707 - 80000 = -3293). NOT: a
+    // clamp to 0; an empty cell; an unsigned difference.
+    Ledger L;
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 80000);
+    L.Harvest(0, 3, rd, cal);
+    const Cells c = L.Take(5);
+    CHECK(c.have_pass_end && c.pass_end_qpc == -3293);
+  }
+  {
+    CASE("fr1.pass_end_largest");
+    // (i) Both parts of tick 5 harvested in one call, the start save's end (900 -> 49900) later than the pass's (500 ->
+    // 49500); reference 40000: 9500. NOT: the largest unit end of the tick (9900).
+    Ledger L;
+    L.ArmUnit(UnitPart::kStartSave, 5);
+    L.SubmitUnit(UnitPart::kStartSave, 3);
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 40000);
+    const uint32_t ps = g::UnitPair(5, UnitPart::kStartSave);
+    L.Harvest(0, 3, [ps](uint32_t i, uint64_t& b, uint64_t& e) { b = 100; e = i == ps ? 900 : 500; }, cal);
+    const Cells c = L.Take(5);
+    CHECK(c.have_pass_end && c.pass_end_qpc == 9500);
+  }
+  {
+    CASE("fr1.pass_end_last_harvested");
+    // (ii) The pass (value 3) is harvested in one call, the start save (value 4, still pending then) in a later one;
+    // rd's stamps: pass 76707, start save 76607; reference 51000: 25707. NOT: the last harvested unit end (25607).
+    Ledger L;
+    L.ArmUnit(UnitPart::kStartSave, 5);
+    L.SubmitUnit(UnitPart::kStartSave, 4);
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 51000);
+    L.Harvest(0, 3, rd, cal);
+    L.Harvest(0, 4, rd, cal);
+    const Cells c = L.Take(5);
+    CHECK(c.have_pass_end && c.pass_end_qpc == 25707);
+  }
+  {
+    CASE("fr1.pass_end_per_tick_ref");
+    // Ticks 5 and 6, each with a pass and its own reference (51000, 52000), both set before either row is taken:
+    // 76707 - 51000 = 25707 and 76907 - 52000 = 24907. NOT: one ledger-wide reference (tick 5 would read 24707).
+    Ledger L;
+    L.ArmUnit(UnitPart::kPass, 5);
+    L.SubmitUnit(UnitPart::kPass, 3);
+    L.SetPassRef(5, 51000);
+    L.ArmUnit(UnitPart::kPass, 6);
+    L.SubmitUnit(UnitPart::kPass, 4);
+    L.SetPassRef(6, 52000);
+    L.Harvest(0, 4, rd, cal);
+    const Cells c5 = L.Take(5);
+    const Cells c6 = L.Take(6);
+    CHECK(c5.have_pass_end && c5.pass_end_qpc == 25707);
+    CHECK(c6.have_pass_end && c6.pass_end_qpc == 24907);
+  }
+}
+
+}  // namespace
+
+int main() {
+#ifdef _WIN32
+  SetErrorMode(0x0001u | 0x0002u);  // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+#endif
+  const char* pl = std::getenv("UNLOCKED_TEST_PASS_LINES");
+  g_pass_lines = pl != nullptr && pl[0] == '1';
+  std::printf("unlocked_host_test start: %s\n", __FILE__);
+  std::fflush(stdout);
+  TestChooseRate();
+  TestStandDownName();
+  TestRegsDistance();
+  TestPredictBits();
+  TestSelectCamera();
+  TestCameraStep();
+  TestIsCut();
+  TestDrawStep();
+  TestDampFor();
+  TestPairing();
+  TestPacing();
+  TestLateWindow();
+  TestSceneGate();
+  TestReclaimCap();
+  TestHoldMachine();
+  TestPassRules();
+  TestScaledClass();
+  TestConstCopies();
+  TestGpuTime();
+  (void)FromBits;
+  if (g_failures != 0) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}

@@ -18,6 +18,7 @@ set(REXGRAPHICS_CORE_SOURCES
 set(REXGRAPHICS_SYSTEM_SOURCES
     graphics_system.cpp
     command_processor.cpp
+    unlocked_scene.cpp
     trace_writer.cpp
     pipeline/texture/extent.cpp
     pipeline/texture/util.cpp
@@ -88,6 +89,7 @@ if(REXGLUE_USE_D3D12)
         d3d12/texture_cache.cpp
         d3d12/deferred_command_list.cpp
         d3d12/pipeline_cache.cpp
+        d3d12/unlocked_frames.cpp
     )
 endif()
 

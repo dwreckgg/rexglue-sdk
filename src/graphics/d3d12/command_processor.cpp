@@ -36,6 +36,8 @@
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
+#include "unlocked_frames.h"  // unlocked
+
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
@@ -888,6 +890,7 @@ std::string D3D12CommandProcessor::GetWindowTitleText() const {
 }
 
 bool D3D12CommandProcessor::SetupContext() {
+  unlocked::Start();  // unlocked: the latch and the `unlocked: rate=` line, always
   if (!CommandProcessor::SetupContext()) {
     REXGPU_ERROR("Failed to initialize base command processor context");
     return false;
@@ -1663,6 +1666,7 @@ bool D3D12CommandProcessor::SetupContext() {
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  unlocked::AtExit(*this);  // unlocked: the dev unit's drain and files, then the exit line, always
   // Submit snapshot: the teardown stats line (on the GPU thread, which StatsLine requires), then the learned state
   // goes (the shared memory is destroyed below, so there is no page to invalidate; a later SetupContext starts with
   // every page invalid and an empty list).
@@ -1947,6 +1951,7 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
   pace_stats::Mark(pace_stats::kSwap);
+  if (unlocked::Enabled() || unlocked::Instrumented()) unlocked::OnSwapEntry(*this);  // unlocked
   ++gpu_timing_frames_;  // TEMP DIAGNOSTIC (d3d12_gpu_timing)
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
@@ -1981,6 +1986,7 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
     return false;
   }
+  if (unlocked::Enabled()) unlocked::MarkSwapTail(deferred_command_list_);  // unlocked: after the frontbuffer load
   D3D12_RESOURCE_DESC swap_texture_desc = swap_texture_resource->GetDesc();
   // The swap gamma / FXAA pass samples source texels by pixel index, but swap
   // textures may be allocation-padded. Prefer the active frontbuffer region
@@ -2194,6 +2200,7 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         PushTransitionBarrier(gamma_ramp_buffer_.Get(), gamma_ramp_buffer_state_,
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         gamma_ramp_buffer_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (unlocked::Enabled()) unlocked::NoteSwapInputs({swap_texture_resource, swap_texture_srv_desc, guest_output_width, guest_output_height, use_fxaa, swap_post_effect == SwapPostEffect::kFxaaExtreme, use_pwl_gamma_ramp, gamma_ramp_buffer_.Get(), fxaa_source_texture_.Get(), guest_output_resource});  // unlocked
 
         deferred_command_list_.D3DSetComputeRootSignature(apply_gamma_root_signature_.Get());
         ApplyGammaConstants apply_gamma_constants;
@@ -2301,13 +2308,16 @@ bool D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         // presenter so it can submit its own commands for displaying it to the
         // queue.
         SubmitBarriers();
+        if (unlocked::Enabled()) unlocked::NoteCacheClear(cache_clear_requested_);  // unlocked
         EndSubmission(true);
         return true;
       });
+  if (unlocked::Enabled() || unlocked::Instrumented()) unlocked::AfterRefresh(*this, presenter, refreshed);  // unlocked
 
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
   EndSubmission(true);
+  if (unlocked::Enabled()) unlocked::MakePredicted({this, presenter, refreshed}, unlocked::PredictT());  // unlocked
   return refreshed;
 }
 
@@ -2563,6 +2573,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     return false;
   }
   // Must not call anything that can change the descriptor heap from now on!
+  if (unlocked::Enabled() || unlocked::Instrumented()) {  // unlocked
+    unlocked::OnDraw(*this, vertex_shader, pixel_shader, primitive_type, index_count);  // unlocked
+  }  // unlocked
 
   // Ensure vertex buffers are resident.
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
@@ -2632,6 +2645,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   if (memexport_used_pixel) {
     draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
   }
+  if (unlocked::Enabled()) unlocked::NoteMemexportRanges(memexport_ranges_);  // unlocked
   for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
     if (!shared_memory_->RequestRange(memexport_range.base_address_dwords << 2,
                                       memexport_range.size_bytes)) {
@@ -2917,6 +2931,7 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
       if (readback.mapped_data[index]) {
         readback.buffers[index]->Unmap(0, nullptr);
       }
+      if (unlocked::Enabled()) unlocked::NoteReadbackReleased(readback.buffers[index]);  // unlocked
       readback.buffers[index]->Release();
     }
 
@@ -3047,6 +3062,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
         rb.buffers[write_index]->Unmap(0, nullptr);
         rb.mapped_data[write_index] = nullptr;
       }
+      if (unlocked::Enabled()) unlocked::NoteReadbackReleased(rb.buffers[write_index]);  // unlocked
       rb.buffers[write_index]->Release();
     }
     rb.buffers[write_index] = buffer;
@@ -3265,10 +3281,12 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
   if (submission_completed_ < await_submission) {
     REXGPU_ERROR("Failed to await a submission completion Direct3D 12 fence");
   }
-  if (submission_completed_ <= submission_completed_before) {
+  if (submission_completed_ <= submission_completed_before &&
+      !(unlocked::Enabled() && unlocked::ForceRelease())) {  // unlocked: the one release after a hold ends
     // Not updated - no need to reclaim or download things.
     return;
   }
+  if (unlocked::Enabled() && unlocked::HoldReclaim()) return;  // unlocked: the reclaim hold (R2)
 
   // Reclaim command allocators.
   while (command_allocator_submitted_first_) {
@@ -3395,6 +3413,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     return false;
   }
 
+  if (unlocked::Enabled()) unlocked::OnBeginSubmission(*this);  // unlocked
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame.
@@ -3477,10 +3496,13 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 
     // Reclaim pool pages - no need to do this every small submission since some
     // may be reused.
-    constant_buffer_pool_->Reclaim(frame_completed_);
+    constant_buffer_pool_->Reclaim(unlocked::Enabled() ? unlocked::ReclaimFrame(frame_completed_)  // unlocked
+                                                       : frame_completed_);                        // unlocked
     if (!bindless_resources_used_) {
-      view_bindful_heap_pool_->Reclaim(frame_completed_);
-      sampler_bindful_heap_pool_->Reclaim(frame_completed_);
+      view_bindful_heap_pool_->Reclaim(unlocked::Enabled() ? unlocked::ReclaimFrame(frame_completed_)  // unlocked
+                                                           : frame_completed_);                        // unlocked
+      sampler_bindful_heap_pool_->Reclaim(unlocked::Enabled() ? unlocked::ReclaimFrame(frame_completed_)  // unlocked
+                                                              : frame_completed_);                        // unlocked
     }
     EvictOldReadbackBuffers(readback_buffers_);
     EvictOldReadbackBuffers(memexport_readback_buffers_);
@@ -3493,7 +3515,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
       }
     }
 
-    primitive_processor_->BeginFrame();
+    if (!unlocked::Enabled() || !unlocked::SkipFrameReclaim(frame_completed_)) {  // unlocked: ruling M6
+      primitive_processor_->BeginFrame();
+    }  // unlocked
 
     texture_cache_->BeginFrame();
   }
@@ -3544,6 +3568,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     // destroyed between frames.
     SubmitBarriers();
     GpuTimingEndSubmission();  // TEMP DIAGNOSTIC
+    if (unlocked::Enabled() || unlocked::Instrumented()) {  // unlocked
+      unlocked::OnEndSubmission(deferred_command_list_, is_swap);  // unlocked
+    }  // unlocked
 
     ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
 
@@ -3556,7 +3583,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         command_allocator_writable_first_->command_allocator;
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
+    if (unlocked::GpuTime()) unlocked::BeforeRealExecute(*this, command_list_, is_swap);  // unlocked
     deferred_command_list_.Execute(command_list_, command_list_1_);
+    if (unlocked::GpuTime()) unlocked::AfterRealExecute(*this, command_list_);  // unlocked
     command_list_->Close();
     ID3D12CommandList* execute_command_lists[] = {command_list_};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
@@ -4350,13 +4379,16 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     // still be provided, so if the first draw in the frame with the current
     // root signature doesn't have float constants at all, still allocate an
     // empty buffer.
+    ID3D12Resource* uf_cb_resource = nullptr;  // unlocked: ruling Q2, Request's out-parameters
+    size_t uf_cb_offset = 0;                   // unlocked
     uint8_t* float_constants = constant_buffer_pool_->Request(
         frame_current_, sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1)),
-        D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, nullptr, nullptr,
+        D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, &uf_cb_resource, &uf_cb_offset,  // unlocked
         &cbuffer_binding_float_vertex_.address);
     if (float_constants == nullptr) {
       return false;
     }
+    if (unlocked::Enabled()) unlocked::NoteVertexConstants(uf_cb_resource, uf_cb_offset, sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1)));  // unlocked
     for (uint32_t i = 0; i < 4; ++i) {
       uint64_t float_constant_map_entry = float_constant_map_vertex.float_bitmap[i];
       uint32_t float_constant_index;
@@ -4544,6 +4576,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
           if (!sampler_bindless_heaps_overflowed_.empty() &&
               sampler_bindless_heaps_overflowed_.front().second <= submission_completed_) {
             sampler_heap_new = sampler_bindless_heaps_overflowed_.front().first;
+            if (unlocked::Enabled()) unlocked::NoteSamplerHeapReuse();  // unlocked: ruling Q6
             sampler_bindless_heaps_overflowed_.pop_front();
           } else {
             D3D12_DESCRIPTOR_HEAP_DESC sampler_heap_new_desc;
@@ -5008,6 +5041,7 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
         if (readback.mapped_data[i]) {
           readback.buffers[i]->Unmap(0, nullptr);
         }
+        if (unlocked::Enabled()) unlocked::NoteReadbackReleased(readback.buffers[i]);  // unlocked
         readback.buffers[i]->Release();
       }
       readback.buffers[i] = nullptr;
@@ -5038,6 +5072,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
       return nullptr;
     }
     if (readback_buffer_ != nullptr) {
+      if (unlocked::Enabled()) unlocked::NoteReadbackReleased(readback_buffer_);  // unlocked
       readback_buffer_->Release();
     }
     readback_buffer_ = buffer;

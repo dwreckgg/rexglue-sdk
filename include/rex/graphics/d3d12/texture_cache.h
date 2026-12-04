@@ -32,7 +32,13 @@ namespace rex::graphics::d3d12 {
 
 class D3D12CommandProcessor;
 
+namespace unlocked {  // unlocked
+struct TcAccess;      // unlocked: src/graphics/d3d12/unlocked_frames.cpp reads the scaled resolve buffers through it
+}  // namespace unlocked  // unlocked
+
 class D3D12TextureCache final : public TextureCache {
+  friend struct unlocked::TcAccess;  // unlocked: the scaled resolve buffers, their states and heaps (Task 5b)
+
  public:
   // Keys that can be stored for checking validity whether descriptors for host
   // shader bindings are up to date.
@@ -328,6 +334,7 @@ class D3D12TextureCache final : public TextureCache {
                                         D3D12_RESOURCE_STATES resource_state)
         : resource_(resource), resource_state_(resource_state) {}
     ID3D12Resource* resource() const { return resource_.Get(); }
+    D3D12_RESOURCE_STATES unlocked_resource_state() const { return resource_state_; }  // unlocked: Task 5b saves
     D3D12_RESOURCE_STATES SetResourceState(D3D12_RESOURCE_STATES new_state) {
       D3D12_RESOURCE_STATES old_state = resource_state_;
       if (old_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {

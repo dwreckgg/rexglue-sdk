@@ -44,7 +44,13 @@
 
 namespace rex::graphics::d3d12 {
 
+namespace unlocked {  // unlocked
+struct CpAccess;      // unlocked: src/graphics/d3d12/unlocked_frames.cpp reads the processor's state through it
+}  // namespace unlocked  // unlocked
+
 class D3D12CommandProcessor : public CommandProcessor {
+  friend struct unlocked::CpAccess;  // unlocked
+
  public:
   explicit D3D12CommandProcessor(D3D12GraphicsSystem* graphics_system,
                                  system::KernelState* kernel_state);
