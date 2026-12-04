@@ -6,19 +6,35 @@
 
 namespace rex::graphics::unlocked {
 
-enum class Rate : uint8_t { k60, k120 };
+enum class Rate : uint8_t { k60, k120, k240, kUnlocked };
 
-// offered false: the value is not a Stage 1 value (the renderer then runs at 60).
+// offered false: the value is not a recognized unlocked frame rate option (the renderer then runs at 60).
 struct RateChoice {
   Rate rate;
   bool offered;
 };
 
-// 120 -> {k120, true}; 60 -> {k60, true}; anything else -> {k60, false}.
+// 60 -> {k60, true}; 120 -> {k120, true}; 240 -> {k240, true}; 0 -> {kUnlocked, true}; anything else -> {k60, false}.
 inline RateChoice ChooseRate(int32_t cvar_value) {
-  if (cvar_value == 120) return {Rate::k120, true};
   if (cvar_value == 60) return {Rate::k60, true};
+  if (cvar_value == 120) return {Rate::k120, true};
+  if (cvar_value == 240) return {Rate::k240, true};
+  if (cvar_value == 0) return {Rate::kUnlocked, true};
   return {Rate::k60, false};
+}
+
+// Target extra predicted passes per 60 Hz simulation tick (clamped at runtime by the adaptive budget guard).
+constexpr uint32_t TargetExtraPasses(Rate rate) {
+  switch (rate) {
+    case Rate::k60:
+      return 0;
+    case Rate::k120:
+      return 1;
+    case Rate::k240:
+    case Rate::kUnlocked:
+      return 3;
+  }
+  return 0;
 }
 
 // Why a predicted picture is not shown (the csv's action column names these by StandDownName).

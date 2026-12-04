@@ -17,11 +17,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
-#include <map>
 #include <span>
-#include <tuple>
 #include <vector>
 
 namespace rex::graphics::unlocked {
@@ -67,54 +66,83 @@ inline double RegsDistance(const DrawConsts& a, const DrawConsts& b) {
   return sum;
 }
 
-namespace pairing_detail {
-
-using KeyTuple = std::tuple<uint64_t, uint64_t, uint32_t, uint32_t>;
-
-inline KeyTuple KeyOf(const DrawKey& k) { return KeyTuple{k.vs, k.ps, k.primitive, k.index_count}; }
-
-// Record indices per key, in draw order.
-inline std::map<KeyTuple, std::vector<uint32_t>> GroupByKey(std::span<const DrawConsts> tick) {
-  std::map<KeyTuple, std::vector<uint32_t>> groups;
-  for (uint32_t i = 0; i < uint32_t(tick.size()); ++i) groups[KeyOf(tick[i].key)].push_back(i);
-  return groups;
-}
-
-// Re-pairs one key group of equal counts (ia: cur indices, ib: prev indices, occurrence x <-> x already written
-// to partner_out). Slot y of the group is prev record ib[y]; record x's occurrence slot is x.
-inline void RepairGroup(std::span<const DrawConsts> cur, std::span<const DrawConsts> prev,
-                        const std::vector<uint32_t>& ia, const std::vector<uint32_t>& ib,
-                        std::vector<uint32_t>& partner_out) {
-  const uint32_t n = uint32_t(ia.size());
-  std::vector<uint8_t> elig(n, 0);
-  for (uint32_t x = 0; x < n; ++x) elig[x] = cur[ia[x]].used != 0;
-  // rd[x * n + y]: the distance of candidate (x, y), or -1 when (x, y) is not a candidate.
-  std::vector<double> rd(size_t(n) * n, -1.0);
+// Reusable scratch for zero-allocation per-tick pairing.
+struct PairScratch {
+  struct Entry {
+    DrawKey key;
+    uint32_t index;
+  };
   struct Candidate {
     double dist;
     uint32_t own, x, y;
   };
+  std::vector<Entry> cur_sorted;
+  std::vector<Entry> prev_sorted;
   std::vector<Candidate> cands;
+};
+
+namespace pairing_detail {
+
+inline bool KeyEqual(const DrawKey& a, const DrawKey& b) {
+  return a.vs == b.vs && a.ps == b.ps && a.primitive == b.primitive && a.index_count == b.index_count;
+}
+
+inline bool KeyLess(const DrawKey& a, const DrawKey& b) {
+  if (a.vs != b.vs) return a.vs < b.vs;
+  if (a.ps != b.ps) return a.ps < b.ps;
+  if (a.primitive != b.primitive) return a.primitive < b.primitive;
+  return a.index_count < b.index_count;
+}
+
+inline bool EntryLess(const PairScratch::Entry& a, const PairScratch::Entry& b) {
+  if (a.key.vs != b.key.vs) return a.key.vs < b.key.vs;
+  if (a.key.ps != b.key.ps) return a.key.ps < b.key.ps;
+  if (a.key.primitive != b.key.primitive) return a.key.primitive < b.key.primitive;
+  if (a.key.index_count != b.key.index_count) return a.key.index_count < b.key.index_count;
+  return a.index < b.index;
+}
+
+inline void BuildSorted(std::span<const DrawConsts> tick, std::vector<PairScratch::Entry>& out) {
+  out.resize(tick.size());
+  for (uint32_t i = 0; i < uint32_t(tick.size()); ++i) {
+    out[i] = PairScratch::Entry{tick[i].key, i};
+  }
+  std::sort(out.begin(), out.end(), EntryLess);
+}
+
+// Re-pairs one key group of equal counts (2 <= n <= kPairGroupCap) using stack arrays + reusable cands.
+// Occurrence x <-> x is already written to partner_out.
+inline void RepairGroup(std::span<const DrawConsts> cur, std::span<const DrawConsts> prev,
+                        const PairScratch::Entry* ia, const PairScratch::Entry* ib, uint32_t n,
+                        std::vector<PairScratch::Candidate>& cands, std::vector<uint32_t>& partner_out) {
+  std::array<uint8_t, kPairGroupCap> elig{};
+  for (uint32_t x = 0; x < n; ++x) elig[x] = cur[ia[x].index].used != 0 ? 1u : 0u;
+  // rd[x * n + y]: the distance of candidate (x, y), or -1 when (x, y) is not a candidate.
+  std::array<double, kPairGroupCap * kPairGroupCap> rd;
+  const size_t nn = size_t(n) * n;
+  for (size_t i = 0; i < nn; ++i) rd[i] = -1.0;
+  cands.clear();
   for (uint32_t x = 0; x < n; ++x) {
     if (!elig[x]) continue;
-    const DrawConsts& d = cur[ia[x]];
+    const DrawConsts& d = cur[ia[x].index];
     for (uint32_t y = 0; y < n; ++y) {
       if (!elig[y]) continue;  // slot y is held by occurrence y; offered only when that record is eligible
-      const DrawConsts& q = prev[ib[y]];
+      const DrawConsts& q = prev[ib[y].index];
       if (q.used != d.used) continue;
       const double dist = RegsDistance(d, q);
       rd[size_t(x) * n + y] = dist;
-      cands.push_back(Candidate{dist, y == x ? 0u : 1u, x, y});
+      cands.push_back(PairScratch::Candidate{dist, y == x ? 0u : 1u, x, y});
     }
   }
-  std::sort(cands.begin(), cands.end(), [](const Candidate& l, const Candidate& r) {
+  std::sort(cands.begin(), cands.end(), [](const PairScratch::Candidate& l, const PairScratch::Candidate& r) {
     if (l.dist != r.dist) return l.dist < r.dist;
     if (l.own != r.own) return l.own < r.own;
     return l.x != r.x ? l.x < r.x : l.y < r.y;
   });
-  std::vector<uint32_t> to(n, kNoPartner);
-  std::vector<uint8_t> taken(n, 0);
-  for (const Candidate& c : cands) {
+  std::array<uint32_t, kPairGroupCap> to;
+  std::array<uint8_t, kPairGroupCap> taken{};
+  for (uint32_t x = 0; x < n; ++x) to[x] = kNoPartner;
+  for (const PairScratch::Candidate& c : cands) {
     if (to[c.x] != kNoPartner || taken[c.y]) continue;
     to[c.x] = c.y;
     taken[c.y] = 1;
@@ -123,17 +151,18 @@ inline void RepairGroup(std::span<const DrawConsts> cur, std::span<const DrawCon
     if (elig[x] && to[x] == kNoPartner) return;  // an eligible record got no slot: the group keeps occurrence
   }
   // Cycles of the change: from record x, the next member is the record whose occurrence slot is to[x].
-  std::vector<uint8_t> seen(n, 0);
-  std::vector<uint32_t> fin(n);
+  std::array<uint8_t, kPairGroupCap> seen{};
+  std::array<uint32_t, kPairGroupCap> fin;
+  std::array<uint32_t, kPairGroupCap> cycle;
   for (uint32_t x = 0; x < n; ++x) fin[x] = x;
   for (uint32_t x0 = 0; x0 < n; ++x0) {
     if (!elig[x0] || seen[x0] || to[x0] == x0) continue;
     double c_cur = 0.0, c_new = 0.0;
     bool closed = true;
-    std::vector<uint32_t> cycle;
+    uint32_t cycle_len = 0;
     for (uint32_t x = x0; !seen[x];) {
       seen[x] = 1;
-      cycle.push_back(x);
+      cycle[cycle_len++] = x;
       const double dc = rd[size_t(x) * n + x];
       const double dn = rd[size_t(x) * n + to[x]];
       if (dc < 0.0 || dn < 0.0) closed = false;
@@ -147,28 +176,54 @@ inline void RepairGroup(std::span<const DrawConsts> cur, std::span<const DrawCon
       x = next;
     }
     if (!closed || !(c_cur > 0.0) || c_new > kPairMargin * c_cur) continue;
-    for (uint32_t x : cycle) fin[x] = to[x];
+    for (uint32_t k = 0; k < cycle_len; ++k) fin[cycle[k]] = to[cycle[k]];
   }
-  for (uint32_t x = 0; x < n; ++x) partner_out[ia[x]] = ib[fin[x]];
+  for (uint32_t x = 0; x < n; ++x) partner_out[ia[x].index] = ib[fin[x]].index;
 }
 
 }  // namespace pairing_detail
 
 // partner_out is resized to cur.size(); partner_out[i] is an index into prev, or kNoPartner.
+// Reuses `scratch` to avoid heap allocations after warm-up.
+inline void PairByConstants(std::span<const DrawConsts> cur, std::span<const DrawConsts> prev,
+                            std::vector<uint32_t>& partner_out, PairScratch& scratch) {
+  partner_out.assign(cur.size(), kNoPartner);
+  if (cur.empty() || prev.empty()) return;
+  pairing_detail::BuildSorted(cur, scratch.cur_sorted);
+  pairing_detail::BuildSorted(prev, scratch.prev_sorted);
+  const auto& cs = scratch.cur_sorted;
+  const auto& ps = scratch.prev_sorted;
+  size_t ci = 0, pi = 0;
+  while (ci < cs.size() && pi < ps.size()) {
+    const DrawKey& ck = cs[ci].key;
+    size_t ce = ci + 1;
+    while (ce < cs.size() && pairing_detail::KeyEqual(cs[ce].key, ck)) ++ce;
+    // Advance pi until ps[pi].key >= ck.
+    while (pi < ps.size() && pairing_detail::KeyLess(ps[pi].key, ck)) ++pi;
+    if (pi == ps.size() || !pairing_detail::KeyEqual(ps[pi].key, ck)) {
+      ci = ce;
+      continue;
+    }
+    size_t pe = pi + 1;
+    while (pe < ps.size() && pairing_detail::KeyEqual(ps[pe].key, ck)) ++pe;
+    const uint32_t cn = uint32_t(ce - ci);
+    const uint32_t pn = uint32_t(pe - pi);
+    if (cn == pn) {
+      for (uint32_t x = 0; x < cn; ++x) partner_out[cs[ci + x].index] = ps[pi + x].index;
+      if (cn >= 2 && cn <= kPairGroupCap) {
+        pairing_detail::RepairGroup(cur, prev, &cs[ci], &ps[pi], cn, scratch.cands, partner_out);
+      }
+    }
+    ci = ce;
+    pi = pe;
+  }
+}
+
+// Convenience overload (allocates a local scratch; kept for callers and unit tests).
 inline void PairByConstants(std::span<const DrawConsts> cur, std::span<const DrawConsts> prev,
                             std::vector<uint32_t>& partner_out) {
-  partner_out.assign(cur.size(), kNoPartner);
-  const auto groups_cur = pairing_detail::GroupByKey(cur);
-  const auto groups_prev = pairing_detail::GroupByKey(prev);
-  for (const auto& [key, ia] : groups_cur) {
-    const auto it = groups_prev.find(key);
-    // A key absent from prev, or whose record count differs, pairs none of its records.
-    if (it == groups_prev.end() || it->second.size() != ia.size()) continue;
-    const std::vector<uint32_t>& ib = it->second;
-    for (uint32_t x = 0; x < uint32_t(ia.size()); ++x) partner_out[ia[x]] = ib[x];
-    if (ia.size() < 2 || ia.size() > kPairGroupCap) continue;  // one record, or over the cap: occurrence
-    pairing_detail::RepairGroup(cur, prev, ia, ib, partner_out);
-  }
+  PairScratch scratch;
+  PairByConstants(cur, prev, partner_out, scratch);
 }
 
 }  // namespace rex::graphics::unlocked

@@ -4388,17 +4388,24 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     if (float_constants == nullptr) {
       return false;
     }
-    if (unlocked::Enabled()) unlocked::NoteVertexConstants(uf_cb_resource, uf_cb_offset, sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1)));  // unlocked
+    const size_t uf_cb_bytes =
+        sizeof(float) * 4 * std::max(float_constant_count_vertex, uint32_t(1));  // unlocked
+    uint8_t* uf_cb_cpu = unlocked::Enabled()
+                             ? unlocked::BeginVertexConstants(uf_cb_resource, uf_cb_offset, uf_cb_bytes)
+                             : nullptr;  // unlocked
     for (uint32_t i = 0; i < 4; ++i) {
       uint64_t float_constant_map_entry = float_constant_map_vertex.float_bitmap[i];
       uint32_t float_constant_index;
       while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
         float_constant_map_entry &= ~(1ull << float_constant_index);
-        std::memcpy(
-            float_constants,
-            &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)],
-            4 * sizeof(float));
+        const void* src =
+            &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)];
+        std::memcpy(float_constants, src, 4 * sizeof(float));
         float_constants += 4 * sizeof(float);
+        if (uf_cb_cpu) {
+          std::memcpy(uf_cb_cpu, src, 4 * sizeof(float));
+          uf_cb_cpu += 4 * sizeof(float);
+        }
       }
     }
     cbuffer_binding_float_vertex_.up_to_date = true;

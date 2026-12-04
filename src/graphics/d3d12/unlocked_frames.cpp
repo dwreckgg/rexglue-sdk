@@ -22,6 +22,7 @@
 #include <rex/graphics/d3d12/shared_memory.h>
 #include <rex/graphics/d3d12/texture_cache.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/unlocked/budget_guard.h>
 #include <rex/graphics/unlocked/const_copies.h>
 #include <rex/graphics/unlocked/pairing.h>
 #include <rex/graphics/unlocked/pass_rules.h>
@@ -31,12 +32,16 @@
 #include <rex/ui/d3d12/d3d12_presenter.h>
 
 #include "unlocked_dev.h"
+#include "unlocked_depth_copy_shaders.h"
+namespace rex::graphics::d3d12::unlocked::depth_copy_shaders {
+#include "../shaders/bytecode/d3d12_5_1/fullscreen_cw_vs.h"
+}  // namespace rex::graphics::d3d12::unlocked::depth_copy_shaders
 
-// The product switch (plan "Switches"): 60 off, 120 on, any other value off with one log line. Read once, at the
-// unit's first use (the latch); kInitOnly only makes the F4 overlay draw it disabled.
+// The product switch (spec G1): 60 off, 120 / 240 / 0 (unlocked) on, any other value off with one log line.
+// Read once, at the unit's first use (the latch); kInitOnly only makes the F4 overlay draw it disabled.
 REXCVAR_DEFINE_INT32(unlocked_frame_rate, 60, "GPU",
-                     "Unlocked frame rate (Stage 1): 60 = off; 120 = one predicted picture between the game's ticks. "
-                     "Read once at start.")
+                     "Unlocked frame rate: 60 = off; 120 / 240 / 0 (unlocked) = predicted frames between 60 Hz ticks "
+                     "(adaptive budget guard prevents slowing the 60 Hz tick). Read once at start.")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Dev only (decision D10): the damping amount, 0..1, latched the same way.
@@ -60,6 +65,8 @@ inline void CountHook() { neutral::g_hooks.fetch_add(1, std::memory_order_relaxe
 
 struct LatchState {
   int32_t cvar_value = 60;
+  neutral::Rate rate = neutral::Rate::k60;
+  uint32_t target_extra = 0;
   bool offered = true;
   bool enabled = false;
   double damp_value = 1.0;
@@ -75,8 +82,10 @@ const LatchState& Latch() {
     LatchState l;
     l.cvar_value = REXCVAR_GET(unlocked_frame_rate);
     const neutral::RateChoice choice = neutral::ChooseRate(l.cvar_value);
+    l.rate = choice.rate;
     l.offered = choice.offered;
-    l.enabled = choice.rate == neutral::Rate::k120;
+    l.enabled = choice.rate != neutral::Rate::k60;
+    l.target_extra = neutral::TargetExtraPasses(choice.rate);
     l.damp_value = REXCVAR_GET(unlocked_damp);
     l.damp_refused = !(l.damp_value >= 0.0 && l.damp_value <= 1.0);  // also NaN
     l.damp = l.damp_refused ? 1.0 : l.damp_value;
@@ -148,6 +157,7 @@ struct DrawNote {
   ID3D12Resource* cb_resource = nullptr;
   size_t cb_offset = 0;
   size_t cb_size = 0;
+  size_t cb_cpu_offset = SIZE_MAX;  // Batch 4: offset in KeptTick::vc_cpu_buf (CPU-staged vertex constants)
   D3D12_GPU_VIRTUAL_ADDRESS cb_address = 0;
   bool block = false;
   uint32_t list = 0;  // the kept list the draw is recorded in (its index in the tick)
@@ -172,9 +182,27 @@ struct DrawCap {
 struct CaptureSlot {
   uint32_t swap = UINT32_MAX;
   std::vector<DrawCap> draws;
+  // Batch 4: cached SelectCamera result for this tick so tick N+1 reuses it without recomputing.
+  bool cam_computed = false;
+  bool have_cam = false;
+  float cam[16] = {};
 };
 inline constexpr uint32_t kCaptureSlots = 3;
 inline constexpr size_t kCaptureReserve = 4096;  // reserved once per slot (design 6: about 4,000 draws a tick)
+
+struct TexDestRef {
+  ID3D12Resource* resource = nullptr;
+  UINT sub = 0;
+};
+
+// Batch 4: fixed open-addressed hash table size for O(1) NoteState & incremental mixed-subresource tracking.
+inline constexpr uint32_t kStateHashSize = 512;  // power of two
+inline constexpr uint32_t kStateHashMask = kStateHashSize - 1;
+
+struct ResSubMask {
+  ID3D12Resource* resource = nullptr;
+  uint8_t flags = 0;  // bit 0: saw ALL_SUBRESOURCES; bit 1: saw specific subresource
+};
 
 struct KeptTick {
   uint32_t swap = 0;          // the tick's number (the IssueSwap that closes it)
@@ -182,7 +210,14 @@ struct KeptTick {
   uint32_t lists = 0;         // entries of `kept` in use (the rest keep their capacity)
   std::vector<KeptList> kept;
   std::vector<StateRec> states;
+  // Batch 4: O(1) lookup into `states` (UINT32_MAX = empty) and per-resource subresource-kind flags (incremental mixed).
+  uint32_t state_ht[kStateHashSize] = {};
+  std::vector<uint32_t> state_ht_used;
+  ResSubMask res_mask_ht[kStateHashSize] = {};
+  std::vector<uint32_t> res_mask_used;
   std::vector<DrawNote> draws;
+  std::vector<uint8_t> vc_cpu_buf;     // Batch 4: CPU-staged vertex float constant blocks for this tick
+  std::vector<TexDestRef> tex_dests;   // Batch 4: unique D3DCopyTextureRegion destinations collected in KeepList
   bool malformed = false;     // a stream whose walk failed
   bool mixed = false;         // a resource whose barriers mix ALL_SUBRESOURCES with single subresources (R12 refuses)
   bool cache_clear = false;   // R11: a cache clear at this tick's frame close; no pass
@@ -221,6 +256,22 @@ struct RtInfo {
   SIZE_T draw = 0;  // descriptor_draw's CPU handle (RTV or DSV); 0 when absent
   SIZE_T load = 0;  // descriptor_load_separate's (transfers and drawn clears use it when present)
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;  // the RTC's tracked state now
+  // Batch 4: true iff this RT currently owns >= 1 EDRAM tile in ownership_ranges_ at end of tick
+  // (RTs not in ownership_ranges_ are dead — RenderTargetCache::ClearCache deletes them — and can never be read
+  // by tick N+1). For single-sampled color RTs, [owned_top, owned_bottom) bounds the owned pixel rows.
+  bool owns_edram = false;
+  bool is_depth = false;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t sample_count = 1;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+  bool have_band = false;
+  uint32_t owned_top = 0;
+  uint32_t owned_bottom = 0;
+  // Batch 4: per-tick first-use tracking (0 = untouched, 1 = cleared covering entire owned band first, 2 = used before clear).
+  uint8_t first_use = 0;
+  bool written = false;
 };
 
 // B3b: one texture subresource the pass saves (and, from (4b-ii), rewinds), at footprint.Offset of a unit buffer.
@@ -235,7 +286,7 @@ struct TexItem {
   uint64_t bytes = 0;         // Task 5b: GetCopyableFootprints' total (the copy_mb tally)
 };
 
-// B3b: an RT (or the EDRAM buffer) the pass saves whole.
+// B3b: an RT (or the EDRAM buffer) the pass saves whole (or owned row band for single-sampled color RTs).
 struct WholeItem {
   ID3D12Resource* resource = nullptr;
   ID3D12Resource* copy = nullptr;  // the unit's copy (an RtCopy's, or save_edram)
@@ -244,6 +295,16 @@ struct WholeItem {
   bool buffer = false;  // the EDRAM buffer: CopyBufferRegion of `bytes`
   uint64_t bytes = 0;
   uint64_t tally = 0;  // Task 5b: the bytes one copy moves (the copy_mb tally; RTs: their copyable total, Dev only)
+  // Batch 4: sub-band copy (CopyTextureRegion for 1x color RTs; shader depth+stencil band copy for depth RTs).
+  bool sub_box = false;
+  bool depth_band = false;
+  uint32_t sample_count = 1;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  size_t rt_copy_idx = SIZE_MAX;
+  uint32_t box_w = 0;
+  uint32_t box_top = 0;
+  uint32_t box_bottom = 0;
+  uint32_t full_h = 0;
 };
 
 // B3b (brief rev 2 B1): a resource whose barriers come after the swap-tail mark: the state the replay up to the mark
@@ -300,9 +361,12 @@ struct UnitBuffer {
 
 struct RtCopy {
   ID3D12Resource* rt = nullptr;  // compared only; the RT lives as long as the RTC (no reclaim outside R11)
-  ComPtr<ID3D12Resource> copy;   // same description; rests in COPY_DEST
+  ComPtr<ID3D12Resource> copy;   // same description; tracked state starts at COPY_DEST
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
   uint64_t bytes = 0;  // fix round 1 (review M2): the copyable total, read once at creation under Dev() (copy_mb tally)
 };
+
+inline constexpr uint32_t kDepthCopyMaxSlots = 16;
 
 struct PassObjects {
   ID3D12Device* device = nullptr;
@@ -311,6 +375,7 @@ struct PassObjects {
   ComPtr<ID3D12CommandAllocator> allocator;        // the pass's lists
   ComPtr<ID3D12CommandAllocator> start_allocator;  // the start save's list (M4)
   std::vector<ComPtr<ID3D12GraphicsCommandList>> lists;
+  std::vector<ComPtr<ID3D12GraphicsCommandList1>> lists1;  // Batch 4: cached QI per pass list (zero per-tick QI)
   ComPtr<ID3D12GraphicsCommandList> start_list;
   ComPtr<ID3D12DescriptorHeap> heap;  // shader-visible CBV/SRV/UAV: the swap pass's own descriptors (Q5)
   UINT heap_increment = 0;
@@ -325,6 +390,13 @@ struct PassObjects {
   UnitBuffer const_copy, const_ring;
   uint8_t* ring_map = nullptr;
   uint64_t ring_mapped_size = 0;
+  // Batch 4: lazy depth+stencil band-copy pipeline (created only on first depth RT with a partial owned band).
+  ComPtr<ID3D12RootSignature> depth_copy_rs;
+  ComPtr<ID3D12PipelineState> depth_copy_pso[2][3];            // [0=D24S8, 1=D32S8X24][0=1x, 1=2x, 2=4x]
+  ComPtr<ID3D12PipelineState> depth_copy_stencil_pso[2][3][8]; // fallback when !use_stencil_reference_output_
+  ComPtr<ID3D12DescriptorHeap> depth_copy_srv_heap;            // shader-visible CBV_SRV_UAV: kDepthCopyMaxSlots * 4
+  ComPtr<ID3D12DescriptorHeap> depth_copy_dsv_heap;            // non-shader-visible DSV: kDepthCopyMaxSlots * 2
+  UINT depth_dsv_increment = 0;
 };
 
 // B3c (5b): one CopyBufferRegion into the private copies: from the kept pool page (`src`, a pool span of SplitBlock)
@@ -363,11 +435,21 @@ struct PredCounts {
 
 inline constexpr UINT kHeapSize = 8;  // apply-gamma: destination, source, ramp; FXAA: destination, source
 
+// Batch 4: 64-entry direct-mapped cache for vertex shader packed constant indices in OnDraw.
+inline constexpr size_t kShaderCacheSize = 64;
+struct ShaderCacheEntry {
+  const D3D12Shader* ptr = nullptr;
+  uint64_t hash = 0;
+  uint16_t used = 0;
+  uint32_t raw_packed[neutral::kPredRegCount] = {};
+};
+
 // GPU command thread state.
 struct UnitState {
   Counts counts;
   uint64_t scene_prev = neutral::kSceneWordDefault;
   bool first_swap_done = false;
+  bool guard_gpu_tried = false;  // Batch 4: lightweight GPU timing setup attempted (even without Dev())
   bool pass_not_built_logged = false;
   // Stage (3). A tick runs from its first BeginSubmission to the MakePredicted of the IssueSwap that closes it.
   D3D12CommandProcessor* cp = nullptr;  // the processor (set at every OnBeginSubmission; one per run)
@@ -390,6 +472,7 @@ struct UnitState {
   size_t vc_offset = 0;
   // B3c (5a, M1): its size and bound address, and the tick it was noted in (tick_gen at the note).
   size_t vc_size = 0;
+  size_t vc_cpu_offset = SIZE_MAX;  // Batch 4: offset in tick.vc_cpu_buf
   D3D12_GPU_VIRTUAL_ADDRESS vc_address = 0;
   uint64_t vc_gen = 0;
   uint64_t tick_gen = 0;  // advanced at every tick's StartTick (kept or not); 0 = before the first tick
@@ -398,16 +481,43 @@ struct UnitState {
   std::vector<uint32_t> partners[2];
   uint32_t partners_swap[2] = {UINT32_MAX, UINT32_MAX};
   std::vector<neutral::DrawConsts> views[3];  // N, N-1, N-2: built at (5b), after the tick's last OnDraw (m3)
+  neutral::PairScratch pair_scratch;          // Batch 4: zero-alloc pairing scratch
+  neutral::CameraScratch cam_scratch;         // Batch 4: zero-alloc O(N) camera scratch
+  ShaderCacheEntry shader_cache[kShaderCacheSize];  // Batch 4: direct-mapped VS constant-map cache for OnDraw
   std::vector<neutral::CopyDraw> copy_draws;
   std::vector<uint32_t> copy_order;
   std::vector<neutral::CopyDef> copy_defs;
   std::vector<neutral::CopyPiece> pieces;
   std::vector<uint32_t> pred_bits;  // 48 per draw of N
   std::vector<float> draw_steps;    // DrawStep per draw of N (paired draws only are read)
-  std::vector<uint8_t> ring_stage;  // the tick's predicted rows, 16 bytes each, in the ring's order (m7)
-  std::vector<CopyCmd> copy_cmds;
+  std::vector<uint8_t> ring_stage;  // Batch 4: full 256B-aligned predicted CBV blocks for 1..N passes
+  std::vector<CopyCmd> copy_cmds;   // unused when CPU-staged upload succeeds (kept for fallback safety)
   std::vector<CopyMapEntry> copy_map;
+  uint64_t const_pass_stride = 0;            // Batch 4: byte stride per extra pass inside const_ring
+  D3D12_GPU_VIRTUAL_ADDRESS last_cbv_kept = 0;  // Batch 4: 1-entry cache in PassConstantsFor
+  D3D12_GPU_VIRTUAL_ADDRESS last_cbv_copy = 0;
+  bool last_cbv_valid = false;
   UINT vc_root = UINT_MAX;  // the vertex float constants' root parameter of this pass
+  // Batch 4: adaptive GPU/CPU budget guard and per-tick pass count ring (for normalizing multi-pass GPU time).
+  neutral::BudgetGuard guard;
+  uint32_t pass_extra_ring[16] = {};
+  uint32_t guard_drained_to = 0;
+  uint32_t last_scale_area = 0;  // reset guard on scale change
+  // Batch 4: track RTs that were covered-cleared-first in tick N-1 so we only elide save/restore for steady-state
+  // per-frame cleared RTs (two consecutive ticks with first-touch full-band clear).
+  std::vector<ID3D12Resource*> prev_cleared_rts;
+  uint32_t prev_cleared_swap = UINT32_MAX;
+  std::vector<ID3D12Resource*> cur_cleared_rts;
+  // Batch 4: 32-entry cache for texture subresource footprints (avoids repeated GetDesc + GetCopyableFootprints).
+  struct TexFpEntry {
+    ID3D12Resource* resource = nullptr;
+    UINT sub = 0;
+    bool copyable = false;
+    uint64_t bytes = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};  // Offset = 0 template
+  };
+  static constexpr size_t kTexFpCacheSize = 32;
+  TexFpEntry tex_fp_cache[kTexFpCacheSize];
   PredCounts pred;
   bool noprev_logged = false;
   // B3c: this tick's csv cells from (5b) (m4: empty when pairing did not run).
@@ -526,9 +636,9 @@ struct ListAccess {
   // element `at`; is_builtin(resource): the built-in index buffer (K5, D3DCopyResource only). on_drop(at) for each
   // command the pass leaves out (those copies, and every query command); on_barrier(transition) for each transition
   // barrier in stream order. False when the stream is malformed (a header past the end, or an unknown kind).
-  template <typename IsReadback, typename IsBuiltin, typename OnDrop, typename OnBarrier>
+  template <typename IsReadback, typename IsBuiltin, typename OnDrop, typename OnBarrier, typename OnTexDest>
   static bool Classify(const std::vector<uintmax_t>& stream, IsReadback&& is_readback, IsBuiltin&& is_builtin,
-                       OnDrop&& on_drop, OnBarrier&& on_barrier) {
+                       OnDrop&& on_drop, OnBarrier&& on_barrier, OnTexDest&& on_tex_dest) {
     const uintmax_t* p = stream.data();
     size_t left = stream.size();
     while (left != 0) {
@@ -549,11 +659,14 @@ struct ListAccess {
         case C::kCopyTexture:
           if (is_readback(reinterpret_cast<const L::CopyTextureArguments*>(p)->dst.pResource, at)) on_drop(at);
           break;
-        case C::kD3DCopyTextureRegion:
-          if (is_readback(reinterpret_cast<const L::D3DCopyTextureRegionArguments*>(p)->dst.pResource, at)) {
+        case C::kD3DCopyTextureRegion: {
+          const D3D12_TEXTURE_COPY_LOCATION& dst = reinterpret_cast<const L::D3DCopyTextureRegionArguments*>(p)->dst;
+          if (is_readback(dst.pResource, at)) {
             on_drop(at);
+          } else if (dst.pResource && dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+            on_tex_dest(dst.pResource, dst.SubresourceIndex);
           }
-          break;
+        } break;
         case C::kD3DBeginQuery:
         case C::kD3DEndQuery:
         case C::kD3DResolveQueryData:
@@ -582,13 +695,13 @@ struct ListAccess {
     return true;
   }
 
-  // B3b: one walk of a kept stream up to `limit` elements (commands whose header sits at or past it are left out) for
-  // the pass's plan: on_rt_handle(SIZE_T) for every RTV/DSV handle bound or cleared; on_write(resource) for every copy
-  // destination and UAV clear target; on_tex_dest(location) for every D3DCopyTextureRegion destination;
-  // on_barrier(at, transition) for every transition barrier. False when malformed.
-  template <typename OnRtHandle, typename OnWrite, typename OnTexDest, typename OnBarrier>
-  static bool Scan(const std::vector<uintmax_t>& stream, size_t limit, OnRtHandle&& on_rt_handle, OnWrite&& on_write,
-                   OnTexDest&& on_tex_dest, OnBarrier&& on_barrier) {
+  // B3b + Batch 4: one walk of a kept stream up to `limit` elements for the pass's plan:
+  // on_rt_clear(SIZE_T handle, bool full_flags, UINT num_rects, const D3D12_RECT* rects) for ClearRTV/ClearDSV;
+  // on_rt_use(SIZE_T handle) for OMSetRenderTargets; on_write(resource) for copy destinations and UAV clears;
+  // on_tex_dest(location) for D3DCopyTextureRegion destinations; on_barrier(at, transition) for transition barriers.
+  template <typename OnRtClear, typename OnRtUse, typename OnWrite, typename OnTexDest, typename OnBarrier>
+  static bool Scan(const std::vector<uintmax_t>& stream, size_t limit, OnRtClear&& on_rt_clear, OnRtUse&& on_rt_use,
+                   OnWrite&& on_write, OnTexDest&& on_tex_dest, OnBarrier&& on_barrier) {
     const uintmax_t* p = stream.data();
     size_t left = stream.size();
     while (left != 0) {
@@ -600,12 +713,18 @@ struct ListAccess {
       left -= L::kCommandHeaderSizeElements;
       if (header.arguments_size_elements > left || uint32_t(header.command) >= kKinds) return false;
       switch (header.command) {
-        case C::kD3DClearDepthStencilView:
-          on_rt_handle(reinterpret_cast<const L::ClearDepthStencilViewHeader*>(p)->depth_stencil_view.ptr);
-          break;
-        case C::kD3DClearRenderTargetView:
-          on_rt_handle(reinterpret_cast<const L::ClearRenderTargetViewHeader*>(p)->render_target_view.ptr);
-          break;
+        case C::kD3DClearDepthStencilView: {
+          const auto& a = *reinterpret_cast<const L::ClearDepthStencilViewHeader*>(p);
+          const bool full_flags = (a.clear_flags & (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL)) ==
+                                  (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL);
+          on_rt_clear(a.depth_stencil_view.ptr, full_flags, a.num_rects,
+                      a.num_rects ? reinterpret_cast<const D3D12_RECT*>(&a + 1) : nullptr);
+        } break;
+        case C::kD3DClearRenderTargetView: {
+          const auto& a = *reinterpret_cast<const L::ClearRenderTargetViewHeader*>(p);
+          on_rt_clear(a.render_target_view.ptr, true, a.num_rects,
+                      a.num_rects ? reinterpret_cast<const D3D12_RECT*>(&a + 1) : nullptr);
+        } break;
         case C::kD3DClearUnorderedAccessViewUint:
           on_write(reinterpret_cast<const L::ClearUnorderedAccessViewHeader*>(p)->resource);
           break;
@@ -627,8 +746,8 @@ struct ListAccess {
           const auto& args = *reinterpret_cast<const L::D3DOMSetRenderTargetsArguments*>(p);
           const UINT n = args.rts_single_handle_to_descriptor_range ? (args.num_render_target_descriptors ? 1 : 0)
                                                                     : args.num_render_target_descriptors;
-          for (UINT i = 0; i < n; ++i) on_rt_handle(args.render_target_descriptors[i].ptr);
-          if (args.depth_stencil) on_rt_handle(args.depth_stencil_descriptor.ptr);
+          for (UINT i = 0; i < n; ++i) on_rt_use(args.render_target_descriptors[i].ptr);
+          if (args.depth_stencil) on_rt_use(args.depth_stencil_descriptor.ptr);
         } break;
         case C::kD3DResourceBarrier: {
           if (header.arguments_size_elements == 0) return false;
@@ -887,7 +1006,20 @@ struct CpAccess {
     e.scale_x = cp.texture_cache_ ? cp.texture_cache_->draw_resolution_scale_x() : 0;
     e.scale_y = cp.texture_cache_ ? cp.texture_cache_->draw_resolution_scale_y() : 0;
     e.submit_on_primary_buffer_end = REXCVAR_GET(d3d12_submit_on_primary_buffer_end);
-    e.rate = Latch().enabled ? 120 : 60;
+    switch (Latch().rate) {
+      case neutral::Rate::k60:
+        e.rate = 60;
+        break;
+      case neutral::Rate::k120:
+        e.rate = 120;
+        break;
+      case neutral::Rate::k240:
+        e.rate = 240;
+        break;
+      case neutral::Rate::kUnlocked:
+        e.rate = 0;
+        break;
+    }
     e.damp = Latch().damp;
     ui::Presenter* presenter = cp.graphics_system_ ? cp.graphics_system_->presenter() : nullptr;
     e.present_vsync = presenter && presenter->WantsUIThreadPresentation();
@@ -1061,6 +1193,14 @@ struct CpAccess {
 struct RtcAccess {
   using Rt = RtInfo;
 
+  static bool IsHostRenderTargetsPath(const D3D12RenderTargetCache& rtc) {
+    return rtc.GetPath() == D3D12RenderTargetCache::Path::kHostRenderTargets;
+  }
+
+  static bool UseStencilRefOutput(const D3D12RenderTargetCache& rtc) {
+    return rtc.use_stencil_reference_output_;
+  }
+
   static ID3D12Resource* Edram(const D3D12RenderTargetCache& rtc, D3D12_RESOURCE_STATES& state) {
     state = rtc.edram_buffer_state_;
     return rtc.edram_buffer_;
@@ -1070,6 +1210,7 @@ struct RtcAccess {
   static void Rts(const D3D12RenderTargetCache& rtc, std::vector<Rt>& out, Grow&& grew) {
     out.clear();
     const RenderTargetCache& base = rtc;
+    const uint32_t scale_y = base.draw_resolution_scale_y();
     for (const auto& entry : base.render_targets_) {
       if (!entry.second) continue;
       const auto& rt = *static_cast<const D3D12RenderTargetCache::D3D12RenderTarget*>(entry.second);
@@ -1079,6 +1220,32 @@ struct RtcAccess {
       r.draw = rt.descriptor_draw().IsValid() ? rt.descriptor_draw().GetHandle().ptr : 0;
       r.load = rt.descriptor_load_separate().IsValid() ? rt.descriptor_load_separate().GetHandle().ptr : 0;
       r.state = rt.unlocked_resource_state();
+      const auto key = rt.key();
+      r.is_depth = key.is_depth != 0;
+      const D3D12_RESOURCE_DESC desc = r.resource->GetDesc();
+      r.width = uint32_t(desc.Width);
+      r.height = desc.Height;
+      r.sample_count = desc.SampleDesc.Count;
+      r.format = desc.Format;
+      r.flags = desc.Flags;
+      // Batch 4: determine if this RT currently owns any EDRAM tile in ownership_ranges_.
+      // ChangeOwnership (cache.cpp:1342) only reads host_depth_render_target_* when IsHostDepthEncodingDifferent() is
+      // true for that depth format (on D3D12, kD24S8 is always native R24G8 so host_depth_render_target_unorm24 is
+      // never read). Any RT not referenced by an active ownership slot is dead at end-of-tick.
+      const bool check_u24 = rtc.IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat::kD24S8);
+      const bool check_f24 = rtc.IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat::kD24FS8);
+      const uint32_t pitch_tiles = key.GetPitchTiles();
+      const uint32_t tile_height_px =
+          xenos::kEdramTileHeightSamples >> uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
+      for (const auto& ow : base.ownership_ranges_) {
+        const auto& range = ow.second;
+        if (range.render_target == key || (check_u24 && range.host_depth_render_target_unorm24 == key) ||
+            (check_f24 && range.host_depth_render_target_float24 == key)) {
+          r.owns_edram = true;
+          neutral::AccumulateOwnedRtBand(ow.first, range.end_tiles, key.base_tiles, pitch_tiles, tile_height_px,
+                                         scale_y, r.height, r.have_band, r.owned_top, r.owned_bottom);
+        }
+      }
       const size_t cap = out.capacity();
       out.push_back(r);
       grew(out, cap);
@@ -1157,10 +1324,11 @@ void GpuRelease() {
 // The first OnSwapEntry with DOA4_UF_GPU_TIME=1: the heap, the readback (mapped once), the frequencies, the price of
 // GetClockCalibration (100 calls) and the first calibration. A failure logs `gpu_time failed <what> hr 0x<hr>` and
 // leaves GPU time off for the run (the three columns empty).
-void GpuSetup(D3D12CommandProcessor& cp, uint32_t swap) {
+void GpuSetup(D3D12CommandProcessor& cp, uint32_t swap, bool for_dev) {
+  if (g_gpu_time) return;
   GpuObjects& go = Go();
   auto fail = [&](const char* what, HRESULT hr) {
-    dev::Log("gpu_time failed %s hr 0x%08x", what, unsigned(hr));
+    if (for_dev) dev::Log("gpu_time failed %s hr 0x%08x", what, unsigned(hr));
     GpuRelease();
   };
   ID3D12Device* device = CpAccess::Device(cp);
@@ -1198,22 +1366,31 @@ void GpuSetup(D3D12CommandProcessor& cp, uint32_t swap) {
   const int64_t qpc_frequency = neutral::StampFrequency();
   if (qpc_frequency <= 0) return fail("performance frequency", E_FAIL);
   UINT64 gpu = 0, cpu = 0;
-  const int64_t price_start = neutral::StampNow();
-  for (int i = 0; i < 100; ++i) {
-    hr = queue->GetClockCalibration(&gpu, &cpu);
-    if (FAILED(hr)) return fail("clock calibration", hr);
+  double cost_us = 0.0;
+  if (for_dev) {
+    const int64_t price_start = neutral::StampNow();
+    for (int i = 0; i < 100; ++i) {
+      hr = queue->GetClockCalibration(&gpu, &cpu);
+      if (FAILED(hr)) return fail("clock calibration", hr);
+    }
+    cost_us = double(neutral::StampNow() - price_start) * 1e6 / double(qpc_frequency) / 100.0;
+    go.calibrations = 1;
+  } else {
+    // Guard-only mode needs only timestamp durations (no per-frame clock calibration).
+    gpu = 0;
+    cpu = 0;
   }
-  const double cost_us = double(neutral::StampNow() - price_start) * 1e6 / double(qpc_frequency) / 100.0;
   go.queue = queue;
   go.cal = neutral::gpu::Calibration{gpu, int64_t(cpu), frequency, qpc_frequency};
   go.first = go.cal;
-  go.calibrations = 1;
   dev::GpuCols& g = dev::Gpu();
   g.gpu_freq = frequency;
   g.first_row = swap + 1;  // tick `swap` had submissions before this point; tick swap + 1 is stamped whole
-  g.on = true;
+  g.on = for_dev;
   g_gpu_time = true;
-  dev::Log("gpu_time on frequency %llu calibration_cost_us %.3f", static_cast<unsigned long long>(frequency), cost_us);
+  if (for_dev) {
+    dev::Log("gpu_time on frequency %llu calibration_cost_us %.3f", static_cast<unsigned long long>(frequency), cost_us);
+  }
 }
 
 // OnSwapEntry (m4): a failure keeps the previous calibration, counted.
@@ -1234,7 +1411,8 @@ void GpuHarvest(D3D12CommandProcessor& cp) {
   GpuObjects& go = Go();
   if (!go.mapping) return;
   const uint64_t real_completed = CpAccess::SubmissionCompleted(cp);
-  ID3D12Fence* unit_fence = St().pass_fence_object;
+  UnitState& s = St();
+  ID3D12Fence* unit_fence = s.pass_fence_object;
   const uint64_t unit_completed = unit_fence ? unit_fence->GetCompletedValue() : 0;
   const uint64_t* m = go.mapping;
   dev::Gpu().ledger.Harvest(
@@ -1244,6 +1422,16 @@ void GpuHarvest(D3D12CommandProcessor& cp) {
         end = m[2 * i + 1];
       },
       go.cal);
+  if (go.cal.gpu_freq > 0) {
+    const double ms_per_tick = 1000.0 / double(go.cal.gpu_freq);
+    dev::Gpu().ledger.DrainCompletedForGuard(
+        [&](uint32_t, uint64_t real_ticks) { s.guard.ObserveReal(double(real_ticks) * ms_per_tick); },
+        [&](uint32_t tick, uint64_t pass_ticks, uint64_t start_ticks) {
+          const uint32_t extra = s.pass_extra_ring[tick & 15u];
+          s.guard.ObservePass(double(pass_ticks) * ms_per_tick, double(start_ticks) * ms_per_tick,
+                              extra ? extra : 1u);
+        });
+  }
 }
 
 // The unit's begin stamp (first command of its list), end stamp and resolve (last commands before its Close), the
@@ -1338,12 +1526,20 @@ bool WantKeep(uint32_t swap) {
   return neutral::SceneAllows(St().scene_prev);
 }
 
+inline bool GuardDisabled() { return Dev() && Latch().sw.no_guard; }
+
 void ResetTick(KeptTick& t, uint32_t swap, uint64_t first_frame) {
   t.swap = swap;
   t.first_frame = first_frame;
   t.lists = 0;
+  for (uint32_t slot : t.state_ht_used) t.state_ht[slot] = 0;
+  t.state_ht_used.clear();
+  for (uint32_t slot : t.res_mask_used) t.res_mask_ht[slot] = ResSubMask{};
+  t.res_mask_used.clear();
   t.states.clear();
   t.draws.clear();
+  t.vc_cpu_buf.clear();
+  t.tex_dests.clear();
   t.malformed = false;
   t.mixed = false;
   t.cache_clear = false;
@@ -1368,15 +1564,27 @@ void StartTick(D3D12CommandProcessor& cp) {
   const uint32_t swap = s.closed_through + 1;  // UINT32_MAX + 1 = 0: the first tick
   s.tick_kept = WantKeep(swap);
   if (!s.tick_kept) return;
+  // Reset budget guard if resolution scale changed.
+  uint32_t sx = 1, sy = 1;
+  CpAccess::Scale(cp, sx, sy);
+  const uint32_t area = sx * sy;
+  if (s.last_scale_area != area) {
+    s.last_scale_area = area;
+    s.guard.Reset();
+  }
   // The hold's decisions are HoldMachine::StartKeptTick's: the fence is asked only while holding, the wait only when
   // the pass is not complete.
   const neutral::HoldStart held = s.hold.StartKeptTick(
       [&] { return PassComplete(s.pass_fence); },
       [&] {
-        const int64_t wait_start = Dev() ? neutral::StampNow() : 0;
+        const int64_t wait_start = neutral::StampNow();
         const bool reached = WaitPass(s.pass_fence);
+        const int64_t wait_ticks = neutral::StampNow() - wait_start;
         ++s.counts.hold_waits;  // a wait was attempted, also when it failed
-        if (Dev()) s.capture_ticks -= neutral::StampNow() - wait_start;  // B3c (5c): the hold wait is not capture time
+        if (Dev()) s.capture_ticks -= wait_ticks;  // B3c (5c): the hold wait is not capture time
+        if (reached && !GuardDisabled()) {
+          s.guard.NoteHoldWait(StampMs(wait_ticks));
+        }
         if (reached && Dev() && s.done_pending && s.pass_fence >= s.done_fence) {
           NotePassDone(true);  // M4: WaitPass returned
         }
@@ -1396,6 +1604,8 @@ void StartTick(D3D12CommandProcessor& cp) {
   // B3c (5a): this tick's capture slot (N - 3's before), reserved once (design 6).
   CaptureSlot& slot = s.caps[swap % kCaptureSlots];
   slot.swap = swap;
+  slot.cam_computed = false;
+  slot.have_cam = false;
   slot.draws.clear();
   if (slot.draws.capacity() < kCaptureReserve) {
     dev::CountAlloc();
@@ -1406,15 +1616,49 @@ void StartTick(D3D12CommandProcessor& cp) {
     s.tick.draws.reserve(kCaptureReserve);
   }
   s.released_pending.clear();
-  TakeStartSave(cp, swap);  // B3b (M4): after the hold wait, so the start buffers and the start list are free
+  // Batch 4: skip GPU start-save copies on ticks where the adaptive budget guard already predicts no headroom.
+  if (GuardDisabled() || s.guard.WantStartSave(Latch().target_extra)) {
+    TakeStartSave(cp, swap);  // B3b (M4): after the hold wait, so the start buffers and the start list are free
+  } else {
+    s.start_swap = UINT32_MAX;
+    s.start_over_cap = false;
+    s.start_ranges.clear();
+    s.start_scaled.clear();
+    s.start_scaled_incomplete = false;
+    s.start_copied = 0;
+    s.start_clipped = 0;
+    s.start_tex.clear();
+  }
 }
 
-// R12: the first StateBefore and the last StateAfter of each (resource, subresource).
+// Batch 4: O(1) NoteState with open-addressed hash table + O(1) incremental mixed-subresource detection.
+// state_ht stores (index + 1), 0 = empty. Falls back to linear scan only if the table fills beyond 75%.
 void NoteState(KeptTick& t, const D3D12_RESOURCE_TRANSITION_BARRIER& b) {
-  for (StateRec& r : t.states) {
-    if (r.resource == b.pResource && r.subresource == b.Subresource) {
-      r.end = b.StateAfter;
-      return;
+  const uintptr_t rp = uintptr_t(b.pResource);
+  const uint32_t h_key = uint32_t(((rp >> 4) ^ (rp >> 17) ^ (uint64_t(b.Subresource) * 2654435761ull)) & kStateHashMask);
+  if (t.state_ht_used.size() < (kStateHashSize * 3) / 4) {
+    uint32_t pos = h_key;
+    while (true) {
+      const uint32_t entry = t.state_ht[pos];
+      if (entry == 0) {
+        const uint32_t idx = uint32_t(t.states.size());
+        t.state_ht[pos] = idx + 1;
+        t.state_ht_used.push_back(pos);
+        break;
+      }
+      StateRec& r = t.states[entry - 1];
+      if (r.resource == b.pResource && r.subresource == b.Subresource) {
+        r.end = b.StateAfter;
+        return;
+      }
+      pos = (pos + 1) & kStateHashMask;
+    }
+  } else {
+    for (StateRec& r : t.states) {
+      if (r.resource == b.pResource && r.subresource == b.Subresource) {
+        r.end = b.StateAfter;
+        return;
+      }
     }
   }
   StateRec r;
@@ -1425,20 +1669,39 @@ void NoteState(KeptTick& t, const D3D12_RESOURCE_TRANSITION_BARRIER& b) {
   const size_t cap = t.states.capacity();
   t.states.push_back(r);
   Grew(t.states, cap);
-}
-
-// R12 refuses a resource whose barriers mix ALL_SUBRESOURCES with single subresources (no known state), as WalkKept.
-bool StatesMixed(const KeptTick& t) {
-  for (const StateRec& a : t.states) {
-    for (const StateRec& b : t.states) {
-      if (a.resource == b.resource && (a.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) !=
-                                          (b.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
-        return true;
+  // Incremental mixed-subresource check (replaces O(S^2) StatesMixed).
+  const uint8_t bit = (b.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ? 1u : 2u;
+  if (t.res_mask_used.size() < (kStateHashSize * 3) / 4) {
+    uint32_t pos = uint32_t(((rp >> 4) ^ (rp >> 17)) & kStateHashMask);
+    while (true) {
+      ResSubMask& m = t.res_mask_ht[pos];
+      if (m.flags == 0) {
+        m.resource = b.pResource;
+        m.flags = bit;
+        t.res_mask_used.push_back(pos);
+        break;
+      }
+      if (m.resource == b.pResource) {
+        m.flags |= bit;
+        if (m.flags == 3u) t.mixed = true;
+        break;
+      }
+      pos = (pos + 1) & kStateHashMask;
+    }
+  } else if (!t.mixed) {
+    for (const StateRec& x : t.states) {
+      if (x.resource == b.pResource &&
+          (x.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) !=
+              (b.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
+        t.mixed = true;
+        break;
       }
     }
   }
-  return false;
 }
+
+// R12 refuses a resource whose barriers mix ALL_SUBRESOURCES with single subresources (computed incrementally in NoteState).
+bool StatesMixed(const KeptTick& t) { return t.mixed; }
 
 // Keep: the stream before it executes, the readback set of this moment, the R10 drop set and the R12 states.
 void KeepList(D3D12CommandProcessor& cp, const DeferredCommandList& list, bool is_swap) {
@@ -1479,7 +1742,15 @@ void KeepList(D3D12CommandProcessor& cp, const DeferredCommandList& list, bool i
     Grew(k.drops, cap);
   };
   auto on_barrier = [&](const D3D12_RESOURCE_TRANSITION_BARRIER& b) { NoteState(t, b); };
-  if (!ListAccess::Classify(k.stream, is_readback, is_builtin, on_drop, on_barrier)) t.malformed = true;
+  auto on_tex_dest = [&](ID3D12Resource* res, UINT sub) {
+    for (const TexDestRef& x : t.tex_dests) {
+      if (x.resource == res && x.sub == sub) return;
+    }
+    const size_t cap = t.tex_dests.capacity();
+    t.tex_dests.push_back(TexDestRef{res, sub});
+    Grew(t.tex_dests, cap);
+  };
+  if (!ListAccess::Classify(k.stream, is_readback, is_builtin, on_drop, on_barrier, on_tex_dest)) t.malformed = true;
   s.released_pending.clear();
   ++t.lists;
 }
@@ -1559,8 +1830,8 @@ bool ObjectsReady() {
   return o.fence && o.allocator && o.start_allocator && o.start_list && o.heap;
 }
 
-// The pass's command list `i` (closed when made), grown on need.
-ID3D12GraphicsCommandList* PassList(size_t i) {
+// The pass's command list `i` (closed when made), grown on need (Batch 4: also caches ID3D12GraphicsCommandList1).
+ID3D12GraphicsCommandList* PassList(size_t i, ID3D12GraphicsCommandList1** out_l1 = nullptr) {
   PassObjects& o = St().obj;
   while (o.lists.size() <= i) {
     ComPtr<ID3D12GraphicsCommandList> l;
@@ -1570,10 +1841,16 @@ ID3D12GraphicsCommandList* PassList(size_t i) {
       return nullptr;
     }
     l->Close();
+    ComPtr<ID3D12GraphicsCommandList1> l1;
+    l->QueryInterface(IID_PPV_ARGS(&l1));
     const size_t cap = o.lists.capacity();
     o.lists.push_back(std::move(l));
     Grew(o.lists, cap);
+    const size_t cap1 = o.lists1.capacity();
+    o.lists1.push_back(std::move(l1));
+    Grew(o.lists1, cap1);
   }
+  if (out_l1) *out_l1 = o.lists1[i].Get();
   return o.lists[i].Get();
 }
 
@@ -1749,17 +2026,26 @@ void BlockText(neutral::PassBlock b, uint32_t scale_x, uint32_t scale_y, char* o
 
 // ---- B3b (4b): the pass, recorded and submitted in design 1's queue order ----
 
-// B3c (5b): a graphics root CBV bind of the replay. The vertex float constants' root parameter (the index the base
-// used, CP 4305-4307) at a kept address that has a private copy binds the copy; every other root and address passes
-// unchanged.
-D3D12_GPU_VIRTUAL_ADDRESS PassConstantsFor(UINT root, D3D12_GPU_VIRTUAL_ADDRESS kept) {
+// B3c (5b) + Batch 4: a graphics root CBV bind of the replay, with 1-entry cache and multi-pass stride.
+D3D12_GPU_VIRTUAL_ADDRESS PassConstantsFor(UINT root, D3D12_GPU_VIRTUAL_ADDRESS kept, uint32_t pass_idx) {
   UnitState& s = St();
   if (root != s.vc_root || s.copy_map.empty()) return kept;
+  if (s.last_cbv_valid && s.last_cbv_kept == kept) {
+    if (!s.last_cbv_copy) return kept;
+    ++s.pred.redirected;
+    return s.last_cbv_copy + uint64_t(pass_idx) * s.const_pass_stride;
+  }
   const auto it = std::lower_bound(s.copy_map.begin(), s.copy_map.end(), kept,
                                    [](const CopyMapEntry& e, D3D12_GPU_VIRTUAL_ADDRESS a) { return e.kept < a; });
-  if (it == s.copy_map.end() || it->kept != kept || !it->copy) return kept;
+  s.last_cbv_valid = true;
+  s.last_cbv_kept = kept;
+  if (it == s.copy_map.end() || it->kept != kept || !it->copy) {
+    s.last_cbv_copy = 0;
+    return kept;
+  }
+  s.last_cbv_copy = it->copy;
   ++s.pred.redirected;
-  return it->copy;
+  return it->copy + uint64_t(pass_idx) * s.const_pass_stride;
 }
 
 void PushTransition(std::vector<D3D12_RESOURCE_BARRIER>& v, ID3D12Resource* r, UINT sub,
@@ -1809,6 +2095,50 @@ bool TexDescCopyable(const D3D12_RESOURCE_DESC& desc, UINT sub) {
          !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && sub < count;
 }
 
+// Batch 4: 32-entry cache for texture subresource copyability + footprint layout (Offset = 0 template), avoiding
+// repeated GetDesc() + GetCopyableFootprints() D3D12 COM calls on the same 6-8 textures every frame.
+bool TexFootprintCached(ID3D12Device* device, ID3D12Resource* resource, UINT sub, uint64_t offset,
+                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp_out, uint64_t& total_out) {
+  UnitState& s = St();
+  const size_t slot = ((uintptr_t(resource) >> 4) ^ (uintptr_t(sub) * 1315423911ull)) & (UnitState::kTexFpCacheSize - 1);
+  auto& e = s.tex_fp_cache[slot];
+  if (e.resource != resource || e.sub != sub) {
+    e.resource = resource;
+    e.sub = sub;
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    e.copyable = TexDescCopyable(desc, sub);
+    e.bytes = 0;
+    e.fp = {};
+    if (e.copyable) {
+      UINT rows = 0;
+      UINT64 row_bytes = 0, total = 0;
+      device->GetCopyableFootprints(&desc, sub, 1, 0, &e.fp, &rows, &row_bytes, &total);
+      if (total && total != UINT64_MAX) {
+        e.bytes = total;
+      } else {
+        e.copyable = false;
+      }
+    }
+  }
+  if (!e.copyable || !e.bytes) {
+    total_out = 0;
+    return false;
+  }
+  fp_out = e.fp;
+  fp_out.Offset = offset;
+  total_out = e.bytes;
+  return true;
+}
+
+// Batch 4: true when `res` is the swap frontbuffer texture (`in.swap_texture`) whose R12 state never includes
+// PIXEL_SHADER_RESOURCE (only NON_PIXEL_SHADER_RESOURCE for ApplyGamma/FXAA). RequestSwapTexture always overwrites
+// it right before MarkSwapTail, and no scene shader samples it.
+bool IsSwapOnlyTexture(ID3D12Resource* res, const StateRec* rec, const SwapInputs& in) {
+  if (!res || res != in.swap_texture || !rec) return false;
+  constexpr D3D12_RESOURCE_STATES kPsr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  return (rec->start & kPsr) == 0 && (rec->end & kPsr) == 0;
+}
+
 // A placed-footprint copy between a texture subresource and a unit buffer (the spike's TexCopy, mx@9d961717:3901).
 void TexCopy(ID3D12GraphicsCommandList* l, ID3D12Resource* texture, UINT sub, ID3D12Resource* buffer,
              const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, bool to_texture) {
@@ -1827,34 +2157,38 @@ void TexCopy(ID3D12GraphicsCommandList* l, ID3D12Resource* texture, UINT sub, ID
   }
 }
 
-// The unit's copy of an RT (same description, rests in COPY_DEST), made on first need.
-// `bytes`: the copy's copyable total (the copy_mb tally's RT bytes; fix round 1, review M2: read once when the copy is
-// created or remade, under Dev() only, never per pass; 0 without Dev()).
-ID3D12Resource* RtCopyFor(ID3D12Resource* rt, uint64_t& bytes) {
+// The unit's copy of an RT (same description, tracked state starts at COPY_DEST), made on first need.
+// Returns the slot index in o.rt_copies (SIZE_MAX on failure), setting `out_copy` and `bytes`.
+size_t RtCopyFor(ID3D12Resource* rt, ID3D12Resource*& out_copy, uint64_t& bytes) {
   PassObjects& o = St().obj;
   const D3D12_RESOURCE_DESC desc = rt->GetDesc();
+  out_copy = nullptr;
   bytes = 0;
-  for (RtCopy& c : o.rt_copies) {
+  for (size_t i = 0; i < o.rt_copies.size(); ++i) {
+    RtCopy& c = o.rt_copies[i];
     if (c.rt != rt) continue;
     const D3D12_RESOURCE_DESC have = c.copy->GetDesc();
     if (have.Width == desc.Width && have.Height == desc.Height && have.Format == desc.Format &&
         have.SampleDesc.Count == desc.SampleDesc.Count && have.MipLevels == desc.MipLevels &&
         have.DepthOrArraySize == desc.DepthOrArraySize && have.Dimension == desc.Dimension) {
+      out_copy = c.copy.Get();
       bytes = c.bytes;
-      return c.copy.Get();
+      return i;
     }
     c.copy.Reset();  // an RT at a reused address: the last pass that used the copy is complete (PassObjects)
     c.rt = nullptr;
+    c.state = D3D12_RESOURCE_STATE_COPY_DEST;
     c.bytes = 0;
   }
   D3D12_HEAP_PROPERTIES heap = {};
   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
   RtCopy c;
   c.rt = rt;
+  c.state = D3D12_RESOURCE_STATE_COPY_DEST;
   dev::CountAlloc();
   if (FAILED(o.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
                                                nullptr, IID_PPV_ARGS(&c.copy)))) {
-    return nullptr;
+    return SIZE_MAX;
   }
   if (Dev()) {  // Task 5b: CopyResource of every subresource
     const UINT subs = UINT(desc.MipLevels) *
@@ -1864,16 +2198,253 @@ ID3D12Resource* RtCopyFor(ID3D12Resource* rt, uint64_t& bytes) {
     c.bytes = total == UINT64_MAX ? 0 : total;
   }
   bytes = c.bytes;
-  for (RtCopy& slot : o.rt_copies) {
+  for (size_t i = 0; i < o.rt_copies.size(); ++i) {
+    RtCopy& slot = o.rt_copies[i];
     if (!slot.copy) {
       slot = std::move(c);
-      return slot.copy.Get();
+      out_copy = slot.copy.Get();
+      return i;
     }
   }
   const size_t cap = o.rt_copies.capacity();
   o.rt_copies.push_back(std::move(c));
   Grew(o.rt_copies, cap);
-  return o.rt_copies.back().copy.Get();
+  out_copy = o.rt_copies.back().copy.Get();
+  return o.rt_copies.size() - 1;
+}
+
+// Batch 4: lazy depth+stencil band-copy root signature, heaps, and PSOs (created only on first eligible depth RT).
+// Copies only [box_top, box_bottom) rows (single-pass SV_Depth+SV_StencilRef when supported, or depth+zero-stencil +
+// 8-bit stencil passes on GPUs without PS stencil ref output), cutting depth RT copy traffic ~85% while bit-exact.
+bool EnsureDepthCopyPsos(D3D12CommandProcessor& cp, ID3D12Device* device, DXGI_FORMAT typeless_fmt,
+                         uint32_t sample_count, bool use_stencil_ref, int& out_fmt_idx, int& out_ms_idx) {
+  out_fmt_idx = -1;
+  DXGI_FORMAT dsv_fmt = DXGI_FORMAT_UNKNOWN;
+  if (typeless_fmt == DXGI_FORMAT_R24G8_TYPELESS) {
+    out_fmt_idx = 0;
+    dsv_fmt = DXGI_FORMAT_D24_UNORM_S8_UINT;
+  } else if (typeless_fmt == DXGI_FORMAT_R32G8X24_TYPELESS) {
+    out_fmt_idx = 1;
+    dsv_fmt = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  } else {
+    return false;
+  }
+  out_ms_idx = -1;
+  if (sample_count == 1) out_ms_idx = 0;
+  else if (sample_count == 2) out_ms_idx = 1;
+  else if (sample_count == 4) out_ms_idx = 2;
+  else return false;
+
+  PassObjects& o = St().obj;
+  if (!o.depth_copy_rs) {
+    D3D12_DESCRIPTOR_RANGE range = {};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 2;
+    range.BaseShaderRegister = 0;
+    range.RegisterSpace = 0;
+    range.OffsetInDescriptorsFromTableStart = 0;
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable.NumDescriptorRanges = 1;
+    params[0].DescriptorTable.pDescriptorRanges = &range;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.ShaderRegister = 0;
+    params[1].Constants.RegisterSpace = 0;
+    params[1].Constants.Num32BitValues = 1;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rs_desc = {};
+    rs_desc.NumParameters = 2;
+    rs_desc.pParameters = params;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+                    D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+                    D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+    dev::CountAlloc();
+    o.depth_copy_rs.Attach(ui::d3d12::util::CreateRootSignature(cp.GetD3D12Provider(), rs_desc));
+    if (!o.depth_copy_rs) return false;
+  }
+  if (!o.depth_copy_srv_heap) {
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = kDepthCopyMaxSlots * 4;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    dev::CountAlloc();
+    if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&o.depth_copy_srv_heap)))) return false;
+  }
+  if (!o.depth_copy_dsv_heap) {
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    hd.NumDescriptors = kDepthCopyMaxSlots * 2;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    dev::CountAlloc();
+    if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&o.depth_copy_dsv_heap)))) return false;
+    o.depth_dsv_increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+  }
+  ComPtr<ID3D12PipelineState>& main_slot = o.depth_copy_pso[out_fmt_idx][out_ms_idx];
+  if (!main_slot) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = o.depth_copy_rs.Get();
+    pd.VS.pShaderBytecode = depth_copy_shaders::fullscreen_cw_vs;
+    pd.VS.BytecodeLength = sizeof(depth_copy_shaders::fullscreen_cw_vs);
+    if (use_stencil_ref) {
+      if (sample_count == 1) {
+        pd.PS.pShaderBytecode = depth_copy_shaders::kDepthCopy1xPs;
+        pd.PS.BytecodeLength = sizeof(depth_copy_shaders::kDepthCopy1xPs);
+      } else {
+        pd.PS.pShaderBytecode = depth_copy_shaders::kDepthCopyMsPs;
+        pd.PS.BytecodeLength = sizeof(depth_copy_shaders::kDepthCopyMsPs);
+      }
+    } else {
+      if (sample_count == 1) {
+        pd.PS.pShaderBytecode = depth_copy_shaders::kDepthOnly1xPs;
+        pd.PS.BytecodeLength = sizeof(depth_copy_shaders::kDepthOnly1xPs);
+      } else {
+        pd.PS.pShaderBytecode = depth_copy_shaders::kDepthOnlyMsPs;
+        pd.PS.BytecodeLength = sizeof(depth_copy_shaders::kDepthOnlyMsPs);
+      }
+    }
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = FALSE;
+    pd.DepthStencilState.DepthEnable = TRUE;
+    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pd.DepthStencilState.StencilEnable = TRUE;
+    pd.DepthStencilState.StencilReadMask = 0xFF;
+    pd.DepthStencilState.StencilWriteMask = 0xFF;
+    const D3D12_STENCIL_OP sop = use_stencil_ref ? D3D12_STENCIL_OP_REPLACE : D3D12_STENCIL_OP_ZERO;
+    pd.DepthStencilState.FrontFace.StencilFailOp = sop;
+    pd.DepthStencilState.FrontFace.StencilDepthFailOp = sop;
+    pd.DepthStencilState.FrontFace.StencilPassOp = sop;
+    pd.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pd.DepthStencilState.BackFace = pd.DepthStencilState.FrontFace;
+    pd.SampleMask = UINT_MAX;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 0;
+    pd.DSVFormat = dsv_fmt;
+    pd.SampleDesc.Count = sample_count;
+    dev::CountAlloc();
+    if (FAILED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&main_slot)))) return false;
+  }
+  if (!use_stencil_ref && !o.depth_copy_stencil_pso[out_fmt_idx][out_ms_idx][0]) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = o.depth_copy_rs.Get();
+    pd.VS.pShaderBytecode = depth_copy_shaders::fullscreen_cw_vs;
+    pd.VS.BytecodeLength = sizeof(depth_copy_shaders::fullscreen_cw_vs);
+    if (sample_count == 1) {
+      pd.PS.pShaderBytecode = depth_copy_shaders::kStencilBit1xPs;
+      pd.PS.BytecodeLength = sizeof(depth_copy_shaders::kStencilBit1xPs);
+    } else {
+      pd.PS.pShaderBytecode = depth_copy_shaders::kStencilBitMsPs;
+      pd.PS.BytecodeLength = sizeof(depth_copy_shaders::kStencilBitMsPs);
+    }
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = FALSE;
+    pd.DepthStencilState.DepthEnable = FALSE;
+    pd.DepthStencilState.StencilEnable = TRUE;
+    pd.DepthStencilState.StencilReadMask = 0xFF;
+    pd.DepthStencilState.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+    pd.DepthStencilState.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+    pd.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+    pd.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pd.DepthStencilState.BackFace = pd.DepthStencilState.FrontFace;
+    pd.SampleMask = UINT_MAX;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 0;
+    pd.DSVFormat = dsv_fmt;
+    pd.SampleDesc.Count = sample_count;
+    for (uint32_t b = 0; b < 8; ++b) {
+      pd.DepthStencilState.StencilWriteMask = UINT8(1u << b);
+      dev::CountAlloc();
+      if (FAILED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&o.depth_copy_stencil_pso[out_fmt_idx][out_ms_idx][b])))) {
+        for (uint32_t j = 0; j < b; ++j) o.depth_copy_stencil_pso[out_fmt_idx][out_ms_idx][j].Reset();
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void RecordDepthBandCopies(D3D12CommandProcessor& cp, ID3D12GraphicsCommandList* l, ID3D12Device* device,
+                           const std::vector<WholeItem>& wholes, bool restore, bool use_stencil_ref,
+                           neutral::CopyTally& tally) {
+  PassObjects& o = St().obj;
+  bool bound = false;
+  uint32_t slot = 0;
+  const D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_base = o.depth_copy_srv_heap->GetCPUDescriptorHandleForHeapStart();
+  const D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_base = o.depth_copy_srv_heap->GetGPUDescriptorHandleForHeapStart();
+  const D3D12_CPU_DESCRIPTOR_HANDLE dsv_cpu_base = o.depth_copy_dsv_heap->GetCPUDescriptorHandleForHeapStart();
+  for (const WholeItem& w : wholes) {
+    if (!w.depth_band) continue;
+    const uint32_t s_idx = slot++;
+    int fmt_idx = -1, ms_idx = -1;
+    if (!EnsureDepthCopyPsos(cp, device, w.format, w.sample_count, use_stencil_ref, fmt_idx, ms_idx)) continue;
+    if (!bound) {
+      ID3D12DescriptorHeap* heaps[1] = {o.depth_copy_srv_heap.Get()};
+      l->SetDescriptorHeaps(1, heaps);
+      l->SetGraphicsRootSignature(o.depth_copy_rs.Get());
+      l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      if (!use_stencil_ref) l->OMSetStencilRef(0xFF);
+      bound = true;
+    }
+    ID3D12Resource* src = restore ? w.copy : w.resource;
+    ID3D12Resource* dst = restore ? w.resource : w.copy;
+    const bool is_d24 = (w.format == DXGI_FORMAT_R24G8_TYPELESS);
+    const DXGI_FORMAT depth_srv_fmt =
+        is_d24 ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    const DXGI_FORMAT stencil_srv_fmt =
+        is_d24 ? DXGI_FORMAT_X24_TYPELESS_G8_UINT : DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    const DXGI_FORMAT dsv_fmt = is_d24 ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    const uint32_t srv_base_idx = s_idx * 4u + (restore ? 2u : 0u);
+    const uint32_t dsv_idx = s_idx * 2u + (restore ? 1u : 0u);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srv0 = {srv_cpu_base.ptr + SIZE_T(srv_base_idx) * o.heap_increment};
+    D3D12_CPU_DESCRIPTOR_HANDLE srv1 = {srv_cpu_base.ptr + SIZE_T(srv_base_idx + 1u) * o.heap_increment};
+    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = {srv_gpu_base.ptr + UINT64(srv_base_idx) * o.heap_increment};
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv_cpu = {dsv_cpu_base.ptr + SIZE_T(dsv_idx) * o.depth_dsv_increment};
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Format = depth_srv_fmt;
+    if (w.sample_count == 1) {
+      sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      sd.Texture2D.MipLevels = 1;
+      sd.Texture2D.PlaneSlice = 0;
+    } else {
+      sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    }
+    device->CreateShaderResourceView(src, &sd, srv0);
+
+    sd.Format = stencil_srv_fmt;
+    if (w.sample_count == 1) {
+      sd.Texture2D.PlaneSlice = 1;
+    }
+    device->CreateShaderResourceView(src, &sd, srv1);
+
+    D3D12_DEPTH_STENCIL_VIEW_DESC dd = {};
+    dd.Format = dsv_fmt;
+    dd.ViewDimension = (w.sample_count == 1) ? D3D12_DSV_DIMENSION_TEXTURE2D : D3D12_DSV_DIMENSION_TEXTURE2DMS;
+    device->CreateDepthStencilView(dst, &dd, dsv_cpu);
+
+    D3D12_VIEWPORT vp = {0.0f, float(w.box_top), float(w.box_w), float(w.box_bottom - w.box_top), 0.0f, 1.0f};
+    D3D12_RECT rect = {0, LONG(w.box_top), LONG(w.box_w), LONG(w.box_bottom)};
+    l->SetPipelineState(o.depth_copy_pso[fmt_idx][ms_idx].Get());
+    l->SetGraphicsRootDescriptorTable(0, srv_gpu);
+    l->OMSetRenderTargets(0, nullptr, FALSE, &dsv_cpu);
+    l->RSSetViewports(1, &vp);
+    l->RSSetScissorRects(1, &rect);
+    l->DrawInstanced(3, 1, 0, 0);
+    if (!use_stencil_ref) {
+      for (uint32_t b = 0; b < 8; ++b) {
+        const UINT mask = 1u << b;
+        l->SetPipelineState(o.depth_copy_stencil_pso[fmt_idx][ms_idx][b].Get());
+        l->SetGraphicsRoot32BitConstants(1, 1, &mask, 0);
+        l->DrawInstanced(3, 1, 0, 0);
+      }
+    }
+    tally.Add(neutral::CopyClass::kRt, restore ? neutral::CopyStep::kRestore : neutral::CopyStep::kSave, w.tally);
+  }
 }
 
 bool BreakIs(const char* cls) { return std::strcmp(Latch().sw.break_class, cls) == 0; }
@@ -2068,27 +2639,21 @@ void CarryTick(KeptTick& t, uint32_t swap) {
   std::vector<StartTex>& mine = s.carry_tex[slot];
   mine.clear();  // the references of tick N-2's destinations go (their start save and pass are complete)
   s.carry_tex_swap[slot] = swap;
-  for (uint32_t i = 0; i < t.lists; ++i) {
-    ListAccess::Scan(
-        t.kept[i].stream, SIZE_MAX, [](SIZE_T) {}, [](ID3D12Resource*) {},
-        [&](const D3D12_TEXTURE_COPY_LOCATION& dst) {
-          if (!dst.pResource || dst.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) return;
-          if (dst.pResource == s.swap_in.guest_output) return;
-          for (const StartTex& x : mine) {
-            if (x.resource.Get() == dst.pResource && x.sub == dst.SubresourceIndex) return;
-          }
-          const StateRec* rec = FindRec(t, dst.pResource, dst.SubresourceIndex);
-          if (!rec || !TexDescCopyable(dst.pResource->GetDesc(), dst.SubresourceIndex)) return;
-          StartTex x;
-          x.resource = dst.pResource;  // AddRef: held until the next kept tick's start save is replaced
-          x.sub = dst.SubresourceIndex;
-          x.state_sub = rec->subresource;
-          x.state = rec->end;
-          const size_t cap = mine.capacity();
-          mine.push_back(std::move(x));
-          Grew(mine, cap);
-        },
-        [](size_t, const D3D12_RESOURCE_TRANSITION_BARRIER&) {});
+  // Batch 4: reuse unique texture destinations collected during KeepList (eliminates redundant full stream scan).
+  // Skip swap-only frontbuffer texture (never in PIXEL_SHADER_RESOURCE; overwritten by RequestSwapTexture every tick).
+  for (const TexDestRef& td : t.tex_dests) {
+    if (!td.resource || td.resource == s.swap_in.guest_output) continue;
+    const StateRec* rec = FindRec(t, td.resource, td.sub);
+    if (!rec || IsSwapOnlyTexture(td.resource, rec, s.swap_in)) continue;
+    if (!TexDescCopyable(td.resource->GetDesc(), td.sub)) continue;
+    StartTex x;
+    x.resource = td.resource;  // AddRef: held until the next kept tick's start save is replaced
+    x.sub = td.sub;
+    x.state_sub = rec->subresource;
+    x.state = rec->end;
+    const size_t cap = mine.capacity();
+    mine.push_back(std::move(x));
+    Grew(mine, cap);
   }
 }
 
@@ -2173,13 +2738,10 @@ void TakeStartSave(D3D12CommandProcessor& cp, uint32_t swap) {
   const bool have_scaled = !sc.scaled_copies.empty();
   uint64_t tex_bytes = 0;
   for (StartTex& x : s.start_tex) {
-    const D3D12_RESOURCE_DESC desc = x.resource->GetDesc();
-    UINT rows = 0;
-    UINT64 row_bytes = 0, total = 0;
     const uint64_t offset = (tex_bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
                             ~uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
-    device->GetCopyableFootprints(&desc, x.sub, 1, offset, &x.footprint, &rows, &row_bytes, &total);
-    if (!total || total == UINT64_MAX) {
+    uint64_t total = 0;
+    if (!TexFootprintCached(device, x.resource.Get(), x.sub, offset, x.footprint, total)) {
       x.resource.Reset();  // left out: tick N's pass stands down if it writes this one
       continue;
     }
@@ -2219,9 +2781,9 @@ void TakeStartSave(D3D12CommandProcessor& cp, uint32_t swap) {
       if (!dup) PushTransition(sc.to, x.resource.Get(), x.state_sub, to_src ? x.state : kSrc, to_src ? kSrc : x.state);
     }
   };
-  // Task 5b (design 8.2): at scale > 1 a barrier pair before and after the copies (O4: none at scale 1).
-  const bool scaled_pass = area > 1;
-  if (scaled_pass) AliasPair(l);
+  // Batch 4: aliasing barriers are only needed when > 1 scaled buffer exists (3x3/4x4, never at 1x1 or 2x2).
+  const bool need_alias = have_scaled && neutral::ScaledNeedsAliasing(area);
+  if (need_alias) AliasPair(l);
   if (have_ranges) {
     PushTransition(sc.to, shm, kAll, shm_state, kSrc);
     PushTransition(sc.to, o.start_resolve.resource.Get(), kAll, kCommon, kDst);
@@ -2254,7 +2816,7 @@ void TakeStartSave(D3D12CommandProcessor& cp, uint32_t swap) {
   if (tex_bytes) PushTransition(sc.to, o.start_texture.resource.Get(), kAll, kDst, kCommon);
   tex_barriers(false);
   FlushBarriers(l, sc.to);
-  if (scaled_pass) AliasPair(l);
+  if (need_alias) AliasPair(l);
   UnitEnd(l, GpuPart::kStartSave);  // B3d: end stamp and resolve, the last commands before Close
   if (FAILED(l->Close())) {
     UnitDisarm(GpuPart::kStartSave);  // B3d (M1): recorded, never executed
@@ -2268,15 +2830,17 @@ void TakeStartSave(D3D12CommandProcessor& cp, uint32_t swap) {
   s.start_swap = swap;
 }
 
-// Records the pass of the closing tick `swap` into the unit's lists, executes them back to back and signals the unit's
-// fence once (brief rev 2 M5); never waits. On a stand-down, `text` names the reason and nothing is submitted.
-neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, size_t text_size) {
+// Batch 4: Records 1..extra_count bracketed predicted passes of the closing tick `swap` (save once, replay each
+// predicted frame with rewind between passes, restore once), executes them back to back and signals the unit's fence
+// once; never waits (except on shot swaps).
+neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_count, char* text, size_t text_size) {
   using neutral::PassBlock;
   UnitState& s = St();
   KeptTick& t = s.tick;
   PassScratch& sc = s.scratch;
   PassObjects& o = s.obj;
   D3D12CommandProcessor& cp = *ctx.cp;
+  if (extra_count == 0) extra_count = 1;
   auto block = [&](PassBlock b, const char* what) {
     UnitDisarm(GpuPart::kPass);  // B3d (M1): a stand-down after the begin stamp frees its pair (no-op before it)
     std::snprintf(text, text_size, "%s", what);
@@ -2300,20 +2864,17 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
   sc.tail.clear();
   SIZE_T first_unmapped = 0;
   uint32_t unmapped = 0;
-  auto add_rt = [&](const RtInfo& rt) {
-    for (const WholeItem& w : sc.wholes) {
-      if (w.resource == rt.resource) return;
-    }
-    WholeItem w;
-    w.resource = rt.resource;
-    WholeStates(t, rt.resource, rt.state, w.start, w.end);
-    const size_t cap = sc.wholes.capacity();
-    sc.wholes.push_back(w);
-    Grew(sc.wholes, cap);
-  };
-  auto rt_of = [&](const ID3D12Resource* r) -> const RtInfo* {
-    for (const RtInfo& rt : sc.rts) {
+  uint32_t rt_skipped_dead = 0;
+  uint32_t rt_skipped_cleared = 0;
+  auto rt_of = [&](const ID3D12Resource* r) -> RtInfo* {
+    for (RtInfo& rt : sc.rts) {
       if (rt.resource == r) return &rt;
+    }
+    return nullptr;
+  };
+  auto rt_of_handle = [&](SIZE_T h) -> RtInfo* {
+    for (RtInfo& rt : sc.rts) {
+      if (rt.draw == h || rt.load == h) return &rt;
     }
     return nullptr;
   };
@@ -2322,22 +2883,53 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     const size_t limit = i == t.swap_tail_list ? t.swap_tail_elements : SIZE_MAX;
     walk_ok = walk_ok && ListAccess::Scan(
         t.kept[i].stream, limit,
+        [&](SIZE_T h, bool full_flags, UINT num_rects, const D3D12_RECT* rects) {
+          if (!h || RtcAccess::IsNullRtv(*rtc, h)) return;
+          RtInfo* rt = rt_of_handle(h);
+          if (!rt) {
+            if (!unmapped++) first_unmapped = h;
+            return;
+          }
+          rt->written = true;
+          if (rt->first_use == 0) {
+            bool covers = false;
+            if (full_flags) {
+              if (num_rects == 0) {
+                covers = true;
+              } else if (rt->have_band && rects) {
+                for (UINT ri = 0; ri < num_rects; ++ri) {
+                  if (neutral::ClearRectCoversBand(rects[ri].left, rects[ri].top, rects[ri].right, rects[ri].bottom,
+                                                   rt->width, rt->owned_top, rt->owned_bottom)) {
+                    covers = true;
+                    break;
+                  }
+                }
+              }
+            }
+            rt->first_use = covers ? 1u : 2u;
+          }
+        },
         [&](SIZE_T h) {
           if (!h || RtcAccess::IsNullRtv(*rtc, h)) return;
-          for (const RtInfo& rt : sc.rts) {
-            if (rt.draw == h || rt.load == h) {
-              add_rt(rt);
-              return;
-            }
+          RtInfo* rt = rt_of_handle(h);
+          if (!rt) {
+            if (!unmapped++) first_unmapped = h;
+            return;
           }
-          if (!unmapped++) first_unmapped = h;
+          rt->written = true;
+          if (rt->first_use == 0) rt->first_use = 2u;
         },
         [&](ID3D12Resource* r) {
-          if (const RtInfo* rt = rt_of(r)) add_rt(*rt);
+          if (RtInfo* rt = rt_of(r)) {
+            rt->written = true;
+            if (rt->first_use == 0) rt->first_use = 2u;
+          }
         },
         [&](const D3D12_TEXTURE_COPY_LOCATION& dst) {
           if (!dst.pResource || dst.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) return;
           if (dst.pResource == in.guest_output || rt_of(dst.pResource)) return;
+          const StateRec* rec = FindRec(t, dst.pResource, dst.SubresourceIndex);
+          if (IsSwapOnlyTexture(dst.pResource, rec, in)) return;
           for (const TexItem& x : sc.texs) {
             if (x.resource == dst.pResource && x.sub == dst.SubresourceIndex) return;
           }
@@ -2349,14 +2941,86 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
           Grew(sc.texs, cap);
         },
         [&](size_t, const D3D12_RESOURCE_TRANSITION_BARRIER& b) {
-          if (const RtInfo* rt = rt_of(b.pResource)) add_rt(*rt);
+          // If an RT transitions to an SRV or COPY_SOURCE before any full-band clear, it may be read first.
+          constexpr D3D12_RESOURCE_STATES kReadStates = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                                        D3D12_RESOURCE_STATE_COPY_SOURCE;
+          if ((b.StateAfter & kReadStates) != 0) {
+            if (RtInfo* rt = rt_of(b.pResource)) {
+              if (rt->first_use == 0) rt->first_use = 2u;
+            }
+          }
         });
   }
+  // Build sc.wholes from written RTs that still own EDRAM tiles at end of tick and were NOT steady-state
+  // full-band-cleared-before-read (both tick N and tick N-1).
+  s.cur_cleared_rts.clear();
+  const bool have_prev_cleared = (swap > 0 && s.prev_cleared_swap == swap - 1);
+  auto was_prev_cleared = [&](ID3D12Resource* r) {
+    if (!have_prev_cleared) return false;
+    for (ID3D12Resource* p : s.prev_cleared_rts) {
+      if (p == r) return true;
+    }
+    return false;
+  };
+  const bool use_stencil_ref = RtcAccess::UseStencilRefOutput(*rtc);
+  uint32_t depth_band_slots = 0;
+  for (const RtInfo& rt : sc.rts) {
+    if (!rt.written) continue;
+    if (!rt.owns_edram) {
+      ++rt_skipped_dead;
+      continue;
+    }
+    if (rt.first_use == 1u) {
+      const size_t ccap = s.cur_cleared_rts.capacity();
+      s.cur_cleared_rts.push_back(rt.resource);
+      Grew(s.cur_cleared_rts, ccap);
+      if (was_prev_cleared(rt.resource)) {
+        ++rt_skipped_cleared;
+        continue;
+      }
+    }
+    WholeItem w;
+    w.resource = rt.resource;
+    w.sample_count = rt.sample_count;
+    w.format = rt.format;
+    WholeStates(t, rt.resource, rt.state, w.start, w.end);
+    const bool partial_band =
+        rt.have_band && rt.owned_top < rt.owned_bottom && (rt.owned_bottom - rt.owned_top) < rt.height;
+    const bool depth_band_worthwhile =
+        partial_band && (use_stencil_ref || (rt.owned_bottom - rt.owned_top) * 2u <= rt.height);
+    if (!rt.is_depth && rt.sample_count <= 1 && partial_band) {
+      w.sub_box = true;
+      w.box_w = rt.width;
+      w.box_top = rt.owned_top;
+      w.box_bottom = rt.owned_bottom;
+      w.full_h = rt.height;
+    } else if (rt.is_depth && depth_band_worthwhile && depth_band_slots < kDepthCopyMaxSlots &&
+               (rt.sample_count == 1 || rt.sample_count == 2 || rt.sample_count == 4) &&
+               (rt.format == DXGI_FORMAT_R24G8_TYPELESS || rt.format == DXGI_FORMAT_R32G8X24_TYPELESS) &&
+               (rt.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+               (rt.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) {
+      int fi = -1, mi = -1;
+      if (EnsureDepthCopyPsos(cp, device, rt.format, rt.sample_count, use_stencil_ref, fi, mi)) {
+        w.depth_band = true;
+        w.box_w = rt.width;
+        w.box_top = rt.owned_top;
+        w.box_bottom = rt.owned_bottom;
+        w.full_h = rt.height;
+        ++depth_band_slots;
+      }
+    }
+    const size_t cap = sc.wholes.capacity();
+    sc.wholes.push_back(w);
+    Grew(sc.wholes, cap);
+  }
+  s.prev_cleared_rts.swap(s.cur_cleared_rts);
+  s.prev_cleared_swap = swap;
   // The tail (barriers after the mark in the last list): the state the replay leaves each in, and its S_end.
   const size_t mark = t.swap_tail_elements;
   walk_ok = walk_ok && ListAccess::Scan(
-      t.kept[t.swap_tail_list].stream, SIZE_MAX, [](SIZE_T) {}, [](ID3D12Resource*) {},
-      [](const D3D12_TEXTURE_COPY_LOCATION&) {},
+      t.kept[t.swap_tail_list].stream, SIZE_MAX, [](SIZE_T, bool, UINT, const D3D12_RECT*) {}, [](SIZE_T) {},
+      [](ID3D12Resource*) {}, [](const D3D12_TEXTURE_COPY_LOCATION&) {},
       [&](size_t at, const D3D12_RESOURCE_TRANSITION_BARRIER& b) {
         if (at < mark) return;
         for (const TailItem& x : sc.tail) {
@@ -2373,25 +3037,22 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
         Grew(sc.tail, cap);
       });
   if (!walk_ok) return block(PassBlock::kMalformed, "no pass: malformed stream");
-  // Texture destinations: R12 states and footprints in the save buffer.
+  // Texture destinations: R12 states and footprints in the save buffer (using cached footprints).
   uint32_t not_copyable = 0;
   uint64_t tex_bytes = 0;
   for (TexItem& x : sc.texs) {
     const StateRec* rec = FindRec(t, x.resource, x.sub);
-    const D3D12_RESOURCE_DESC desc = x.resource->GetDesc();
-    if (!rec || !TexDescCopyable(desc, x.sub)) {
+    if (!rec) {
       ++not_copyable;
       continue;
     }
     x.state_sub = rec->subresource;
     x.start = rec->start;
     x.end = rec->end;
-    UINT rows = 0;
-    UINT64 row_bytes = 0, total = 0;
     const uint64_t offset = (tex_bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
                             ~uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
-    device->GetCopyableFootprints(&desc, x.sub, 1, offset, &x.footprint, &rows, &row_bytes, &total);
-    if (!total || total == UINT64_MAX) {
+    uint64_t total = 0;
+    if (!TexFootprintCached(device, x.resource, x.sub, offset, x.footprint, total)) {
       ++not_copyable;
       continue;
     }
@@ -2493,7 +3154,10 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     return block(PassBlock::kObjects, "no pass: previous pass in flight");
   }
   D3D12_RESOURCE_STATES edram_tracked = D3D12_RESOURCE_STATE_COMMON;
-  ID3D12Resource* edram = RtcAccess::Edram(*rtc, edram_tracked);
+  // Batch 4: on Path::kHostRenderTargets (RTV), edram_buffer_ is transient scratch only (dumped immediately before
+  // Resolve, never persistent across frames); only save/restore it on the ROV (kPixelShaderInterlock) path.
+  const bool edram_needed = !RtcAccess::IsHostRenderTargetsPath(*rtc);
+  ID3D12Resource* edram = edram_needed ? RtcAccess::Edram(*rtc, edram_tracked) : nullptr;
   const uint64_t edram_bytes = edram ? edram->GetDesc().Width : 0;
   // Task 5b: the scaled class's copies (i), and the readback downscale buffer whole (ii, V97 O6), at scale > 1 only.
   uint64_t pass_clipped = 0;
@@ -2508,6 +3172,8 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     }
   }
   const bool have_scaled = !sc.scaled_copies.empty();
+  // Batch 4: aliasing barriers are only needed when > 1 scaled buffer exists (never at 1x1 or 2x2).
+  const bool need_alias = have_scaled && neutral::ScaledNeedsAliasing(area);
   uint64_t downscale_bytes = 0;
   ID3D12Resource* downscale = scaled_pass ? CpAccess::Downscale(cp, downscale_bytes) : nullptr;
   if (!downscale_bytes) downscale = nullptr;
@@ -2516,7 +3182,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
   if (!EnsureImage(in.width, in.height) ||
       !EnsureBuffer(o.save_resolve, range_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON) ||
       !EnsureBuffer(o.save_texture, tex_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON) ||
-      !EnsureBuffer(o.save_edram, edram_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON) ||
+      (edram && !EnsureBuffer(o.save_edram, edram_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)) ||
       (have_scaled &&
        !EnsureBuffer(o.save_scaled, scaled_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)) ||
       (downscale &&
@@ -2526,8 +3192,11 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
   ID3D12Resource* save_scaled = o.save_scaled.resource.Get();
   ID3D12Resource* save_downscale = o.save_downscale.resource.Get();
   for (WholeItem& w : sc.wholes) {
-    w.copy = RtCopyFor(w.resource, w.tally);  // fix round 1 (review M2): the RT bytes cached with the copy
-    if (!w.copy) return block(PassBlock::kObjects, "no pass: objects (rt copy)");
+    w.rt_copy_idx = RtCopyFor(w.resource, w.copy, w.tally);  // fix round 1 (review M2): the RT bytes cached with the copy
+    if (w.rt_copy_idx == SIZE_MAX || !w.copy) return block(PassBlock::kObjects, "no pass: objects (rt copy)");
+    if ((w.sub_box || w.depth_band) && w.full_h > 0 && w.tally > 0) {
+      w.tally = (w.tally * uint64_t(w.box_bottom - w.box_top)) / w.full_h;
+    }
   }
   // (4c, M4 second half) a shot swap (n or n - 1 in DOA4_UF_SHOTS, as real_<n>) with Instrumented(): the readback.
   const dev::Switches& sw = Latch().sw;
@@ -2579,20 +3248,85 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     }
   };
   if (FAILED(o.allocator->Reset())) return block(PassBlock::kObjects, "no pass: allocator reset");
-  // List 0: states S_end -> S_start (R12), then the saves of resolve, texture (end content), edram and rt.
-  ID3D12GraphicsCommandList* pre = PassList(0);
+  neutral::CopyTally& tally = s.tally;
+  tally.Reset();
+  auto copy_whole = [](ID3D12GraphicsCommandList* l, const WholeItem& w, bool restore) {
+    ID3D12Resource* dst = restore ? w.resource : w.copy;
+    ID3D12Resource* src = restore ? w.copy : w.resource;
+    if (w.buffer) {
+      l->CopyBufferRegion(dst, 0, src, 0, w.bytes);
+    } else if (w.sub_box) {
+      D3D12_TEXTURE_COPY_LOCATION dloc = {}, sloc = {};
+      dloc.pResource = dst;
+      dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      dloc.SubresourceIndex = 0;
+      sloc.pResource = src;
+      sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      sloc.SubresourceIndex = 0;
+      D3D12_BOX box = {0u, w.box_top, 0u, w.box_w, w.box_bottom, 1u};
+      l->CopyTextureRegion(&dloc, 0u, w.box_top, 0u, &sloc, &box);
+    } else {
+      l->CopyResource(dst, src);
+    }
+  };
+  auto record_rewind = [&](ID3D12GraphicsCommandList* l) {
+    if (have_ranges) {
+      PushTransition(sc.to, shm, kAll, shm_start, kDst);
+      PushTransition(sc.to, start_resolve, kAll, kCommon, kSrc);
+    }
+    if (have_scaled) {
+      ScaledBufBarriers(sc, false, kDst, true);
+      PushTransition(sc.to, start_scaled, kAll, kCommon, kSrc);
+    }
+    if (have_texs) {
+      tex_barriers(false, kDst, true);
+      PushTransition(sc.to, start_texture, kAll, kCommon, kSrc);
+    }
+    FlushBarriers(l, sc.to);
+    if (have_ranges) {
+      for (const neutral::MergedRange& m : sc.ranges) {
+        l->CopyBufferRegion(shm, m.address, start_resolve, neutral::StartOffsetFor(s.start_ranges, m.address, m.length),
+                            m.length);
+        tally.Add(neutral::CopyClass::kShm, neutral::CopyStep::kRewind, m.length);
+      }
+    }
+    if (have_scaled) {
+      tally.Add(neutral::CopyClass::kScaled, neutral::CopyStep::kRewind,
+                RecordScaledCopies(l, sc, start_scaled, true, true));
+    }
+    for (const TexItem& x : sc.texs) {
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = x.footprint;
+      fp.Offset = x.start_offset;  // the same description, so the same layout at the start copy's offset
+      TexCopy(l, x.resource, x.sub, start_texture, fp, true);
+      tally.Add(neutral::CopyClass::kTexture, neutral::CopyStep::kRewind, x.bytes);
+    }
+    if (have_ranges) {
+      PushTransition(sc.to, shm, kAll, kDst, shm_start);
+      PushTransition(sc.to, start_resolve, kAll, kSrc, kCommon);
+    }
+    if (have_scaled) {
+      ScaledBufBarriers(sc, false, kDst, false);
+      PushTransition(sc.to, start_scaled, kAll, kSrc, kCommon);
+    }
+    if (have_texs) {
+      tex_barriers(false, kDst, false);
+      PushTransition(sc.to, start_texture, kAll, kSrc, kCommon);
+    }
+    FlushBarriers(l, sc.to);
+  };
+  // List 0: states S_end -> S_start (R12), then the saves of resolve, texture (end content), edram (ROV only) and live RTs.
+  uint32_t list_cursor = 0;
+  ID3D12GraphicsCommandList* pre = PassList(list_cursor++);
   if (!pre || FAILED(pre->Reset(o.allocator.Get(), nullptr))) return block(PassBlock::kObjects, "no pass: list");
   UnitBegin(pre, GpuPart::kPass, swap);  // B3d: the pass's begin stamp, the first command of pre
   for (const StateRec& r : t.states) PushTransition(sc.to, r.resource, r.subresource, r.end, r.start);
   FlushBarriers(pre, sc.to);
   // Task 5b: the copy_mb tally (pass_rules.h CopyTally), every copy below added as recorded; the tick's start save.
-  neutral::CopyTally& tally = s.tally;
-  tally.Reset();
   if (have_start) tally.Add(neutral::CopyClass::kShm, neutral::CopyStep::kStart, s.start_copied);
   tally.Clip(pass_clipped + (have_start ? s.start_clipped : 0));
   using CopyCls = neutral::CopyClass;
   using CopyStp = neutral::CopyStep;
-  if (scaled_pass) AliasPair(pre);  // Task 5b (design 8.2, O4): before the first scaled copy
+  if (need_alias) AliasPair(pre);  // Batch 4: only when > 1 scaled buffer exists (3x3/4x4, zero at 1x1/2x2)
   if (have_ranges) {
     PushTransition(sc.to, shm, kAll, shm_start, kSrc);
     PushTransition(sc.to, save_resolve, kAll, kCommon, kDst);
@@ -2609,9 +3343,26 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     tex_barriers(false, kSrc, true);
     PushTransition(sc.to, save_texture, kAll, kCommon, kDst);
   }
+  constexpr D3D12_RESOURCE_STATES kPsr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                  kDsv = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+  bool have_depth_band = false;
   for (const WholeItem& w : sc.wholes) {
-    PushTransition(sc.to, w.resource, kAll, w.start, kSrc);
-    if (w.buffer) PushTransition(sc.to, w.copy, kAll, kCommon, kDst);
+    if (w.depth_band) {
+      have_depth_band = true;
+      PushTransition(sc.to, w.resource, kAll, w.start, kPsr);
+      RtCopy& rc = o.rt_copies[w.rt_copy_idx];
+      PushTransition(sc.to, w.copy, kAll, rc.state, kDsv);
+      rc.state = kDsv;
+    } else {
+      PushTransition(sc.to, w.resource, kAll, w.start, kSrc);
+      if (w.buffer) {
+        PushTransition(sc.to, w.copy, kAll, kCommon, kDst);
+      } else {
+        RtCopy& rc = o.rt_copies[w.rt_copy_idx];
+        PushTransition(sc.to, w.copy, kAll, rc.state, kDst);
+        rc.state = kDst;
+      }
+    }
   }
   FlushBarriers(pre, sc.to);
   if (have_ranges) {
@@ -2630,140 +3381,114 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     tally.Add(CopyCls::kTexture, CopyStp::kSave, x.bytes);
   }
   for (const WholeItem& w : sc.wholes) {
-    if (w.buffer) {
-      pre->CopyBufferRegion(w.copy, 0, w.resource, 0, w.bytes);
-    } else {
-      pre->CopyResource(w.copy, w.resource);
-    }
+    if (w.depth_band) continue;
+    copy_whole(pre, w, false);
     tally.Add(w.buffer ? CopyCls::kEdram : CopyCls::kRt, CopyStp::kSave, w.tally);
   }
+  if (have_depth_band) RecordDepthBandCopies(cp, pre, device, sc.wholes, false, use_stencil_ref, tally);
   if (have_ranges) PushTransition(sc.to, shm, kAll, kSrc, shm_start);
   if (have_scaled) ScaledBufBarriers(sc, false, kSrc, false);
   if (downscale) PushTransition(sc.to, downscale, kAll, kSrc, downscale_start);
   if (have_texs) tex_barriers(false, kSrc, false);
-  for (const WholeItem& w : sc.wholes) PushTransition(sc.to, w.resource, kAll, kSrc, w.start);
-  FlushBarriers(pre, sc.to);
-  // (4b-ii) the rewind: the start content of the tick's ranges and texture destinations written back (the spike's
-  // RewindFill mx@9d961717:4215 and TexRewindFill 4384, from the start save of TakeStartSave). Task 5b: and of the
-  // scaled extents (from start_scaled); the downscale buffer has no rewind (rewritten before read within a tick).
-  if (have_ranges) {
-    PushTransition(sc.to, shm, kAll, shm_start, kDst);
-    PushTransition(sc.to, start_resolve, kAll, kCommon, kSrc);
-  }
-  if (have_scaled) {
-    ScaledBufBarriers(sc, false, kDst, true);
-    PushTransition(sc.to, start_scaled, kAll, kCommon, kSrc);
-  }
-  if (have_texs) {
-    tex_barriers(false, kDst, true);
-    PushTransition(sc.to, start_texture, kAll, kCommon, kSrc);
-  }
-  FlushBarriers(pre, sc.to);
-  if (have_ranges) {
-    for (const neutral::MergedRange& m : sc.ranges) {
-      pre->CopyBufferRegion(shm, m.address, start_resolve, neutral::StartOffsetFor(s.start_ranges, m.address, m.length),
-                            m.length);
-      tally.Add(CopyCls::kShm, CopyStp::kRewind, m.length);
+  for (const WholeItem& w : sc.wholes) {
+    if (w.depth_band) {
+      PushTransition(sc.to, w.resource, kAll, kPsr, w.start);
+      RtCopy& rc = o.rt_copies[w.rt_copy_idx];
+      PushTransition(sc.to, w.copy, kAll, rc.state, kPsr);
+      rc.state = kPsr;
+    } else {
+      PushTransition(sc.to, w.resource, kAll, kSrc, w.start);
     }
   }
-  if (have_scaled) tally.Add(CopyCls::kScaled, CopyStp::kRewind, RecordScaledCopies(pre, sc, start_scaled, true, true));
-  for (const TexItem& x : sc.texs) {
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = x.footprint;
-    fp.Offset = x.start_offset;  // the same description, so the same layout at the start copy's offset
-    TexCopy(pre, x.resource, x.sub, start_texture, fp, true);
-    tally.Add(CopyCls::kTexture, CopyStp::kRewind, x.bytes);
-  }
-  if (have_ranges) {
-    PushTransition(sc.to, shm, kAll, kDst, shm_start);
-    PushTransition(sc.to, start_resolve, kAll, kSrc, kCommon);
-  }
-  if (have_scaled) {
-    ScaledBufBarriers(sc, false, kDst, false);
-    PushTransition(sc.to, start_scaled, kAll, kSrc, kCommon);
-  }
-  if (have_texs) {
-    tex_barriers(false, kDst, false);
-    PushTransition(sc.to, start_texture, kAll, kSrc, kCommon);
-  }
   FlushBarriers(pre, sc.to);
-  // B3c (5b): the private constant copies, GPU to GPU (design 5), after the saves and rewinds (design 1's order). Each
-  // block is SplitBlock's disjoint pieces (Predict): pool spans from the kept page, predicted rows from the ring. The
-  // buffer rests in COMMON; the first copy promotes it to COPY_DEST; then it goes to the constant-buffer state before
-  // the first kept list (m6).
-  ID3D12Resource* const_copy = s.copy_cmds.empty() ? nullptr : o.const_copy.resource.Get();
-  if (const_copy) {
-    ID3D12Resource* ring = o.const_ring.resource.Get();
-    for (const CopyCmd& c : s.copy_cmds) {
-      if (c.ring) {
-        pre->CopyBufferRegion(const_copy, c.dst, ring, c.src_offset, c.bytes);  // site R: a ring run
-      } else {
-        pre->CopyBufferRegion(const_copy, c.dst, c.src, c.src_offset, c.bytes);  // site P: a pool span
-      }
-      tally.Add(CopyCls::kConst, CopyStp::kSave, c.bytes);  // fix round 1 (review M1)
-    }
-    s.pred.copies += s.copy_cmds.size();
-    PushTransition(sc.to, const_copy, kAll, kDst, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-    FlushBarriers(pre, sc.to);
+  // (4b-ii) first rewind: start content of ranges, scaled extents, and textures.
+  record_rewind(pre);
+  // Batch 4: predicted constants are CPU-staged directly into o.const_ring (upload heap, GENERIC_READ) — zero GPU
+  // CopyBufferRegion calls and zero const_copy barriers! Count ring bytes in tally for accurate reporting.
+  if (!s.ring_stage.empty()) {
+    tally.Add(CopyCls::kConst, CopyStp::kSave, s.ring_stage.size());
   }
-  if (scaled_pass) AliasPair(pre);  // Task 5b (design 8.2, O4): after the last scaled copy, before the replay
+  if (need_alias) AliasPair(pre);
   if (FAILED(pre->Close())) return block(PassBlock::kObjects, "no pass: list close");
-  // Lists 1..k: the kept lists with their R10 drops, the last one only up to the swap-tail mark.
+  // Bracketed replay loop for pass_idx = 0 .. extra_count - 1 (saves once, restores once!).
   uint32_t draw = 0;
   uint32_t replay_drops = 0;  // copies left out by the replay-time union only
   auto resolve = [&](void* handle) { return cp.GetD3D12PipelineByHandle(handle); };
-  auto cbv = [](uint32_t, UINT root, D3D12_GPU_VIRTUAL_ADDRESS address) { return PassConstantsFor(root, address); };
-  for (uint32_t i = 0; i < t.lists; ++i) {
-    const KeptList& k = t.kept[i];
-    ID3D12GraphicsCommandList* l = PassList(1 + i);
-    if (!l || FAILED(l->Reset(o.allocator.Get(), nullptr))) return block(PassBlock::kObjects, "no pass: list");
-    if (scaled_pass) AliasPair(l);  // Task 5b (design 5 (b), U1): each kept list's first command at scale > 1
-    ComPtr<ID3D12GraphicsCommandList1> l1;
-    l->QueryInterface(IID_PPV_ARGS(&l1));
-    auto drop = [&](size_t at, const ID3D12Resource* dst) {
-      bool readback_now = false;
-      for (const ID3D12Resource* r : sc.readback_now) readback_now = readback_now || (dst && r == dst);
-      const bool kept_drop = std::binary_search(k.drops.begin(), k.drops.end(), at);
-      if (readback_now && !kept_drop) ++replay_drops;
-      return neutral::DropAtReplay(kept_drop, readback_now);
-    };
-    const size_t limit = i == t.swap_tail_list ? t.swap_tail_elements : SIZE_MAX;
-    const bool ok = ListAccess::Execute(k.stream, limit, l, l1.Get(), resolve, drop, cbv, draw);
-    if (FAILED(l->Close()) || !ok) return block(PassBlock::kMalformed, "no pass: malformed stream at replay");
-  }
-  // List k+1: the swap pass into the unit's image (B1: its own barriers), the tail to S_end, the restores.
-  ID3D12GraphicsCommandList* post = PassList(1 + t.lists);
-  if (!post || FAILED(post->Reset(o.allocator.Get(), nullptr))) return block(PassBlock::kObjects, "no pass: list");
   constexpr D3D12_RESOURCE_STATES kNpsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   ID3D12Resource* inputs[3] = {in.swap_texture, in.gamma_ramp, in.use_fxaa ? in.fxaa_source : nullptr};
   auto is_input = [&](const ID3D12Resource* r) { return r && (r == inputs[0] || r == inputs[1] || r == inputs[2]); };
-  for (ID3D12Resource* r : inputs) {
-    if (!r) continue;
-    D3D12_RESOURCE_STATES at_mark = kNpsr;  // no barrier after the mark: the real swap read it as it was
-    for (const TailItem& x : sc.tail) {
-      if (x.resource == r) at_mark = x.at_mark;
+  ID3D12GraphicsCommandList* post = nullptr;
+  for (uint32_t pass_idx = 0; pass_idx < extra_count; ++pass_idx) {
+    if (pass_idx > 0) {
+      // Rewind between bracketed passes (S_end -> S_start, then rewind ranges/scaled/textures).
+      ID3D12GraphicsCommandList* mid = PassList(list_cursor++);
+      if (!mid || FAILED(mid->Reset(o.allocator.Get(), nullptr))) return block(PassBlock::kObjects, "no pass: list");
+      for (const StateRec& r : t.states) PushTransition(sc.to, r.resource, r.subresource, r.end, r.start);
+      FlushBarriers(mid, sc.to);
+      if (need_alias) AliasPair(mid);
+      record_rewind(mid);
+      if (need_alias) AliasPair(mid);
+      if (FAILED(mid->Close())) return block(PassBlock::kObjects, "no pass: list close");
     }
-    PushTransition(sc.to, r, kAll, at_mark, kNpsr);
+    s.last_cbv_valid = false;
+    auto cbv = [pass_idx](uint32_t, UINT root, D3D12_GPU_VIRTUAL_ADDRESS address) {
+      return PassConstantsFor(root, address, pass_idx);
+    };
+    for (uint32_t i = 0; i < t.lists; ++i) {
+      const KeptList& k = t.kept[i];
+      ID3D12GraphicsCommandList1* l1 = nullptr;
+      ID3D12GraphicsCommandList* l = PassList(list_cursor++, &l1);
+      if (!l || FAILED(l->Reset(o.allocator.Get(), nullptr))) return block(PassBlock::kObjects, "no pass: list");
+      // Batch 4: pre/mid already emitted AliasPair before list 0; only emit between subsequent kept lists when >1 scaled buffer exists.
+      if (need_alias && i > 0) AliasPair(l);
+      auto drop = [&](size_t at, const ID3D12Resource* dst) {
+        bool readback_now = false;
+        for (const ID3D12Resource* r : sc.readback_now) readback_now = readback_now || (dst && r == dst);
+        const bool kept_drop = std::binary_search(k.drops.begin(), k.drops.end(), at);
+        if (readback_now && !kept_drop) ++replay_drops;
+        return neutral::DropAtReplay(kept_drop, readback_now);
+      };
+      const size_t limit = i == t.swap_tail_list ? t.swap_tail_elements : SIZE_MAX;
+      const bool ok = ListAccess::Execute(k.stream, limit, l, l1, resolve, drop, cbv, draw);
+      if (FAILED(l->Close()) || !ok) return block(PassBlock::kMalformed, "no pass: malformed stream at replay");
+    }
+    ID3D12GraphicsCommandList* swap_l = PassList(list_cursor++);
+    if (!swap_l || FAILED(swap_l->Reset(o.allocator.Get(), nullptr))) return block(PassBlock::kObjects, "no pass: list");
+    for (ID3D12Resource* r : inputs) {
+      if (!r) continue;
+      D3D12_RESOURCE_STATES at_mark = kNpsr;
+      for (const TailItem& x : sc.tail) {
+        if (x.resource == r) at_mark = x.at_mark;
+      }
+      PushTransition(sc.to, r, kAll, at_mark, kNpsr);
+    }
+    FlushBarriers(swap_l, sc.to);
+    CpAccess::RecordSwapPass(cp, swap_l, in, o.heap.Get(), o.heap_increment, o.image.Get());
+    if (shot && pass_idx == 0) {
+      PushTransition(sc.to, o.image.Get(), kAll, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrc);
+      FlushBarriers(swap_l, sc.to);
+      D3D12_TEXTURE_COPY_LOCATION dst = {};
+      dst.pResource = o.readback.resource.Get();
+      dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      dst.PlacedFootprint = shot_footprint;
+      D3D12_TEXTURE_COPY_LOCATION src = {};
+      src.pResource = o.image.Get();
+      src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      src.SubresourceIndex = 0;
+      swap_l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      PushTransition(sc.to, o.image.Get(), kAll, kSrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      FlushBarriers(swap_l, sc.to);
+    }
+    for (const TailItem& x : sc.tail) {
+      PushTransition(sc.to, x.resource, x.sub, is_input(x.resource) ? kNpsr : x.at_mark, x.end);
+    }
+    FlushBarriers(swap_l, sc.to);
+    if (pass_idx + 1 < extra_count) {
+      if (FAILED(swap_l->Close())) return block(PassBlock::kObjects, "no pass: list close");
+    } else {
+      post = swap_l;  // final pass's swap list appends the single restore block and closes below
+    }
   }
-  FlushBarriers(post, sc.to);
-  CpAccess::RecordSwapPass(cp, post, in, o.heap.Get(), o.heap_increment, o.image.Get());
-  if (shot) {
-    // (4c) pred_<n>: the unit's image into the readback buffer at the swap pass's end.
-    PushTransition(sc.to, o.image.Get(), kAll, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrc);
-    FlushBarriers(post, sc.to);
-    D3D12_TEXTURE_COPY_LOCATION dst = {};
-    dst.pResource = o.readback.resource.Get();
-    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    dst.PlacedFootprint = shot_footprint;
-    D3D12_TEXTURE_COPY_LOCATION src = {};
-    src.pResource = o.image.Get();
-    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    src.SubresourceIndex = 0;
-    post->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    PushTransition(sc.to, o.image.Get(), kAll, kSrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    FlushBarriers(post, sc.to);
-  }
-  for (const TailItem& x : sc.tail) PushTransition(sc.to, x.resource, x.sub, is_input(x.resource) ? kNpsr : x.at_mark, x.end);
-  FlushBarriers(post, sc.to);
   // Restores: every saved class except the one DOA4_UF_BREAK names (its unit buffer still goes back to COMMON).
   const bool skip_resolve = BreakIs("resolve"), skip_texture = BreakIs("texture"), skip_edram = BreakIs("edram"),
              skip_rt = BreakIs("rt"), skip_scaled = BreakIs("scaled");  // Task 5b: `scaled` skips (i) and (ii)
@@ -2772,7 +3497,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     dev::Log("break %s: restore skipped", Latch().sw.break_class);
   }
   auto skip_whole = [&](const WholeItem& w) { return w.buffer ? skip_edram : skip_rt; };
-  if (scaled_pass) AliasPair(post);  // Task 5b (design 8.2, O4): before the restores
+  if (need_alias) AliasPair(post);
   if (have_ranges) {
     if (!skip_resolve) PushTransition(sc.to, shm, kAll, shm_end, kDst);
     PushTransition(sc.to, save_resolve, kAll, kDst, kSrc);
@@ -2790,8 +3515,21 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     PushTransition(sc.to, save_texture, kAll, kDst, kSrc);
   }
   for (const WholeItem& w : sc.wholes) {
-    if (!skip_whole(w)) PushTransition(sc.to, w.resource, kAll, w.end, kDst);
-    PushTransition(sc.to, w.copy, kAll, kDst, kSrc);
+    if (w.depth_band) {
+      if (!skip_whole(w)) PushTransition(sc.to, w.resource, kAll, w.end, kDsv);
+      RtCopy& rc = o.rt_copies[w.rt_copy_idx];
+      PushTransition(sc.to, w.copy, kAll, rc.state, kPsr);
+      rc.state = kPsr;
+    } else {
+      if (!skip_whole(w)) PushTransition(sc.to, w.resource, kAll, w.end, kDst);
+      if (w.buffer) {
+        PushTransition(sc.to, w.copy, kAll, kDst, kSrc);
+      } else {
+        RtCopy& rc = o.rt_copies[w.rt_copy_idx];
+        PushTransition(sc.to, w.copy, kAll, rc.state, kSrc);
+        rc.state = kSrc;
+      }
+    }
   }
   FlushBarriers(post, sc.to);
   if (have_ranges && !skip_resolve) {
@@ -2814,14 +3552,11 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     }
   }
   for (const WholeItem& w : sc.wholes) {
-    if (skip_whole(w)) continue;
-    if (w.buffer) {
-      post->CopyBufferRegion(w.resource, 0, w.copy, 0, w.bytes);
-    } else {
-      post->CopyResource(w.resource, w.copy);
-    }
+    if (w.depth_band || skip_whole(w)) continue;
+    copy_whole(post, w, true);
     tally.Add(w.buffer ? CopyCls::kEdram : CopyCls::kRt, CopyStp::kRestore, w.tally);
   }
+  if (have_depth_band && !skip_rt) RecordDepthBandCopies(cp, post, device, sc.wholes, true, use_stencil_ref, tally);
   if (have_ranges) {
     if (!skip_resolve) PushTransition(sc.to, shm, kAll, kDst, shm_end);
     PushTransition(sc.to, save_resolve, kAll, kSrc, kCommon);
@@ -2839,39 +3574,41 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, char* text, siz
     PushTransition(sc.to, save_texture, kAll, kSrc, kCommon);
   }
   for (const WholeItem& w : sc.wholes) {
-    if (!skip_whole(w)) PushTransition(sc.to, w.resource, kAll, kDst, w.end);
-    PushTransition(sc.to, w.copy, kAll, kSrc, w.buffer ? kCommon : kDst);
+    if (w.depth_band) {
+      if (!skip_whole(w)) PushTransition(sc.to, w.resource, kAll, kDsv, w.end);
+    } else {
+      if (!skip_whole(w)) PushTransition(sc.to, w.resource, kAll, kDst, w.end);
+      if (w.buffer) {
+        PushTransition(sc.to, w.copy, kAll, kSrc, kCommon);
+      } else {
+        RtCopy& rc = o.rt_copies[w.rt_copy_idx];
+        PushTransition(sc.to, w.copy, kAll, rc.state, kDst);
+        rc.state = kDst;
+      }
+    }
   }
-  // B3c (5b): the private copies back to COMMON (the state they rest in; decay would do the same).
-  if (const_copy) PushTransition(sc.to, const_copy, kAll, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, kCommon);
   FlushBarriers(post, sc.to);
-  if (scaled_pass) AliasPair(post);  // Task 5b (design 8.2, O4): after the restores, before the end stamp
-  // Design 1's closing "S_start -> S_end": the replay itself left every resource at S_end, and the tail resources were
-  // moved there above, so no further push is recorded.
+  if (need_alias) AliasPair(post);
   UnitEnd(post, GpuPart::kPass);  // B3d: end stamp and resolve, the last commands of post before its Close
   if (FAILED(post->Close())) return block(PassBlock::kObjects, "no pass: list close");
   // Back to back, one signal, no wait.
   ID3D12CommandList* lists[64];
-  const uint32_t count = t.lists + 2;
+  const uint32_t count = list_cursor;
   if (count > 64) return block(PassBlock::kObjects, "no pass: too many lists");
   for (uint32_t i = 0; i < count; ++i) lists[i] = o.lists[i].Get();
   queue->ExecuteCommandLists(count, lists);
   const uint64_t pass_value = o.marks.Signal(true);
   queue->Signal(o.fence.Get(), pass_value);
+  s.pass_extra_ring[swap & 15u] = extra_count;
   UnitSubmitted(GpuPart::kPass, pass_value);  // B3d (M1): submitted with the value its Signal used
   if (Dev() && replay_drops) dev::Log("swap %u replay-time readback drops %u", swap, replay_drops);
   if (shot) {
-    // Task 5b (design 7), fix round 1 (review M2): the pass's copied bytes per class, its tick's start save and the
-    // clipped bytes (O7, the start save's plus the pass's), on DOA4_UF_SHOTS swaps only (never timing runs: ufrun.py
-    // refuses shots with --quiet), inside the shot's excluded span. Every made pass's tally goes to the exit totals and
-    // copy_mb in MakePredicted, after pass_cpu_ms is read.
-    // The shot swap's one CPU wait (brief rev 2 M3: shot runs are never timing runs), then pred_<n>.png with
-    // real_<n>'s conversion (D3D12Presenter::CaptureGuestOutput, d3d12_presenter.cpp 380-396). B3c (5c): the wait,
-    // the save and its drain are left out of pass_cpu_ms.
     const int64_t shot_start = neutral::StampNow();
-    char text[256];
-    neutral::CopyTallyText(tally, text, sizeof(text));
-    dev::Log("swap %u copied %s", swap, text);
+    char copy_text[256];
+    neutral::CopyTallyText(tally, copy_text, sizeof(copy_text));
+    dev::Log("swap %u copied %s", swap, copy_text);
+    dev::Log("swap %u rt_filter live_wholes=%zu skipped_dead=%u skipped_cleared=%u edram_skipped=%d extra=%u", swap,
+             sc.wholes.size(), rt_skipped_dead, rt_skipped_cleared, edram_needed ? 0 : 1, extra_count);
     if (WaitPass(o.marks.last_signal)) {
       SavePred(swap, o.readback.resource.Get(), shot_footprint);
     } else {
@@ -2933,60 +3670,78 @@ StandDown PredictBlock(uint32_t swap, StandDown reason, const char* text, bool& 
 }
 
 // Runs inside Pass after FirstBlock(f) returned kNone and before RecordPass (brief rev 2 M3): the tick is kept and
-// closed, and its StartTick waited for the previous pass, so the private copies and the ring are free.
-StandDown Predict(const Context& ctx, uint32_t swap, float t) {
+// closed, and its StartTick waited for the previous pass, so the ring is free.
+// Batch 4: zero-alloc pairing + cached O(N) camera + direct CPU-staged constant upload (zero GPU CopyBufferRegion calls).
+StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float single_t) {
   UnitState& s = St();
   KeptTick& tk = s.tick;
   s.tick_pred = UnitState::TickPred{};
-  const CaptureSlot& cn = s.caps[swap % kCaptureSlots];
+  s.const_pass_stride = 0;
+  s.last_cbv_valid = false;
+  CaptureSlot& cn = s.caps[swap % kCaptureSlots];
   if (!neutral::SlotValidFor(cn.swap, swap, 0) || cn.draws.size() != tk.draws.size()) {
     static bool logged = false;  // an escalation (M3): the kept, closed tick has no capture of its own
     return PredictBlock(swap, StandDown::kPassFailed, "no pass: capture slot invalid", logged);
   }
-  const CaptureSlot& cp1 = s.caps[(swap + 2) % kCaptureSlots];  // tick N - 1's
+  CaptureSlot& cp1 = s.caps[(swap + 2) % kCaptureSlots];  // tick N - 1's
   if (!neutral::SlotValidFor(cp1.swap, swap, 1)) {
     ++s.pred.noprevtick;
     return PredictBlock(swap, StandDown::kNoPrevTick, "no pass: no previous tick", s.noprev_logged);
   }
   const CaptureSlot& cp2 = s.caps[(swap + 1) % kCaptureSlots];  // tick N - 2's
-  // reversing needs N - 2's capture and the N-1 -> N-2 array computed at swap - 1 (M3); else its cell is empty.
+  const bool need_reversing = Dev() || Latch().damp < 1.0;
   const uint32_t prev_parity = (swap + 1) & 1;
-  const bool have_pp = neutral::SlotValidFor(cp2.swap, swap, 2) &&
+  const bool have_pp = need_reversing && neutral::SlotValidFor(cp2.swap, swap, 2) &&
                        neutral::SlotValidFor(s.partners_swap[prev_parity], swap, 1);
   BuildViews(s.views[0], cn);
   BuildViews(s.views[1], cp1);
   if (have_pp) BuildViews(s.views[2], cp2);
   const std::vector<neutral::DrawConsts>& vn = s.views[0];
   const std::vector<neutral::DrawConsts>& vp = s.views[1];
-  // Pairing (pairing.h; it allocates per call: one count per call site, m8).
+  // Zero-allocation pairing using reusable PairScratch.
   std::vector<uint32_t>& partner = s.partners[swap & 1];
   const size_t partner_cap = partner.capacity();
-  dev::CountAlloc();
-  neutral::PairByConstants(vn, vp, partner);
+  const size_t cs_cap = s.pair_scratch.cur_sorted.capacity();
+  const size_t ps_cap = s.pair_scratch.prev_sorted.capacity();
+  const size_t cd_s_cap = s.pair_scratch.cands.capacity();
+  neutral::PairByConstants(vn, vp, partner, s.pair_scratch);
   Grew(partner, partner_cap);
+  Grew(s.pair_scratch.cur_sorted, cs_cap);
+  Grew(s.pair_scratch.prev_sorted, ps_cap);
+  Grew(s.pair_scratch.cands, cd_s_cap);
   s.partners_swap[swap & 1] = swap;
   UnitState::TickPred& tp = s.tick_pred;
   tp.ran = true;
-  // Camera (recorded, not acted on: no kCut or kNoCamera in B3c).
-  float cam_n[16], cam_p[16];
-  dev::CountAlloc();
-  const bool have_cam_n = neutral::SelectCamera(vn, cam_n);
-  dev::CountAlloc();
-  const bool have_cam_p = neutral::SelectCamera(vp, cam_p);
-  if (have_cam_n && have_cam_p) {
+  // Camera (cached in CaptureSlot so tick N-1 is never recomputed; O(N) hash-table SelectCamera).
+  if (!cn.cam_computed) {
+    const size_t tcap = s.cam_scratch.table.capacity(), ucap = s.cam_scratch.used_slots.capacity();
+    cn.have_cam = neutral::SelectCamera(vn, cn.cam, s.cam_scratch);
+    Grew(s.cam_scratch.table, tcap);
+    Grew(s.cam_scratch.used_slots, ucap);
+    cn.cam_computed = true;
+  }
+  if (!cp1.cam_computed) {
+    const size_t tcap = s.cam_scratch.table.capacity(), ucap = s.cam_scratch.used_slots.capacity();
+    cp1.have_cam = neutral::SelectCamera(vp, cp1.cam, s.cam_scratch);
+    Grew(s.cam_scratch.table, tcap);
+    Grew(s.cam_scratch.used_slots, ucap);
+    cp1.cam_computed = true;
+  }
+  if (cn.have_cam && cp1.have_cam) {
     tp.have_camera = true;
-    tp.camera_step = neutral::CameraStep(cam_n, cam_p);
+    tp.camera_step = neutral::CameraStep(cn.cam, cp1.cam);
   }
   if (have_pp) {
     tp.have_reversing = true;
     tp.reversing = neutral::CountReversing(vn, vp, s.views[2], partner, s.partners[prev_parity]);
   }
-  // The predicted rows: per paired draw, the registers used by it and its partner with a packed index in its block
-  // (m5), 4 components each by PredictBits (t = 0 runs the same path and returns n's bits).
+  // Predicted rows for pass 0 (at t0); extra passes (240/unlocked) compute their own t_p directly into ring_stage.
+  const float t0 = extra_count == 1 ? single_t : (1.0f / float(extra_count + 1));
+  const bool need_draw_steps = Dev();
   const size_t n = vn.size();
   const size_t bits_cap = s.pred_bits.capacity(), steps_cap = s.draw_steps.capacity(), cd_cap = s.copy_draws.capacity();
   s.pred_bits.resize(n * 48);
-  s.draw_steps.assign(n, 0.0f);
+  if (need_draw_steps) s.draw_steps.assign(n, 0.0f);
   s.copy_draws.clear();
   for (size_t i = 0; i < n; ++i) {
     const DrawNote& dn = tk.draws[i];
@@ -2996,10 +3751,12 @@ StandDown Predict(const Context& ctx, uint32_t swap, float t) {
       const uint32_t j = partner[i];
       const DrawCap& pc = cp1.draws[j];
       ++tp.paired;
-      const float step = neutral::DrawStep(vn[i], vp[j]);
-      s.draw_steps[i] = step;
-      if (!tp.have_max_step || step > tp.max_draw_step) tp.max_draw_step = step;
-      tp.have_max_step = true;
+      if (need_draw_steps) {
+        const float step = neutral::DrawStep(vn[i], vp[j]);
+        s.draw_steps[i] = step;
+        if (!tp.have_max_step || step > tp.max_draw_step) tp.max_draw_step = step;
+        tp.have_max_step = true;
+      }
       uint16_t rows = 0;
       for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
         if ((c.used & pc.used & (1u << r)) && c.packed[r] != UINT32_MAX) rows |= uint16_t(1u << r);
@@ -3009,7 +3766,7 @@ StandDown Predict(const Context& ctx, uint32_t swap, float t) {
         for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
           if (!(rows & (1u << r))) continue;
           for (uint32_t k = 0; k < 4; ++k) {
-            out[r * 4 + k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), t);
+            out[r * 4 + k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), t0);
           }
         }
         cd.rows = rows;
@@ -3019,7 +3776,7 @@ StandDown Predict(const Context& ctx, uint32_t swap, float t) {
     s.copy_draws.push_back(cd);
   }
   Grew(s.pred_bits, bits_cap);
-  Grew(s.draw_steps, steps_cap);
+  if (need_draw_steps) Grew(s.draw_steps, steps_cap);
   Grew(s.copy_draws, cd_cap);
   // One private copy per bound address, the first paired draw with rows defines it (const_copies.h PlanCopies).
   neutral::CopyCounts counts;
@@ -3034,67 +3791,59 @@ StandDown Predict(const Context& ctx, uint32_t swap, float t) {
   s.pred.unpaired += counts.unpaired;
   s.pred.no_block += counts.no_block;
   s.pred.no_rows += counts.no_rows;
-  // The copies' layout: each block at a 256-byte aligned offset, split into disjoint pool spans and ring runs; the rows
-  // staged in a heap array in the ring's order (m7).
-  const size_t cmds_cap = s.copy_cmds.capacity(), map_cap = s.copy_map.capacity(), stage_cap = s.ring_stage.capacity(),
-               pieces_cap = s.pieces.capacity();
+  // Batch 4: build 256-byte-aligned constant blocks directly in CPU staging memory (ring_stage) from tk.vc_cpu_buf,
+  // patching predicted float4 rows in L1 cache, then upload with ONE memcpy to o.const_ring (zero GPU CopyBufferRegion).
+  const size_t map_cap = s.copy_map.capacity(), stage_cap = s.ring_stage.capacity();
   s.copy_cmds.clear();
   s.copy_map.clear();
-  s.ring_stage.clear();
   uint64_t copy_bytes = 0;
-  uint64_t ring_rows = 0;
   for (const neutral::CopyDef& def : s.copy_defs) {
     const DrawNote& dn = tk.draws[def.draw];
-    const neutral::CopyDraw& cd = s.copy_draws[def.draw];
-    const DrawCap& c = cn.draws[def.draw];
-    uint32_t idx[neutral::kPredRegCount], reg[neutral::kPredRegCount];
-    uint32_t m = 0;
-    for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
-      if (!(cd.rows & (1u << r))) continue;
-      uint32_t x = m++;
-      for (; x > 0 && idx[x - 1] > c.packed[r]; --x) {
-        idx[x] = idx[x - 1];
-        reg[x] = reg[x - 1];
-      }
-      idx[x] = c.packed[r];
-      reg[x] = r;
-    }
-    if (!neutral::SplitBlock(uint32_t(dn.cb_size), std::span<const uint32_t>(idx, m), s.pieces)) {
-      ++s.pred.split_refused;  // a caller defect (m10): logged; the address keeps its recorded constants
-      if (Dev()) dev::Log("swap %u split refused: size %zu rows %u", swap, dn.cb_size, m);
-      continue;
-    }
+    if (dn.cb_cpu_offset == SIZE_MAX || dn.cb_cpu_offset + dn.cb_size > tk.vc_cpu_buf.size()) continue;
     const uint64_t dst = (copy_bytes + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
                          ~uint64_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
     copy_bytes = dst + dn.cb_size;
-    uint32_t row_at = 0;  // the next of this block's sorted rows
-    for (const neutral::CopyPiece& piece : s.pieces) {
-      CopyCmd cmd;
-      cmd.ring = piece.ring;
-      if (piece.ring) {
-        cmd.dst = dst + uint64_t(piece.first) * 16;
-        cmd.src_offset = (ring_rows + row_at) * 16;
-        cmd.bytes = uint64_t(piece.count) * 16;
-        row_at += piece.count;
-      } else {
-        cmd.src = dn.cb_resource;
-        cmd.dst = dst + piece.first;
-        cmd.src_offset = dn.cb_offset + piece.first;
-        cmd.bytes = piece.count;
-      }
-      s.copy_cmds.push_back(cmd);
-    }
-    for (uint32_t x = 0; x < m; ++x) {
-      const uint8_t* row = reinterpret_cast<const uint8_t*>(cd.pred + reg[x] * 4);
-      s.ring_stage.insert(s.ring_stage.end(), row, row + 16);
-    }
-    ring_rows += m;
     s.copy_map.push_back(CopyMapEntry{def.address, dst, 0});
   }
-  Grew(s.copy_cmds, cmds_cap);
+  const uint64_t pass_stride = (copy_bytes + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
+                               ~uint64_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
+  s.const_pass_stride = pass_stride;
+  const uint64_t total_ring_bytes = pass_stride * extra_count;
+  s.ring_stage.resize(size_t(total_ring_bytes));
+  if (total_ring_bytes > 0) {
+    for (uint32_t pass_idx = 0; pass_idx < extra_count; ++pass_idx) {
+      const float t_p = extra_count == 1 ? single_t : float(pass_idx + 1) / float(extra_count + 1);
+      const uint64_t pass_base = uint64_t(pass_idx) * pass_stride;
+      size_t map_i = 0;
+      for (const neutral::CopyDef& def : s.copy_defs) {
+        const DrawNote& dn = tk.draws[def.draw];
+        if (dn.cb_cpu_offset == SIZE_MAX || dn.cb_cpu_offset + dn.cb_size > tk.vc_cpu_buf.size()) continue;
+        const uint64_t dst = pass_base + s.copy_map[map_i++].dst;
+        uint8_t* block_out = s.ring_stage.data() + dst;
+        std::memcpy(block_out, tk.vc_cpu_buf.data() + dn.cb_cpu_offset, dn.cb_size);
+        const neutral::CopyDraw& cd = s.copy_draws[def.draw];
+        const DrawCap& c = cn.draws[def.draw];
+        if (pass_idx == 0) {
+          for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
+            if (!(cd.rows & (1u << r))) continue;
+            std::memcpy(block_out + size_t(c.packed[r]) * 16, cd.pred + r * 4, 16);
+          }
+        } else {
+          const DrawCap& pc = cp1.draws[partner[def.draw]];
+          for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
+            if (!(cd.rows & (1u << r))) continue;
+            uint32_t row_bits[4];
+            for (uint32_t k = 0; k < 4; ++k) {
+              row_bits[k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), t_p);
+            }
+            std::memcpy(block_out + size_t(c.packed[r]) * 16, row_bits, 16);
+          }
+        }
+      }
+    }
+  }
   Grew(s.copy_map, map_cap);
   Grew(s.ring_stage, stage_cap);
-  Grew(s.pieces, pieces_cap);
   // (5c) The pair log (DOA4_UF_PAIRLOG=1): the 8 paired draws with the largest DrawStep, rank 0 the largest.
   if (Dev() && Latch().sw.pairlog) {
     uint32_t top[neutral::kPairLogTop];
@@ -3107,8 +3856,8 @@ StandDown Predict(const Context& ctx, uint32_t swap, float t) {
     }
   }
   s.vc_root = CpAccess::FloatConstantsVertexRoot(*ctx.cp);
-  if (s.copy_cmds.empty()) return StandDown::kNone;
-  // The buffers (grown only here, after StartTick's wait; checked again: a stand-down, never a wait).
+  if (s.copy_map.empty() || total_ring_bytes == 0) return StandDown::kNone;
+  // Upload ring (grown only here, after StartTick's wait; checked again: a stand-down, never a wait).
   PassObjects& o = s.obj;
   ID3D12Device* device = CpAccess::Device(*ctx.cp);
   if (!device || !EnsureObjects(device) || !ObjectsReady()) {
@@ -3119,25 +3868,31 @@ StandDown Predict(const Context& ctx, uint32_t swap, float t) {
     LogBlock(neutral::PassBlock::kObjects, swap, "no pass: previous pass in flight");
     return neutral::StandDownFor(neutral::PassBlock::kObjects);
   }
-  if (!EnsureBuffer(o.const_copy, copy_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON) ||
-      !EnsureRing(s.ring_stage.size())) {
+  if (!EnsureRing(total_ring_bytes)) {
     s.copy_map.clear();
-    s.copy_cmds.clear();
-    LogBlock(neutral::PassBlock::kObjects, swap, "no pass: objects (constant copies)");
+    s.ring_stage.clear();
+    LogBlock(neutral::PassBlock::kObjects, swap, "no pass: objects (constant ring)");
     return neutral::StandDownFor(neutral::PassBlock::kObjects);
   }
-  std::memcpy(o.ring_map, s.ring_stage.data(), s.ring_stage.size());  // the tick's one write into the ring
-  const D3D12_GPU_VIRTUAL_ADDRESS base = o.const_copy.resource->GetGPUVirtualAddress();
+  std::memcpy(o.ring_map, s.ring_stage.data(), s.ring_stage.size());  // ONE bulk write for all draws & passes
+  const D3D12_GPU_VIRTUAL_ADDRESS base = o.const_ring.resource->GetGPUVirtualAddress();
   for (CopyMapEntry& e : s.copy_map) e.copy = base + e.dst;
   return StandDown::kNone;
 }
 
-// The pass for the closing tick `swap` (scene gate true): the stand-downs, the prediction (B3c), then the pass.
+// The pass for the closing tick `swap` (scene gate true): adaptive budget guard, stand-downs, prediction, then pass.
 StandDown Pass(const Context& ctx, uint32_t swap, float t) {
   UnitState& s = St();
   s.copy_map.clear();  // no copy is bound unless (5b) ran for this pass
   s.copy_cmds.clear();
+  s.ring_stage.clear();
   s.tick_pred = UnitState::TickPred{};
+  const uint32_t target_extra = Latch().target_extra;
+  const uint32_t extra = GuardDisabled() ? target_extra : s.guard.AllowedExtraPasses(target_extra);
+  if (extra == 0) {
+    s.guard.NoteSkipped();
+    return StandDown::kNoHeadroom;
+  }
   uint32_t scale_x = 1, scale_y = 1;
   const neutral::PassFacts f = BasicFacts(ctx, swap, scale_x, scale_y);
   const neutral::PassBlock b = neutral::FirstBlock(f);
@@ -3147,14 +3902,15 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
     LogBlock(b, swap, text);
     return neutral::StandDownFor(b);
   }
-  const StandDown pb = Predict(ctx, swap, t);
+  const StandDown pb = Predict(ctx, swap, extra, t);
   if (pb != StandDown::kNone) {
     s.copy_map.clear();
     s.copy_cmds.clear();
+    s.ring_stage.clear();
     return pb;
   }
   char text[192];
-  const neutral::PassBlock rb = RecordPass(ctx, swap, text, sizeof(text));
+  const neutral::PassBlock rb = RecordPass(ctx, swap, extra, text, sizeof(text));
   if (rb != neutral::PassBlock::kNone) {
     LogBlock(rb, swap, text);
     return neutral::StandDownFor(rb);
@@ -3197,9 +3953,10 @@ void AfterRealExecute(D3D12CommandProcessor& cp, ID3D12GraphicsCommandList* list
 void Start() {
   const LatchState& l = Latch();
   if (!l.offered) {
-    REXGPU_WARN("unlocked: value {} not offered in Stage 1, staying at 60", l.cvar_value);
+    REXGPU_WARN("unlocked: value {} not offered, staying at 60", l.cvar_value);
   }
-  REXGPU_INFO("unlocked: rate={}", l.enabled ? 120 : 60);
+  const int rate_num = l.rate == neutral::Rate::k240 ? 240 : (l.rate == neutral::Rate::kUnlocked ? 0 : (l.enabled ? 120 : 60));
+  REXGPU_INFO("unlocked: rate={}", rate_num);
   // B3a: the exit line's writer at the shutdown start (ReXApp::OnDestroy, before the app's OnShutdown and its watchdog).
   neutral::SetShutdownWriter(&ShutdownStart);
   if (l.enabled && !(l.sw.set_dry && l.sw.dry)) {
@@ -3215,41 +3972,73 @@ void Start() {
 void OnSwapEntry(D3D12CommandProcessor& cp) {
   CountHook();
   const uint32_t swap = neutral::NoteSwapEntry();
+  UnitState& s = St();
   if (!Dev()) {
-    // B3a: rate 120's exit line at the first swap after the shutdown start (the guest still runs then).
-    if (neutral::ShutdownRequested()) Finish(cp);
+    // B3a: rate > 60 exit line at the first swap after the shutdown start (the guest still runs then).
+    if (neutral::ShutdownRequested()) {
+      Finish(cp);
+      return;
+    }
+    // Batch 4: lightweight GPU timestamp timing for the adaptive budget guard in release runs (no clock calibration,
+    // no dev files, zero overhead at rate 60 since OnSwapEntry is never called when !Enabled() && !Instrumented()).
+    if (Enabled() && !g_finished) {
+      if (!s.guard_gpu_tried) {
+        s.guard_gpu_tried = true;
+        GpuSetup(cp, swap, false);
+      }
+      if (g_gpu_time) {
+        GpuHarvest(cp);
+        dev::Gpu().ledger.ClearLast();
+        const uint32_t drain_to = neutral::gpu::FlushBound(swap, true);
+        while (s.guard_drained_to < drain_to) {
+          (void)dev::Gpu().ledger.Take(s.guard_drained_to++);
+        }
+      }
+    }
     return;
   }
   if (neutral::ShutdownRequested() || g_finished) {
     Finish(cp);  // B3a: the drain, the files and the exit line in uf.log, then the dev unit is silent
     return;
   }
-  UnitState& s = St();
   if (!s.first_swap_done) {
     s.first_swap_done = true;
     const LatchState& l = Latch();
     dev::WriteEcho(CpAccess::EchoOf(cp), l.sw);  // uf.log's first line
-    if (!l.offered) dev::Log("value %d not offered in Stage 1, staying at 60", l.cvar_value);
+    if (!l.offered) dev::Log("value %d not offered, staying at 60", l.cvar_value);
     if (l.damp_refused) dev::Log("damp %g outside 0..1, using 1", l.damp_value);
     if (l.enabled && !(l.sw.set_dry && l.sw.dry)) dev::Log("present not built before Task 7");
     if (l.sw.force_refused) dev::Log("FORCE %s not offered before Task 8", l.sw.force_text);
     if (l.sw.break_unknown) dev::Log("BREAK %s unknown, ignored", l.sw.break_text);
     if (l.sw.set_census) dev::Log("CENSUS not built in Stage 1 (ruling V33), ignored");
     if (l.qpc_cost_ns >= 0.0) dev::Log("qpc_cost_ns %.1f", l.qpc_cost_ns);
-    if (l.sw.gpu_time) GpuSetup(cp, swap);  // B3d: sets g_gpu_time when every step succeeded
+    if (l.sw.gpu_time) {
+      GpuSetup(cp, swap, true);  // B3d: sets g_gpu_time when every step succeeded
+    } else if (l.enabled && !l.sw.no_guard) {
+      GpuSetup(cp, swap, false);  // Batch 4: guard-only GPU timing when DOA4_UF_GPU_TIME is not set
+    }
     dev::DebugLayerControl(CpAccess::Device(cp));
   }
   if (g_gpu_time) {
-    // B3d (m4): calibrate, harvest (converting with that calibration), then the rows; the refresh's submission is
-    // looked for from here on, and V is the newest guest vblank before this IssueSwap's refresh.
-    GpuCalibrate();
-    GpuHarvest(cp);
-    dev::Gpu().ledger.ClearLast();
-    dev::Gpu().ledger.SetVblank(swap, neutral::LastVblankStamp());
+    if (dev::Gpu().on) {
+      // B3d (m4): calibrate, harvest (converting with that calibration), then the rows; the refresh's submission is
+      // looked for from here on, and V is the newest guest vblank before this IssueSwap's refresh.
+      GpuCalibrate();
+      GpuHarvest(cp);
+      dev::Gpu().ledger.ClearLast();
+      dev::Gpu().ledger.SetVblank(swap, neutral::LastVblankStamp());
+    } else {
+      GpuHarvest(cp);
+      dev::Gpu().ledger.ClearLast();
+      const uint32_t drain_to = neutral::gpu::FlushBound(swap, true);
+      while (s.guard_drained_to < drain_to) {
+        (void)dev::Gpu().ledger.Take(s.guard_drained_to++);
+      }
+    }
   }
   // Row swap - 1 is complete (its wait claim came before this entry on both paths). B3d: with GPU time on, rows are
   // held kGpuHold swaps for late GPU results (FlushBound(swap, false) = swap: unchanged without it).
-  dev::FlushBefore(neutral::gpu::FlushBound(swap, g_gpu_time));
+  dev::FlushBefore(neutral::gpu::FlushBound(swap, dev::Gpu().on));
   dev::RowFor(swap);
 }
 
@@ -3266,7 +4055,13 @@ void MarkSwapTail(const DeferredCommandList& list) {
 void NoteCacheClear(bool cache_clear_requested) {
   CountHook();
   UnitState& s = St();
-  if (cache_clear_requested && s.tick_kept) s.tick.cache_clear = true;  // R11: no pass for this tick
+  if (cache_clear_requested) {
+    for (ShaderCacheEntry& e : s.shader_cache) e = ShaderCacheEntry{};
+    for (auto& e : s.tex_fp_cache) e = UnitState::TexFpEntry{};
+    s.prev_cleared_rts.clear();
+    s.prev_cleared_swap = UINT32_MAX;
+    if (s.tick_kept) s.tick.cache_clear = true;  // R11: no pass for this tick
+  }
 }
 
 void AfterRefresh(D3D12CommandProcessor& cp, ui::Presenter* presenter, bool refreshed) {
@@ -3473,26 +4268,64 @@ void OnDraw(D3D12CommandProcessor& cp, const D3D12Shader* vertex_shader, const D
     d.cb_resource = s.vc_resource;
     d.cb_offset = s.vc_offset;
     d.cb_size = s.vc_size;
+    d.cb_cpu_offset = s.vc_cpu_offset;
     d.cb_address = s.vc_address;
   }
   d.list = t.lists;  // the open list is kept next, at this index
   // B3c (5a): the capture (design 5 and 6), after UpdateBindings: the register file holds this draw's values.
   DrawCap c;
-  c.key.vs = vertex_shader ? vertex_shader->ucode_data_hash() : 0;
+  const uint64_t vs_hash = vertex_shader ? vertex_shader->ucode_data_hash() : 0;
+  c.key.vs = vs_hash;
   c.key.ps = pixel_shader ? pixel_shader->ucode_data_hash() : 0;
   c.key.primitive = uint32_t(primitive_type);
   c.key.index_count = index_count;
-  if (const uint32_t* regs = CpAccess::Regs(cp)) {
-    for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
-      std::memcpy(&c.regs[i * 4], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * kPredRegs[i]], 4 * sizeof(uint32_t));
-    }
-  }
+  // Batch 4: 64-entry direct-mapped cache for vertex shader packed register indices (eliminates ~18k bitmask
+  // lookups/frame on the real-frame critical path).
   const uint32_t float4s = d.block ? uint32_t(d.cb_size / 16) : 0;
-  for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
-    const uint32_t packed =
-        vertex_shader ? vertex_shader->constant_register_map().GetPackedFloatConstantIndex(kPredRegs[i]) : UINT32_MAX;
-    if (packed != UINT32_MAX) c.used |= uint16_t(1u << i);
-    c.packed[i] = packed < float4s ? packed : UINT32_MAX;
+  if (vertex_shader) {
+    ShaderCacheEntry& ce = s.shader_cache[(uintptr_t(vertex_shader) >> 4) & (kShaderCacheSize - 1)];
+    if (ce.ptr != vertex_shader || ce.hash != vs_hash) {
+      ce.ptr = vertex_shader;
+      ce.hash = vs_hash;
+      ce.used = 0;
+      const auto& cmap = vertex_shader->constant_register_map();
+      for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
+        const uint32_t p = cmap.GetPackedFloatConstantIndex(kPredRegs[i]);
+        ce.raw_packed[i] = p;
+        if (p != UINT32_MAX) ce.used |= uint16_t(1u << i);
+      }
+    }
+    c.used = ce.used;
+    for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
+      c.packed[i] = ce.raw_packed[i] < float4s ? ce.raw_packed[i] : UINT32_MAX;
+    }
+    if (c.used != 0) {
+      if (const uint32_t* regs = CpAccess::Regs(cp)) {
+        // Copy only registers this shader actually uses (or all 12 when used != 0; fast contiguous chunks for c21-24 / c50-57).
+        if ((c.used & 0x00Fu) == 0x00Fu) {
+          std::memcpy(&c.regs[0], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * 21], 16 * sizeof(uint32_t));
+        } else if (c.used & 0x00Fu) {
+          for (uint32_t i = 0; i < 4; ++i) {
+            if (c.used & (1u << i)) {
+              std::memcpy(&c.regs[i * 4], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * kPredRegs[i]],
+                          4 * sizeof(uint32_t));
+            }
+          }
+        }
+        if ((c.used & 0xFF0u) == 0xFF0u) {
+          std::memcpy(&c.regs[16], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * 50], 32 * sizeof(uint32_t));
+        } else if (c.used & 0xFF0u) {
+          for (uint32_t i = 4; i < neutral::kPredRegCount; ++i) {
+            if (c.used & (1u << i)) {
+              std::memcpy(&c.regs[i * 4], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * kPredRegs[i]],
+                          4 * sizeof(uint32_t));
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) c.packed[i] = UINT32_MAX;
   }
   const size_t cap = t.draws.capacity();
   t.draws.push_back(d);
@@ -3502,7 +4335,7 @@ void OnDraw(D3D12CommandProcessor& cp, const D3D12Shader* vertex_shader, const D
   Grew(slot.draws, slot_cap);
 }
 
-void NoteVertexConstants(ID3D12Resource* resource, size_t offset, size_t size) {
+uint8_t* BeginVertexConstants(ID3D12Resource* resource, size_t offset, size_t size) {
   CountHook();
   UnitState& s = St();
   const CaptureStamp stamp;  // B3c (5c)
@@ -3513,6 +4346,18 @@ void NoteVertexConstants(ID3D12Resource* resource, size_t offset, size_t size) {
   s.vc_size = size;
   s.vc_address = resource ? resource->GetGPUVirtualAddress() + offset : 0;
   s.vc_gen = s.tick_gen;
+  if (!s.tick_kept || size == 0) {
+    s.vc_cpu_offset = SIZE_MAX;
+    return nullptr;
+  }
+  KeptTick& t = s.tick;
+  const size_t cap = t.vc_cpu_buf.capacity();
+  const size_t cpu_off = t.vc_cpu_buf.size();
+  t.vc_cpu_buf.resize(cpu_off + size);
+  Grew(t.vc_cpu_buf, cap);
+  if (size == 16) std::memset(t.vc_cpu_buf.data() + cpu_off, 0, 16);
+  s.vc_cpu_offset = cpu_off;
+  return t.vc_cpu_buf.data() + cpu_off;
 }
 
 void NoteRange(uint32_t address, uint32_t length, bool scaled) {
@@ -3672,6 +4517,9 @@ void Finish(D3D12CommandProcessor& cp) {
         char copied[256];
         neutral::CopyTallyText(s.copied, copied, sizeof(copied));
         dev::Log("copied total passes %llu %s", u(s.copied_passes), copied);
+        dev::Log("budget_guard enabled=%d real_est=%.3f pass_est=%.3f start_est=%.3f skips=%llu wait_bumps=%llu",
+                 GuardDisabled() ? 0 : 1, s.guard.real_est_ms(), s.guard.pass_est_ms(), s.guard.start_est_ms(),
+                 u(s.guard.skips()), u(s.guard.hold_wait_bumps()));
       }
       if (l.sw.saveconfig) dev::SaveConfigAtExit([](const std::filesystem::path& p) { rex::cvar::SaveConfig(p); });
     }

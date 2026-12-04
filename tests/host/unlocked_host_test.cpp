@@ -11,6 +11,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS  // std::getenv
 
+#include <rex/graphics/unlocked/budget_guard.h>
 #include <rex/graphics/unlocked/const_copies.h>
 #include <rex/graphics/unlocked/gpu_time.h>
 #include <rex/graphics/unlocked/mode.h>
@@ -96,8 +97,22 @@ void TestChooseRate() {
     CHECK(c.rate == Rate::k60);
     CHECK(c.offered);
   }
-  RateOff("rate.240", 240);
-  RateOff("rate.0", 0);
+  CASE("rate.240");
+  {
+    const RateChoice c = ChooseRate(240);
+    CHECK(c.rate == Rate::k240);
+    CHECK(c.offered);
+    CHECK(TargetExtraPasses(c.rate) == 3u);
+  }
+  CASE("rate.0");
+  {
+    const RateChoice c = ChooseRate(0);
+    CHECK(c.rate == Rate::kUnlocked);
+    CHECK(c.offered);
+    CHECK(TargetExtraPasses(c.rate) == 3u);
+  }
+  CHECK(TargetExtraPasses(Rate::k60) == 0u);
+  CHECK(TargetExtraPasses(Rate::k120) == 1u);
   RateOff("rate.-1", -1);
   RateOff("rate.119", 119);
   RateOff("rate.121", 121);
@@ -2325,6 +2340,133 @@ void TestGpuTime() {
   }
 }
 
+void TestBatch4() {
+  CASE("b4.scaled_aliasing");
+  {
+    CHECK(!ScaledNeedsAliasing(1));
+    CHECK(!ScaledNeedsAliasing(2));
+    CHECK(!ScaledNeedsAliasing(4));   // 2x2: 2 GiB space = 1 scaled buffer, zero aliasing!
+    CHECK(ScaledNeedsAliasing(9));    // 3x3: >1 scaled buffer
+    CHECK(ScaledNeedsAliasing(16));   // 4x4: >1 scaled buffer
+  }
+  CASE("b4.owned_rt_band");
+  {
+    // 1280px wide 32bpp 1x MSAA -> pitch_tiles = 16, tile_height = 16px, scale_y = 2 -> 32px per tile row.
+    // Owning tiles [0, 720) = 45 tile rows = [0, 1440) px on a 4096px-tall host RT.
+    bool have = false;
+    uint32_t top = 0, bot = 0;
+    AccumulateOwnedRtBand(0, 720, 0, 16, 16, 2, 4096, have, top, bot);
+    CHECK(have && top == 0 && bot == 1440);
+
+    // Partial tile row: tiles [17, 33) -> local [17, 33), rows_start = 1, rows_end = 3 -> [32, 96).
+    have = false;
+    AccumulateOwnedRtBand(17, 33, 0, 16, 16, 2, 4096, have, top, bot);
+    CHECK(have && top == 32 && bot == 96);
+
+    // EDRAM wrap-around: base_tiles = 1024, range [0, 16) wraps to local [1024, 1040) -> row 64..65 -> [1024, 1040) at 1x.
+    have = false;
+    AccumulateOwnedRtBand(0, 16, 1024, 16, 16, 1, 2048, have, top, bot);
+    CHECK(have && top == 1024 && bot == 1040);
+
+    // Straddling base_tiles = 1000: range [984, 1016) splits into [984, 1000) (wrapped tail) and [1000, 1016) (row 0).
+    have = false;
+    AccumulateOwnedRtBand(984, 1016, 1000, 16, 16, 1, 2048, have, top, bot);
+    CHECK(have && top == 0 && bot == 2048);
+
+    // Multi-range union + clamping to rt_height.
+    have = false;
+    AccumulateOwnedRtBand(32, 64, 0, 16, 16, 1, 500, have, top, bot);
+    AccumulateOwnedRtBand(480, 512, 0, 16, 16, 1, 500, have, top, bot);
+    CHECK(have && top == 32 && bot == 500);
+
+    // ClearRectCoversBand: exact cover, wider cover, short bottom, nonzero left.
+    CHECK(ClearRectCoversBand(0, 0, 2560, 1440, 2560, 0, 1440));
+    CHECK(ClearRectCoversBand(0, 0, 2560, 2048, 2560, 256, 512));
+    CHECK(!ClearRectCoversBand(0, 0, 2560, 1439, 2560, 0, 1440));
+    CHECK(!ClearRectCoversBand(1, 0, 2560, 1440, 2560, 0, 1440));
+    CHECK(!ClearRectCoversBand(0, 257, 2560, 512, 2560, 256, 512));
+  }
+  CASE("b4.budget_guard_fit_120_and_240");
+  {
+    BudgetGuard g;
+    // Warm-up: allows 1 probe pass before observations.
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+    CHECK(g.WantStartSave(1));
+    // 1x scale: real 4.0 ms, pass 3.2 ms, start 0.1 ms -> 120 fits (7.3 <= 15.17) and 240 fits (3.2 + 2*3.2 = 9.6 <= 10.57).
+    g.ObserveReal(4.0);
+    g.ObservePass(3.2, 0.1, 1);
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+    CHECK(g.AllowedExtraPasses(3) == 3u);
+    // 2x scale: real 5.5 ms, pass 6.0 ms, start 0.2 ms -> 120 fits (6.0 <= 9.47), 240 clamps to 1.
+    g.Reset();
+    g.ObserveReal(5.5);
+    g.ObservePass(6.0, 0.2, 1);
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+  }
+  CASE("b4.budget_guard_overrun_skip_and_probe");
+  {
+    BudgetConfig cfg;
+    cfg.probe_interval = 10;
+    BudgetGuard g(cfg);
+    // 4x scale overrun: real 8.5 ms, pass 9.0 ms, start 0.5 ms -> avail = 16.667 - 1.5 - 9.0 = 6.167 < 9.0 -> skip!
+    g.ObserveReal(8.5);
+    g.ObservePass(9.0, 0.5, 1);
+    CHECK(g.AllowedExtraPasses(1) == 0u);
+    CHECK(!g.WantStartSave(1));
+    for (int i = 0; i < 9; ++i) g.NoteSkipped();
+    CHECK(g.AllowedExtraPasses(1) == 0u);
+    g.NoteSkipped();  // 10th skipped tick -> probe allowed since avail_one (6.167) >= 1.5
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+    CHECK(g.WantStartSave(1));
+    CHECK(g.skips() == 10u);
+  }
+  CASE("b4.budget_guard_hold_wait_backpressure");
+  {
+    BudgetConfig cfg;
+    cfg.wait_cooldown_ticks = 3;
+    BudgetGuard g(cfg);
+    g.ObserveReal(5.0);
+    g.ObservePass(5.0, 0.1, 1);
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+    // Sub-threshold StartTick overlap (< 2.0 ms) does not trip cooldown.
+    g.NoteHoldWait(1.0);
+    CHECK(g.hold_wait_bumps() == 0u);
+    CHECK(g.cooldown() == 0u);
+    // A real hold_wait stall (>= 2.0 ms) immediately puts the guard into cooldown for 3 ticks.
+    g.NoteHoldWait(2.5);
+    CHECK(g.hold_wait_bumps() == 1u);
+    CHECK(g.cooldown() == 3u);
+    CHECK(g.AllowedExtraPasses(1) == 0u);
+    g.NoteSkipped();
+    g.NoteSkipped();
+    CHECK(g.AllowedExtraPasses(1) == 0u);
+    g.NoteSkipped();
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.AllowedExtraPasses(1) == 1u);  // 5.0 + 1.25 = 6.25 <= 16.667 - 1.5 - 5.1 = 10.067
+  }
+  CASE("b4.scratch_reuse_parity");
+  {
+    // Verify PairScratch and CameraScratch produce identical results across multiple reused calls.
+    PairScratch ps;
+    CameraScratch cs;
+    std::array<float, 48> r0{}, r1{};
+    r0[0] = 1.5f;
+    r1[0] = 2.5f;
+    DrawConsts a[2] = {{{1, 2, 3, 6}, r0.data(), 0xFu}, {{1, 2, 3, 6}, r1.data(), 0xFu}};
+    DrawConsts b[2] = {{{1, 2, 3, 6}, r1.data(), 0xFu}, {{1, 2, 3, 6}, r0.data(), 0xFu}};
+    std::vector<uint32_t> p1, p2;
+    PairByConstants(a, b, p1, ps);
+    PairByConstants(a, b, p2, ps);
+    CHECK(p1.size() == 2 && p1 == p2 && p1[0] == 1 && p1[1] == 0);
+    float cam1[16]{}, cam2[16]{};
+    CHECK(SelectCamera(a, cam1, cs));
+    CHECK(SelectCamera(b, cam2, cs));
+    CHECK(cam1[0] == 1.5f && cam2[0] == 2.5f);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2354,6 +2496,7 @@ int main() {
   TestScaledClass();
   TestConstCopies();
   TestGpuTime();
+  TestBatch4();
   (void)FromBits;
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);

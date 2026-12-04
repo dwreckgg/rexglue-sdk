@@ -45,8 +45,9 @@ inline constexpr uint32_t kMaxShots = 32;
 struct Switches {
   // Which variables were set (non-empty) in the environment; the echo line lists only those.
   bool set_dry = false, set_from = false, set_shots = false, set_t = false, set_pairlog = false, set_gpu_time = false,
-       set_saveconfig = false, set_break = false, set_force = false, set_census = false;
+       set_saveconfig = false, set_break = false, set_force = false, set_census = false, set_no_guard = false;
   bool dry = false;
+  bool no_guard = false;
   bool have_from = false;
   uint32_t from = 0;
   uint32_t shots[kMaxShots] = {};
@@ -143,6 +144,10 @@ inline Switches ParseSwitches() {
     CopyText(s.force_text, sizeof(s.force_text), v);
     s.force_scene_on = std::strcmp(v, "scene_on") == 0;
     s.force_refused = !s.force_scene_on;
+  }
+  if (const char* v = EnvText("DOA4_UF_NO_GUARD")) {
+    s.set_no_guard = true;
+    s.no_guard = ParseOne(v);
   }
   s.set_census = EnvText("DOA4_UF_CENSUS") != nullptr;  // not built (ruling V33): noted in uf.log
   return s;
@@ -286,6 +291,7 @@ inline void WriteEcho(const Echo& e, const Switches& s) {
   if (s.set_saveconfig) Append(sw, z, n, ";DOA4_UF_SAVECONFIG=%d", s.saveconfig ? 1 : 0);
   if (s.set_break) Append(sw, z, n, ";DOA4_UF_BREAK=%s", s.break_unknown ? "none" : s.break_class);
   if (s.set_force) Append(sw, z, n, ";DOA4_UF_FORCE=%s", s.force_scene_on ? "scene_on" : "none");
+  if (s.set_no_guard) Append(sw, z, n, ";DOA4_UF_NO_GUARD=%d", s.no_guard ? 1 : 0);
   Log("async_shader_compilation=%d upload_prefetch=%d readback_resolve=%s resolution_scale=%ux%u "
       "submit_on_primary_buffer_end=%d rate=%d damp=%g present_vsync=%d present_before_vblank_wait=%d switches=%s",
       e.async_shader_compilation ? 1 : 0, e.upload_prefetch ? 1 : 0, e.readback_resolve, e.scale_x, e.scale_y,

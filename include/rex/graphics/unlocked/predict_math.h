@@ -37,34 +37,76 @@ inline uint32_t PredictBits(uint32_t n_bits, uint32_t p_bits, float t) {
   return std::bit_cast<uint32_t>(r);
 }
 
+// Reusable scratch for O(N) zero-allocation SelectCamera.
+struct CameraScratch {
+  struct Slot {
+    uint64_t hash = 0;
+    uint32_t first = 0;
+    uint32_t count = 0;  // 0 = empty slot
+  };
+  std::vector<Slot> table;
+  std::vector<uint32_t> used_slots;
+};
+
 // The c21-c24 value (16 floats, compared by bit pattern) carried by the most records among those with
 // (used & 0xF) == 0xF; a tie goes to the value whose first record comes first in draw order. Writes it to out and
 // returns true; no such record -> false (out untouched).
-inline bool SelectCamera(std::span<const DrawConsts> tick, float out[16]) {
-  struct Value {
-    uint32_t first;  // index of the value's first record
-    uint32_t count;
-  };
-  std::vector<Value> values;  // in order of first record
+inline bool SelectCamera(std::span<const DrawConsts> tick, float out[16], CameraScratch& scratch) {
+  // Power-of-two table >= max(256, 2 * tick.size()).
+  size_t need = 256;
+  while (need < tick.size() * 2) need <<= 1;
+  if (scratch.table.size() < need) {
+    scratch.table.assign(need, CameraScratch::Slot{});
+    scratch.used_slots.clear();
+  } else {
+    for (uint32_t idx : scratch.used_slots) scratch.table[idx].count = 0;
+    scratch.used_slots.clear();
+  }
+  const size_t mask = scratch.table.size() - 1;
   for (uint32_t i = 0; i < uint32_t(tick.size()); ++i) {
     if ((tick[i].used & 0xFu) != 0xFu) continue;
-    bool found = false;
-    for (Value& v : values) {
-      if (std::memcmp(tick[v.first].regs, tick[i].regs, 16 * sizeof(float)) == 0) {
-        ++v.count;
-        found = true;
+    // FNV-1a 64-bit hash over the 8 uint64_t words (64 bytes) of c21-c24.
+    uint64_t h = 14695981039346656037ull;
+    uint64_t words[8];
+    std::memcpy(words, tick[i].regs, sizeof(words));
+    for (int w = 0; w < 8; ++w) {
+      h ^= words[w];
+      h *= 1099511628211ull;
+    }
+    size_t pos = size_t(h) & mask;
+    while (true) {
+      CameraScratch::Slot& s = scratch.table[pos];
+      if (s.count == 0) {
+        s.hash = h;
+        s.first = i;
+        s.count = 1;
+        scratch.used_slots.push_back(uint32_t(pos));
         break;
       }
+      if (s.hash == h && std::memcmp(tick[s.first].regs, tick[i].regs, 16 * sizeof(float)) == 0) {
+        ++s.count;
+        break;
+      }
+      pos = (pos + 1) & mask;
     }
-    if (!found) values.push_back(Value{i, 1});
   }
-  if (values.empty()) return false;
-  const Value* best = &values[0];
-  for (const Value& v : values) {
-    if (v.count > best->count) best = &v;  // strictly more: a tie keeps the earlier first record
+  if (scratch.used_slots.empty()) return false;
+  uint32_t best_first = UINT32_MAX;
+  uint32_t best_count = 0;
+  for (uint32_t idx : scratch.used_slots) {
+    const CameraScratch::Slot& s = scratch.table[idx];
+    if (s.count > best_count || (s.count == best_count && s.first < best_first)) {
+      best_count = s.count;
+      best_first = s.first;
+    }
   }
-  std::memcpy(out, tick[best->first].regs, 16 * sizeof(float));
+  std::memcpy(out, tick[best_first].regs, 16 * sizeof(float));
   return true;
+}
+
+inline bool SelectCamera(std::span<const DrawConsts> tick, float out[16]) {
+  CameraScratch scratch;
+  return SelectCamera(tick, out, scratch);
 }
 
 // The largest |n[i] - p[i]|; any NaN (in an element, or inf - inf) -> +infinity.

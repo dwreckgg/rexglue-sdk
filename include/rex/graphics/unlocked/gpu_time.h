@@ -259,12 +259,31 @@ class Ledger {
         a->unit_sum += span;
         if ((i - kRealPairs) % 2 == uint32_t(UnitPart::kStartSave)) {
           totals_.start_ticks += span;
+          a->start_sum += span;
         } else {
           totals_.pass_ticks += span;
+          a->pass_sum += span;
           // Fix round 1 (B-I1): the pass part's own end stamp (never the start save's), for pass_end_ms.
           a->pass_end_have = true;
           a->pass_end_stamp = ToStamp(end, cal.gpu, cal.cpu, cal.gpu_freq, cal.qpc_freq);
         }
+      }
+    }
+  }
+
+  // Batch 4: feed newly completed real-frame and pass GPU durations to the adaptive budget guard as soon as
+  // their pairs are harvested (without waiting for the kGpuHold CSV flush delay).
+  template <typename OnReal, typename OnPass>
+  void DrainCompletedForGuard(OnReal&& on_real, OnPass&& on_pass) {
+    for (TickAcc& a : accs_) {
+      if (!a.used) continue;
+      if (!a.guard_real_fed && a.swap_seen && CellHave(a.real_lists, a.real_untimed, a.real_pending)) {
+        a.guard_real_fed = true;
+        on_real(a.tick, a.real_sum);
+      }
+      if (!a.guard_pass_fed && a.pass_end_have && CellHave(a.unit_parts, a.unit_untimed, a.unit_pending)) {
+        a.guard_pass_fed = true;
+        on_pass(a.tick, a.pass_sum, a.start_sum);
       }
     }
   }
@@ -319,6 +338,10 @@ class Ledger {
     bool swap_seen = false;  // fix round 1 (I1): its is_swap submission was stamped (required by real_gpu_ms)
     uint32_t unit_parts = 0, unit_untimed = 0, unit_pending = 0;
     uint64_t unit_sum = 0;
+    uint64_t start_sum = 0;
+    uint64_t pass_sum = 0;
+    bool guard_real_fed = false;
+    bool guard_pass_fed = false;
     int64_t vblank = 0;
     bool refresh_marked = false;
     uint32_t refresh_pair = kNoPair;

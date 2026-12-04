@@ -537,6 +537,58 @@ struct CopyTally {
   }
 };
 
+// At scale 2x2 (area 4), ScaledSpace is 2 GiB so only 1 scaled buffer exists (no heap aliasing between buffers).
+// Aliasing barriers between distinct scaled buffers are only needed when > 1 scaled buffer slot exists.
+constexpr bool ScaledNeedsAliasing(uint32_t area) { return ScaledBufferSlots(area) > 1; }
+
+// Pure EDRAM-tile-to-pixel-row band for a single ownership range [start_tiles, end_tiles) on an RT with
+// (base_tiles, pitch_tiles, tile_height_px, scale_y, rt_height_px). Mirrors RenderTargetCache::Transfer::
+// GetRangeRectangles (including EDRAM wrap-around when a range straddles or sits below base_tiles).
+// Expands [top_px, bottom_px) in place (`have_band` becomes true when non-empty).
+inline constexpr uint32_t kEdramTileCount = 2048;
+inline void AccumulateOwnedRtBand(uint32_t start_tiles, uint32_t end_tiles, uint32_t base_tiles, uint32_t pitch_tiles,
+                                  uint32_t tile_height_px, uint32_t scale_y, uint32_t rt_height_px, bool& have_band,
+                                  uint32_t& top_px, uint32_t& bottom_px) {
+  if (start_tiles >= end_tiles || end_tiles > kEdramTileCount || pitch_tiles == 0 || tile_height_px == 0 ||
+      scale_y == 0 || rt_height_px == 0) {
+    return;
+  }
+  auto add_sub = [&](uint32_t s, uint32_t e) {
+    if (s >= e) return;
+    const uint32_t local_offset = s < base_tiles ? kEdramTileCount : 0u;
+    const uint32_t local_start = local_offset + s - base_tiles;
+    const uint32_t local_end = local_offset + e - base_tiles;
+    const uint32_t rows_start = local_start / pitch_tiles;
+    const uint32_t rows_end = (local_end + pitch_tiles - 1u) / pitch_tiles;
+    const uint64_t row_px = uint64_t(tile_height_px) * scale_y;
+    const uint32_t y0 = uint32_t(std::min<uint64_t>(uint64_t(rows_start) * row_px, rt_height_px));
+    const uint32_t y1 = uint32_t(std::min<uint64_t>(uint64_t(rows_end) * row_px, rt_height_px));
+    if (y0 >= y1) return;
+    if (!have_band) {
+      top_px = y0;
+      bottom_px = y1;
+      have_band = true;
+    } else {
+      top_px = std::min(top_px, y0);
+      bottom_px = std::max(bottom_px, y1);
+    }
+  };
+  if (start_tiles < base_tiles && end_tiles > base_tiles) {
+    add_sub(start_tiles, base_tiles);
+    add_sub(base_tiles, end_tiles);
+  } else {
+    add_sub(start_tiles, end_tiles);
+  }
+}
+
+// Batch 4: true iff a D3D12 clear rect (left, top, right, bottom) completely covers an RT's owned EDRAM band
+// [0..width, owned_top..owned_bottom). `num_rects == 0` always covers the entire RT.
+constexpr bool ClearRectCoversBand(int32_t left, int32_t top, int32_t right, int32_t bottom, uint32_t width,
+                                   uint32_t owned_top, uint32_t owned_bottom) {
+  return width > 0 && owned_top < owned_bottom && left <= 0 && top <= int32_t(owned_top) &&
+         right >= int32_t(width) && bottom >= int32_t(owned_bottom);
+}
+
 // Fix round 1 (review M2): the dev lines' class fields, in this order (the exit totals line and a shot swap's line).
 inline int CopyTallyText(const CopyTally& t, char* buf, size_t size) {
   auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };

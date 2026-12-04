@@ -139,7 +139,9 @@ void OnDraw(D3D12CommandProcessor& cp, const D3D12Shader* vertex_shader, const D
 
 // UpdateBindings, when the vertex float constants get a new buffer (Enabled; ruling Q2): its resource and offset, and
 // (B3c) the block's size in bytes as Request is asked for it (CP: sizeof(float) * 4 * max(float count, 1)).
-void NoteVertexConstants(ID3D12Resource* resource, size_t offset, size_t size);
+// Batch 4: returns a CPU staging pointer (at least `size` bytes) to mirror the packed constants into while the tick is
+// kept, or nullptr when not kept (avoids thousands of GPU CopyBufferRegion calls per pass).
+uint8_t* BeginVertexConstants(ID3D12Resource* resource, size_t offset, size_t size);
 
 // A range of the GPU copy of guest memory the tick writes (Enabled): resolves (RTC) and memexport ranges. Task 5b
 // (V97 O1): `scaled` = the resolve wrote the texture cache's scaled resolve buffers (resolution scale > 1), not shared
