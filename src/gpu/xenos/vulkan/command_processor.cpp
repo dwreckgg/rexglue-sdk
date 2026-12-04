@@ -2772,7 +2772,8 @@ bool VulkanCommandProcessor::GetGpuTimingStats(pace_stats::GpuTimingStats* out) 
     return false;
   }
   *out = pace_stats::GpuTimingStats{};
-  out->command_submissions = submission_current_ > 0 ? submission_current_ - 1 : 0;
+  out->command_submissions =
+      submission_completed_ + static_cast<u64>(submissions_in_flight_fences_.size());
   out->guest_swap_count = GetSwapCount();
   if (shared_memory_) {
     out->upload_calls = shared_memory_->GetUploadCalls();

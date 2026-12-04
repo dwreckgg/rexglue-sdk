@@ -928,8 +928,17 @@ constexpr u32 kHostKeptWritableBit = 1u;
 
 bool CheapPhysicalProtectEnabled() {
   static const bool enabled = [] {
+#if defined(_WIN32)
+    char* env = nullptr;
+    size_t len = 0;
+    const bool on = (_dupenv_s(&env, &len, "REX_CHEAP_PHYSICAL_PROTECT") == 0) && env &&
+                    env[0] && env[0] != '0';
+    std::free(env);
+    return on;
+#else
     const char* env = std::getenv("REX_CHEAP_PHYSICAL_PROTECT");
     return !env || !env[0] || env[0] != '0';
+#endif
   }();
   return enabled;
 }

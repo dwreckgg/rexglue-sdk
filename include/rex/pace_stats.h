@@ -91,8 +91,16 @@ struct GpuTimingStats {
 
 inline bool Enabled() {
   static const bool enabled = [] {
+#if defined(_WIN32)
+    char* v = nullptr;
+    size_t len = 0;
+    const bool ok = (_dupenv_s(&v, &len, "REX_PACE_STATS") == 0) && v && v[0] && v[0] != '0';
+    std::free(v);
+    return ok;
+#else
     const char* v = std::getenv("REX_PACE_STATS");
     return v && v[0] && v[0] != '0';
+#endif
   }();
   return enabled;
 }

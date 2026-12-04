@@ -228,6 +228,7 @@ void CallNetArgs(std::string_view symbol, uint32_t wide, PPCContext& ctx, uint8_
     ::rex::xam::live::Stub(::rex::xam::live::Bare(#name), ctx);                           \
     static constinit ::std::atomic_flag rex_stub_seen_;                                   \
     ::rex::log::detail::WriteStub(::rex::log::xam, rex_stub_seen_, #name, {});            \
+    ctx.r3.u64 = 0;                                                                       \
   }                                                                                       \
   ::rex::xam::XAMBodyRegistrar rex_xam_registrar_##name{#name, &rex_xam_body_##name};     \
   }
@@ -244,6 +245,7 @@ void CallNetArgs(std::string_view symbol, uint32_t wide, PPCContext& ctx, uint8_
     }                                                                                     \
     static constinit ::std::atomic_flag rex_stub_seen_;                                   \
     ::rex::log::detail::WriteStub(::rex::log::xam, rex_stub_seen_, #name, {});            \
+    ctx.r3.u64 = 0;                                                                       \
   }                                                                                       \
   ::rex::xam::XAMBodyRegistrar rex_xam_registrar_##name{#name, &rex_xam_body_##name};     \
   }

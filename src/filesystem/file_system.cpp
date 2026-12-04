@@ -514,7 +514,7 @@ class OverlayNodeStream final : public NodeStream {
     if (count > 0) {
       if (!source_->Read(offset, buffer.data(), count)) {
         return Err<size_t>(
-            BuildError(FileSystemError::kIOError, "overlay source read failed"));
+            BuildError(FileSystemError::kIO, "overlay source read failed"));
       }
       source_->NoteRead(offset);
     }

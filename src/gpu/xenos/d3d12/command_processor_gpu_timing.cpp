@@ -32,11 +32,15 @@ u64 ThreadCpuTime100ns(HANDLE thread) {
 
 bool EnvGpuTimingLogRequested() {
   static const bool requested = [] {
-    const char* env = std::getenv("DOA4_GX");
-    if (!env || !env[0]) {
+    char* env = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&env, &len, "DOA4_GX") != 0 || !env || !env[0]) {
+      std::free(env);
       return false;
     }
-    std::string_view text(env);
+    std::string owned(env);
+    std::free(env);
+    std::string_view text(owned);
     size_t start = 0;
     while (start <= text.size()) {
       size_t end = text.find(',', start);
