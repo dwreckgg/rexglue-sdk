@@ -55,6 +55,18 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message, uint32_t buffer_pt
       REXKRNL_DEBUG("CXLiveLogon::GetServiceInfo({:08X}, {:08X})", buffer_ptr, buffer_length);
       return 0x80151802;  // ERROR_CONNECTION_INVALID
     }
+    case 0x0005800E: {
+      // XUserMuteListQuery:
+      //   buffer_ptr (arg1)    = { be<u32> user_index, u32 pad, be<u64> xuid, be<u32> out_result }
+      //   buffer_length (arg2) = guest pointer to be<u32> pfOnMuteList (BOOL*)
+      if (buffer_length && buffer_length <= 0xFFFFFFFCu && memory_->LookupHeap(buffer_length)) {
+        memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(buffer_length), 0);
+      }
+      if (buffer_ptr && buffer_ptr <= 0xFFFFFFECu && memory_->LookupHeap(buffer_ptr + 16)) {
+        memory::store_and_swap<uint32_t>(buffer + 16, 0);
+      }
+      return X_E_SUCCESS;
+    }
     case 0x00058020: {
       // 0x00058004 is called right before this.
       // We should create a XamEnumerate-able empty list here, but I'm not
