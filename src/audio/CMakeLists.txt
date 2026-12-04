@@ -21,6 +21,8 @@ target_include_directories(rexaudio PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
+target_compile_options(rexaudio PRIVATE -ffp-model=strict)
+
 target_link_libraries(rexaudio
     PUBLIC rexcore SDL3::SDL3
     PRIVATE libavcodec libavutil

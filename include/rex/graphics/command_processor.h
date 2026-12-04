@@ -301,6 +301,8 @@ class CommandProcessor {
   system::object_ref<system::XHostThread> worker_thread_;
 
   std::queue<std::function<void()>> pending_fns_;
+  std::mutex pending_fns_mutex_;
+  std::atomic<bool> has_pending_fns_{false};
 
   // MicroEngine binary from PM4_ME_INIT
   std::vector<uint32_t> me_bin_;
@@ -349,6 +351,7 @@ class CommandProcessor {
   std::unique_ptr<rex::thread::Event> write_ptr_index_event_;
   std::unique_ptr<rex::thread::Event> register_wait_wake_event_;
   std::atomic<uint32_t> write_ptr_index_;
+  std::atomic<bool> worker_waiting_{false};
 
   // Some titles submit writes beyond the emulated register file range in PM4
   // packets. Preserve these values so dependent packet logic can still observe
@@ -378,6 +381,15 @@ class CommandProcessor {
   const char* legacy_readback_memexport_cvar_name_ = nullptr;
 
  private:
+  void RegisterReadbackCvarCallbacks();
+  void UnregisterReadbackCvarCallbacks();
+  void RefreshReadbackCvarCache();
+
+  std::atomic<ReadbackResolveMode> cached_readback_resolve_mode_{ReadbackResolveMode::kDisabled};
+  std::atomic<bool> cached_readback_resolve_non_default_{false};
+  std::atomic<bool> cached_legacy_readback_memexport_non_default_{false};
+  bool readback_callbacks_registered_ = false;
+
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   uint32_t gamma_ramp_rw_component_ = 0;

@@ -823,3 +823,25 @@ TEST_CASE("cvar SaveConfig keeps every loadable value", "[cvar][toml]") {
   std::filesystem::remove(save_path);
   rex::cvar::testing::ResetAllForTesting();
 }
+
+TEST_CASE("cvar ResetToDefault and ResetAllToDefaults notify change callbacks", "[cvar]") {
+  rex::cvar::testing::ResetAllForTesting();
+  std::vector<std::string> seen;
+  rex::cvar::RegisterChangeCallback(
+      "test_string_flag",
+      [&seen](std::string_view, std::string_view value) { seen.emplace_back(value); });
+
+  REQUIRE(rex::cvar::SetFlagByName("test_string_flag", "changed"));
+  rex::cvar::ResetToDefault("test_string_flag");
+  REQUIRE(rex::cvar::SetFlagByName("test_string_flag", "changed_again"));
+  rex::cvar::ResetAllToDefaults();
+
+  REQUIRE(seen.size() == 4);
+  CHECK(seen[0] == "changed");
+  CHECK(seen[1] == "default");
+  CHECK(seen[2] == "changed_again");
+  CHECK(seen[3] == "default");
+
+  rex::cvar::UnregisterChangeCallbacks("test_string_flag");
+  rex::cvar::testing::ResetAllForTesting();
+}
