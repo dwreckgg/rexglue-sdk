@@ -174,13 +174,14 @@ constexpr int C21 = 0;   // component 0 of c21
 constexpr int C50 = 16;  // component 0 of c50 (register slot 4)
 constexpr int C51 = 20;  // component 0 of c51 (slot 5)
 constexpr int C57 = 44;  // component 0 of c57 (slot 11)
-constexpr uint16_t kAll = 0x0FFF;
-constexpr uint16_t kCamBits = 0x000F;
+constexpr uint32_t kAll = 0x0FFFu;
+constexpr uint32_t kAll28 = (1u << kPredRegCount) - 1u;
+constexpr uint32_t kCamBits = 0x000Fu;
 constexpr DrawKey kKeyA{0x1111222233334444ull, 0x5555666677778888ull, 4, 36};
 constexpr DrawKey kKeyB{0x9999aaaabbbbccccull, 0xddddeeeeffff0000ull, 4, 48};
 
 struct Regs {
-  std::array<float, 48> v;
+  std::array<float, kPredFloatCount> v;
 };
 
 Regs Base() {
@@ -205,7 +206,7 @@ Regs At2(int i0, float x0, int i1, float x1) {
 struct Tick {
   std::deque<Regs> store;  // deque: push_back keeps earlier records' pointers valid
   std::vector<DrawConsts> recs;
-  void Add(const Regs& r, uint16_t used = kAll, const DrawKey& key = kKeyA) {
+  void Add(const Regs& r, uint32_t used = kAll, const DrawKey& key = kKeyA) {
     store.push_back(r);
     recs.push_back(DrawConsts{key, store.back().v.data(), used});
   }
@@ -460,7 +461,7 @@ void TestIsCut() {
 // ---------------------------------------------------------------------------------------------------------------
 // DrawStep
 
-float Step(const Regs& n, uint16_t nu, const Regs& p, uint16_t pu) {
+float Step(const Regs& n, uint32_t nu, const Regs& p, uint32_t pu) {
   const DrawConsts dn{kKeyA, n.v.data(), nu}, dp{kKeyA, p.v.data(), pu};
   return DrawStep(dn, dp);
 }
@@ -1836,7 +1837,7 @@ void TestScaledClass() {
 // const_copies.h (Task 4 B3c). Expected values by hand from the rules in the header's comments.
 
 struct Regs48 {
-  std::array<float, 48> v{};
+  std::array<float, kPredFloatCount> v{};
 };
 
 bool SamePieces(const std::vector<CopyPiece>& got, std::initializer_list<CopyPiece> want) {
@@ -1896,7 +1897,7 @@ void TestConstCopies() {
     // I neither defines nor is held). Defs sorted by address: (100, 1), (200, 0), (400, 9).
     // NOT: last-wins (100 -> 3), a comparison over the union of rows (C/D conflict: 2), the first draw defines
     // whatever its rows (400 -> 2), I counted no_rows (2).
-    std::array<uint32_t, 48> p{}, q{}, r{};
+    std::array<uint32_t, kPredFloatCount> p{}, q{}, r{};
     p[0] = 1, p[1] = 2, p[2] = 3, p[3] = 4;              // c21 of A, C
     q = p, q[3] = 5;                                      // B: c21 differs
     r = p, r[4] = 9, r[5] = 9, r[6] = 9, r[7] = 9;        // D: c21 equal, c22 differs from C's (0)
@@ -1920,7 +1921,7 @@ void TestConstCopies() {
     // Fix round 1 (V53): two paired draws of address 500 carrying only c57 (row bit 11), their predicted c57.w
     // (word 47) different: one copy (draw 0 defines), cbv_conflict 1. NOT: the compare loop stopping one register
     // early (`r + 1 < kPredRegCount`: 0).
-    std::array<uint32_t, 48> u{}, w{};
+    std::array<uint32_t, kPredFloatCount> u{}, w{};
     w[47] = 7;
     const std::vector<CopyDraw> last = {{500, true, true, 0x800, u.data()}, {500, true, true, 0x800, w.data()}};
     PlanCopies(last, order, defs, counts);
@@ -2485,7 +2486,7 @@ void TestBatch4() {
     // Verify PairScratch and CameraScratch produce identical results across multiple reused calls.
     PairScratch ps;
     CameraScratch cs;
-    std::array<float, 48> r0{}, r1{};
+    std::array<float, kPredFloatCount> r0{}, r1{};
     r0[0] = 1.5f;
     r1[0] = 2.5f;
     DrawConsts a[2] = {{{1, 2, 3, 6}, r0.data(), 0xFu}, {{1, 2, 3, 6}, r1.data(), 0xFu}};
@@ -2520,6 +2521,35 @@ void TestBatch4() {
     CHECK(AtCheckSlot(R + 41'666, R, 0, 3, true, false, L) == PaceAction::kPresent);
     CHECK(AtCheckSlot(R + 41'666, R, 0, 3, false, false, L) == PaceAction::kWait);
     CHECK(AtCheckSlot(R + 62'501, R, 0, 3, true, false, L) == PaceAction::kLate);
+  }
+  CASE("b4.skinned_4bone_and_vp_regs");
+  {
+    // Verify bone 2/3 (slots 12..19 -> c58..c65), skinned/world VP (slots 20..23 -> c29..c32),
+    // and shadow MVP (slots 24..27 -> c12..c15) participate in RegsDistance, DrawStep, PairByConstants,
+    // PlanCopies, and CountReversing.
+    CHECK(kPredRegCount == 28 && kPredGroupCount == 7 && kPredFloatCount == 112);
+    Regs a = Base(), b = Base();
+    // Bone 3 last component (slot 19, float 79) and shadow MVP last component (slot 27, float 111).
+    a.v[79] = 2.0f;
+    b.v[79] = 1.0f;
+    a.v[111] = 4.0f;
+    b.v[111] = 3.0f;
+    const uint32_t bone3_bit = 1u << 19;
+    const uint32_t shadow_bit = 1u << 27;
+    CHECK(RegsDistance(DrawConsts{kKeyA, a.v.data(), bone3_bit}, DrawConsts{kKeyA, b.v.data(), bone3_bit}) == 1.0);
+    CHECK(RegsDistance(DrawConsts{kKeyA, a.v.data(), shadow_bit}, DrawConsts{kKeyA, b.v.data(), shadow_bit}) == 1.0);
+    CHECK(Step(a, bone3_bit, b, bone3_bit) == 0.5f);
+    // Reversing in group 5 (c29-c32, slots 20..23, floats 80..95) is counted by CountReversing.
+    Regs48 n, p, pp;
+    pp.v[80] = 0.0f;
+    p.v[80] = 1.0f;
+    n.v[80] = 0.0f;
+    const uint32_t vp29_mask = 0xFu << 20;
+    const std::vector<DrawConsts> vn = {{kKeyA, n.v.data(), vp29_mask}},
+                                  vp = {{kKeyA, p.v.data(), vp29_mask}},
+                                  vpp = {{kKeyA, pp.v.data(), vp29_mask}};
+    const std::vector<uint32_t> id = {0};
+    CHECK(CountReversing(vn, vp, vpp, id, id) == 1u);
   }
 }
 

@@ -67,8 +67,8 @@ struct CopyDraw {
   uint64_t address;      // the bound address of its vertex float constants (meaningful only with `block`)
   bool block;            // a block was noted in this tick before the draw
   bool paired;           // it has a partner in tick N - 1
-  uint16_t rows;         // its predicted rows: registers of the twelve used by it and its partner, packed in the block
-  const uint32_t* pred;  // 48 predicted bits in pairing.h's order (the rows' components are read); null when rows == 0
+  uint32_t rows;         // its predicted rows: registers of kPredRegCount used by it and its partner, packed in the block
+  const uint32_t* pred;  // kPredFloatCount predicted bits in pairing.h's order; null when rows == 0
 };
 
 // A private copy: the bound address and the draw (index into the plan's draws) whose predicted rows it carries.
@@ -150,9 +150,9 @@ inline uint32_t CountReversing(std::span<const DrawConsts> n, std::span<const Dr
     if (j == kNoPartner || j >= p.size() || j >= p_to_pp.size()) continue;
     const uint32_t k = p_to_pp[j];
     if (k == kNoPartner || k >= pp.size()) continue;
-    for (uint32_t g = 0; g < 3; ++g) {
-      const uint32_t whole = ((uint32_t(n[i].used) >> (4 * g)) & 0xFu) & ((uint32_t(p[j].used) >> (4 * g)) & 0xFu) &
-                             ((uint32_t(pp[k].used) >> (4 * g)) & 0xFu);
+    for (uint32_t g = 0; g < kPredGroupCount; ++g) {
+      const uint32_t whole = ((n[i].used >> (4 * g)) & 0xFu) & ((p[j].used >> (4 * g)) & 0xFu) &
+                             ((pp[k].used >> (4 * g)) & 0xFu);
       if (whole != 0xFu) continue;
       if (DampFor(n[i].regs + 16 * g, p[j].regs + 16 * g, pp[k].regs + 16 * g, 16, 0.5) != 1.0) {
         ++count;

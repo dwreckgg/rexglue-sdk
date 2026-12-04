@@ -164,17 +164,26 @@ struct DrawNote {
   uint32_t list = 0;  // the kept list the draw is recorded in (its index in the tick)
 };
 
-// B3c (5a): the twelve predicted registers c21-c24, c50-c57 in pairing.h's order (the spike's kPredRegs).
-inline constexpr uint32_t kPredRegs[neutral::kPredRegCount] = {21, 22, 23, 24, 50, 51, 52, 53, 54, 55, 56, 57};
+// 28 predicted transform registers (7 x 4x4 matrix groups in pairing.h's order):
+// c21-24 (MVP / main camera), c50-65 (4-bone skinning palette), c29-32 (skinned/world/reflection VP), c12-15 (shadow MVP).
+inline constexpr uint32_t kPredRegs[neutral::kPredRegCount] = {
+    21, 22, 23, 24,  // group 0: rigid MVP / main camera VP
+    50, 51, 52, 53,  // group 1: bone 0
+    54, 55, 56, 57,  // group 2: bone 1
+    58, 59, 60, 61,  // group 3: bone 2
+    62, 63, 64, 65,  // group 4: bone 3
+    29, 30, 31, 32,  // group 5: skinned / world-space / reflection camera VP
+    12, 13, 14, 15,  // group 6: shadow-map MVP
+};
 
-// B3c (5a): one draw's capture (design 5 and 6): the key, the twelve registers' bits as copied from the register file
+// B3c (5a): one draw's capture (design 5 and 6): the key, the predicted registers' bits as copied from the register file
 // (mx@9d961717:1528-1532), the used mask (GetPackedFloatConstantIndex != UINT32_MAX) and each register's packed index
 // in the draw's block (UINT32_MAX when unused or at or past the block's float4 count, mx@9d961717:2664-2668). Index i
 // of a slot's `draws` is index i of the tick's `KeptTick::draws`.
 struct DrawCap {
   neutral::DrawKey key = {};
-  float regs[neutral::kPredRegCount * 4] = {};
-  uint16_t used = 0;
+  float regs[neutral::kPredFloatCount] = {};
+  uint32_t used = 0;
   uint32_t packed[neutral::kPredRegCount] = {};
 };
 
@@ -446,7 +455,7 @@ inline constexpr size_t kShaderCacheSize = 64;
 struct ShaderCacheEntry {
   const D3D12Shader* ptr = nullptr;
   uint64_t hash = 0;
-  uint16_t used = 0;
+  uint32_t used = 0;
   uint32_t raw_packed[neutral::kPredRegCount] = {};
 };
 
@@ -3849,8 +3858,9 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
     tp.camera_step = neutral::CameraStep(cn.cam, cp1.cam);
   }
   // Task 6: camera-cut rule (Stage 0 motion <= 0.5, cuts >= 8.0; geometric mean ~2-3). Hold real pose on cuts/no-camera.
+  // DrawStep threshold 2.0 catches teleports/crossed pairs while allowing fast 90+ deg bone spins without splitting joints.
   constexpr float kCameraCutThreshold = 3.0f;
-  constexpr float kDrawStepThreshold = 1.0f;
+  constexpr float kDrawStepThreshold = 2.0f;
   if (!tp.have_camera) {
     return PredictBlock(swap, StandDown::kNoCamera, "no pass: no camera", s.nocam_logged);
   }
@@ -3866,17 +3876,17 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
   const double damp = Latch().damp;
   const bool use_damp = damp < 1.0 && have_pp;
   const std::vector<uint32_t>& prev_partner = s.partners[prev_parity];
-  auto group_damp_for = [&](size_t i, uint32_t j, double out_gd[3]) {
-    out_gd[0] = out_gd[1] = out_gd[2] = 1.0;
+  auto group_damp_for = [&](size_t i, uint32_t j, double out_gd[neutral::kPredGroupCount]) {
+    for (uint32_t g = 0; g < neutral::kPredGroupCount; ++g) out_gd[g] = 1.0;
     if (!use_damp || j >= prev_partner.size()) return;
     const uint32_t k = prev_partner[j];
     if (k == neutral::kNoPartner || k >= cp2.draws.size()) return;
     const DrawCap& c = cn.draws[i];
     const DrawCap& pc = cp1.draws[j];
     const DrawCap& ppc = cp2.draws[k];
-    for (uint32_t g = 0; g < 3; ++g) {
-      const uint32_t whole = ((uint32_t(c.used) >> (4 * g)) & 0xFu) & ((uint32_t(pc.used) >> (4 * g)) & 0xFu) &
-                             ((uint32_t(ppc.used) >> (4 * g)) & 0xFu);
+    for (uint32_t g = 0; g < neutral::kPredGroupCount; ++g) {
+      const uint32_t whole = ((c.used >> (4 * g)) & 0xFu) & ((pc.used >> (4 * g)) & 0xFu) &
+                             ((ppc.used >> (4 * g)) & 0xFu);
       if (whole == 0xFu) {
         out_gd[g] = neutral::DampFor(&c.regs[g * 16], &pc.regs[g * 16], &ppc.regs[g * 16], 16, damp);
       }
@@ -3884,7 +3894,7 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
   };
   const size_t n = vn.size();
   const size_t bits_cap = s.pred_bits.capacity(), steps_cap = s.draw_steps.capacity(), cd_cap = s.copy_draws.capacity();
-  s.pred_bits.resize(n * 48);
+  s.pred_bits.resize(n * neutral::kPredFloatCount);
   if (Dev()) s.draw_steps.assign(n, 0.0f);
   s.copy_draws.clear();
   for (size_t i = 0; i < n; ++i) {
@@ -3902,16 +3912,16 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
         tp.have_max_step = true;
       }
       // Task 6: crossed-pair / teleporting draw guard — hold tick N's constants when DrawStep exceeds threshold.
-      uint16_t rows = 0;
+      uint32_t rows = 0;
       if (step <= kDrawStepThreshold) {
         for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
-          if ((c.used & pc.used & (1u << r)) && c.packed[r] != UINT32_MAX) rows |= uint16_t(1u << r);
+          if ((c.used & pc.used & (1u << r)) && c.packed[r] != UINT32_MAX) rows |= (1u << r);
         }
       }
       if (rows) {
-        double gd[3];
+        double gd[neutral::kPredGroupCount];
         group_damp_for(i, j, gd);
-        uint32_t* out = &s.pred_bits[i * 48];
+        uint32_t* out = &s.pred_bits[i * neutral::kPredFloatCount];
         for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
           if (!(rows & (1u << r))) continue;
           const float tr = t0 * float(gd[r >> 2]);
@@ -3981,7 +3991,7 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
         } else {
           const uint32_t j = partner[def.draw];
           const DrawCap& pc = cp1.draws[j];
-          double gd[3];
+          double gd[neutral::kPredGroupCount];
           group_damp_for(def.draw, j, gd);
           for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
             if (!(cd.rows & (1u << r))) continue;
@@ -4670,7 +4680,7 @@ void OnDraw(D3D12CommandProcessor& cp, const D3D12Shader* vertex_shader, const D
       for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
         const uint32_t p = cmap.GetPackedFloatConstantIndex(kPredRegs[i]);
         ce.raw_packed[i] = p;
-        if (p != UINT32_MAX) ce.used |= uint16_t(1u << i);
+        if (p != UINT32_MAX) ce.used |= (1u << i);
       }
     }
     c.used = ce.used;
@@ -4679,27 +4689,28 @@ void OnDraw(D3D12CommandProcessor& cp, const D3D12Shader* vertex_shader, const D
     }
     if (c.used != 0) {
       if (const uint32_t* regs = CpAccess::Regs(cp)) {
-        // Copy only registers this shader actually uses (or all 12 when used != 0; fast contiguous chunks for c21-24 / c50-57).
-        if ((c.used & 0x00Fu) == 0x00Fu) {
-          std::memcpy(&c.regs[0], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * 21], 16 * sizeof(uint32_t));
-        } else if (c.used & 0x00Fu) {
-          for (uint32_t i = 0; i < 4; ++i) {
-            if (c.used & (1u << i)) {
-              std::memcpy(&c.regs[i * 4], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * kPredRegs[i]],
-                          4 * sizeof(uint32_t));
+        // Fast contiguous copies for each 4-register transform group present in c.used.
+        auto copy_group = [&](uint32_t slot_base, uint32_t reg_base) {
+          const uint32_t mask = (c.used >> slot_base) & 0xFu;
+          if (mask == 0xFu) {
+            std::memcpy(&c.regs[slot_base * 4], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * reg_base],
+                        16 * sizeof(uint32_t));
+          } else if (mask != 0) {
+            for (uint32_t k = 0; k < 4; ++k) {
+              if (mask & (1u << k)) {
+                std::memcpy(&c.regs[(slot_base + k) * 4],
+                            &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * (reg_base + k)], 4 * sizeof(uint32_t));
+              }
             }
           }
-        }
-        if ((c.used & 0xFF0u) == 0xFF0u) {
-          std::memcpy(&c.regs[16], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * 50], 32 * sizeof(uint32_t));
-        } else if (c.used & 0xFF0u) {
-          for (uint32_t i = 4; i < neutral::kPredRegCount; ++i) {
-            if (c.used & (1u << i)) {
-              std::memcpy(&c.regs[i * 4], &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * kPredRegs[i]],
-                          4 * sizeof(uint32_t));
-            }
-          }
-        }
+        };
+        copy_group(0, 21);   // c21-c24: rigid MVP / main camera VP
+        copy_group(4, 50);   // c50-c53: bone 0
+        copy_group(8, 54);   // c54-c57: bone 1
+        copy_group(12, 58);  // c58-c61: bone 2
+        copy_group(16, 62);  // c62-c65: bone 3
+        copy_group(20, 29);  // c29-c32: skinned / world-space / reflection camera VP
+        copy_group(24, 12);  // c12-c15: shadow-map MVP
       }
     }
   } else {

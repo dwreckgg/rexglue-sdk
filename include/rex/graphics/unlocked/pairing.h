@@ -32,16 +32,25 @@ struct DrawKey {
 
 struct DrawConsts {
   DrawKey key;
-  // 48 floats: the twelve registers c21-c24 and c50-c57 in that order, 4 components each (the spike's kPredRegs).
+  // kPredFloatCount (112) floats: 28 registers = 7 x 4x4 matrix groups in order:
+  //   0..3:   c21-c24 (rigid MVP / main camera VP — SelectCamera / CameraStep read slots 0..3)
+  //   4..7:   c50-c53 (bone 0 world matrix)
+  //   8..11:  c54-c57 (bone 1 world matrix)
+  //   12..15: c58-c61 (bone 2 world matrix — 4-bone skinned characters & dinosaurs)
+  //   16..19: c62-c65 (bone 3 world matrix — 4-bone skinned characters & dinosaurs)
+  //   20..23: c29-c32 (skinned / reflection / world-space camera VP)
+  //   24..27: c12-c15 (shadow-map MVP)
   const float* regs;
-  // Bit i set when the vertex shader's constant map uses register i of the twelve.
-  uint16_t used;
+  // Bit i set when the vertex shader's constant map uses register i of the 28.
+  uint32_t used;
 };
 
 inline constexpr uint32_t kNoPartner = UINT32_MAX;
 
-// The number of predicted registers (c21-c24, c50-c57).
-inline constexpr uint32_t kPredRegCount = 12;
+// The number of predicted registers (7 x 4x4 transform matrix groups: c21-24, c50-65, c29-32, c12-15).
+inline constexpr uint32_t kPredRegCount = 28;
+inline constexpr uint32_t kPredGroupCount = kPredRegCount / 4;
+inline constexpr uint32_t kPredFloatCount = kPredRegCount * 4;
 
 // A re-paired cycle is kept when its distance total is at most this share of the occurrence mapping's total.
 // Fitted on one stage (the Playground) in Stage 0; Task 6 re-measures.
