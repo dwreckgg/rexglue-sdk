@@ -1610,20 +1610,24 @@ void TestScaledClass() {
   }
   {
     CASE("scaled.scale_offered");
-    // H7 (V97 O5): 1..7 per axis. NOT: the old `sx > 1 || sy > 1` rule inverted (4x4 false).
-    CHECK(ScaleOffered(4, 4));
+    // Batch 4 (0.3.9 ship scope): 1..3 per axis offered; 4+ stands down cleanly at 60 fps.
+    CHECK(ScaleOffered(1, 1));
     CHECK(ScaleOffered(2, 2));
     CHECK(ScaleOffered(3, 3));
-    CHECK(ScaleOffered(1, 1));
-    CHECK(ScaleOffered(7, 7));
-    CHECK(ScaleOffered(1, 7));
+    CHECK(ScaleOffered(1, 3));
+    CHECK(ScaleOffered(3, 1));
+    CHECK(!ScaleOffered(4, 4));
+    CHECK(!ScaleOffered(4, 1));
+    CHECK(!ScaleOffered(1, 4));
+    CHECK(!ScaleOffered(7, 7));
     CHECK(!ScaleOffered(8, 1));
     CHECK(!ScaleOffered(0, 1));
-    CHECK(!ScaleOffered(1, 8));
     CHECK(!ScaleOffered(1, 0));
     PassFacts f;
-    f.scaled = !ScaleOffered(4, 4);
+    f.scaled = !ScaleOffered(3, 3);
     CHECK(FirstBlock(f) == PassBlock::kNone);
+    f.scaled = !ScaleOffered(4, 4);
+    CHECK(FirstBlock(f) == PassBlock::kScale);
   }
   {
     CASE("scaled.copy_tally");

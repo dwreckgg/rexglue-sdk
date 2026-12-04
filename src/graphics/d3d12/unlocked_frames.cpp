@@ -1263,7 +1263,9 @@ struct RtcAccess {
 // D3D12TextureCache, `// unlocked` in its header). Read on the GPU command thread at recording time only.
 struct TcAccess {
   static_assert(neutral::kMaxScaleAlongAxis == D3D12TextureCache::kMaxDrawResolutionScaleAlongAxis,
-                "pass_rules.h's ScaleOffered must accept exactly the scales the texture cache accepts");
+                "pass_rules.h's kMaxScaleAlongAxis must match D3D12TextureCache::kMaxDrawResolutionScaleAlongAxis");
+  static_assert(neutral::kMaxOfferedScaleAlongAxis <= neutral::kMaxScaleAlongAxis,
+                "offered unlocked scale cannot exceed texture cache max scale");
 
   // Buffer b (its first byte is scaled address b << 30) and its tracked state; null when it does not exist.
   static ID3D12Resource* ScaledBuffer(const D3D12TextureCache& tc, uint32_t b, D3D12_RESOURCE_STATES& state) {
@@ -1564,9 +1566,13 @@ void StartTick(D3D12CommandProcessor& cp) {
   const uint32_t swap = s.closed_through + 1;  // UINT32_MAX + 1 = 0: the first tick
   s.tick_kept = WantKeep(swap);
   if (!s.tick_kept) return;
-  // Reset budget guard if resolution scale changed.
+  // Reset budget guard if resolution scale changed; skip keeping/capturing entirely when scale is not offered (4x+).
   uint32_t sx = 1, sy = 1;
   CpAccess::Scale(cp, sx, sy);
+  if (!neutral::ScaleOffered(sx, sy)) {
+    s.tick_kept = false;
+    return;
+  }
   const uint32_t area = sx * sy;
   if (s.last_scale_area != area) {
     s.last_scale_area = area;
@@ -3887,13 +3893,20 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
   s.copy_cmds.clear();
   s.ring_stage.clear();
   s.tick_pred = UnitState::TickPred{};
+  uint32_t scale_x = 1, scale_y = 1;
+  CpAccess::Scale(*ctx.cp, scale_x, scale_y);
+  if (!neutral::ScaleOffered(scale_x, scale_y)) {
+    char text[192];
+    BlockText(neutral::PassBlock::kScale, scale_x, scale_y, text, sizeof(text));
+    LogBlock(neutral::PassBlock::kScale, swap, text);
+    return neutral::StandDownFor(neutral::PassBlock::kScale);
+  }
   const uint32_t target_extra = Latch().target_extra;
   const uint32_t extra = GuardDisabled() ? target_extra : s.guard.AllowedExtraPasses(target_extra);
   if (extra == 0) {
     s.guard.NoteSkipped();
     return StandDown::kNoHeadroom;
   }
-  uint32_t scale_x = 1, scale_y = 1;
   const neutral::PassFacts f = BasicFacts(ctx, swap, scale_x, scale_y);
   const neutral::PassBlock b = neutral::FirstBlock(f);
   if (b != neutral::PassBlock::kNone) {

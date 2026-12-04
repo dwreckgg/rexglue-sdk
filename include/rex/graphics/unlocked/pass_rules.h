@@ -314,10 +314,12 @@ constexpr bool DropAtReplay(bool dropped_at_keep, bool readback_now) { return dr
 // static_asserts that the two are equal).
 inline constexpr uint32_t kMaxScaleAlongAxis = 7;
 
-// V97 O5: every scale the texture cache accepts is offered (1..7 per axis); PassBlock::kScale stays for a scale outside
-// that (Task 6 narrows it to the play scale).
+// Batch 4 (0.3.9 ship scope): unlocked frame rate is offered at 1x, 2x, and 3x (4K); 4x+ stands down cleanly at 60 fps
+// with zero overhead and is reserved for a later update.
+inline constexpr uint32_t kMaxOfferedScaleAlongAxis = 3;
+
 constexpr bool ScaleOffered(uint32_t sx, uint32_t sy) {
-  return sx >= 1 && sx <= kMaxScaleAlongAxis && sy >= 1 && sy <= kMaxScaleAlongAxis;
+  return sx >= 1 && sx <= kMaxOfferedScaleAlongAxis && sy >= 1 && sy <= kMaxOfferedScaleAlongAxis;
 }
 
 // V97 O2 per-class caps, each allowing up to and including its cap. Shared memory keeps kRangeCap (RangeBytesAllowed
