@@ -61,6 +61,26 @@ constexpr T byte_swap(T value) noexcept {
   }
 }
 
+#if defined(REX_SAVESTATE_STATIC)
+#define REX_SAVESTATE_API
+#else
+#define REX_SAVESTATE_API REX_API
+#endif
+
+namespace savestate {
+// The rollback savestate switch (see rex/savestate.h). Declared here so inline
+// EndianValue / MappedPtr / memory::store / string::Copy* announce helpers only
+// compile calls when REX_SAVESTATE_ANNOUNCE is defined (private to SDK DLLs and
+// the rollback exe; never the plain exe).
+REX_SAVESTATE_API extern uint8_t g_on;
+REX_SAVESTATE_API void BeforeHostWriteSlow(const void* host_pointer, size_t length);
+inline void BeforeHostWrite(const void* host_pointer, size_t length) {
+  if (g_on) {
+    BeforeHostWriteSlow(host_pointer, length);
+  }
+}
+}  // namespace savestate
+
 /** Value held in memory in a fixed byte order and converted to native order on access. */
 template <typename T, std::endian E>
 struct EndianValue {
@@ -68,10 +88,22 @@ struct EndianValue {
 
   EndianValue() = default;
 
-  EndianValue(const T& src) { Set(src); }
+  EndianValue(const T& src) {
+    if constexpr (std::endian::native == E) {
+      value = src;
+    } else {
+      value = rex::byte_swap(src);
+    }
+  }
 
   EndianValue(const EndianValue&) = default;
   EndianValue& operator=(const EndianValue&) = default;
+#if defined(REX_SAVESTATE_ANNOUNCE)
+  EndianValue& operator=(const T& src) {
+    Set(src);
+    return *this;
+  }
+#endif
 
   /**
    * @return The value in native byte order.
@@ -80,6 +112,9 @@ struct EndianValue {
 
   /** Stores a native value in byte order E. */
   void Set(const T& src) {
+#if defined(REX_SAVESTATE_ANNOUNCE)
+    ::rex::savestate::BeforeHostWrite(&value, sizeof(T));
+#endif
     if constexpr (std::endian::native == E) {
       value = src;
     } else {
@@ -116,6 +151,9 @@ struct EndianValue {
   void Store(T src, std::memory_order order) {
     static_assert(std::atomic_ref<T>::is_always_lock_free);
     REX_ASSERT(std::bit_cast<uintptr_t>(&value) % std::atomic_ref<T>::required_alignment == 0);
+#if defined(REX_SAVESTATE_ANNOUNCE)
+    ::rex::savestate::BeforeHostWrite(&value, sizeof(T));
+#endif
     if constexpr (std::endian::native != E) {
       src = rex::byte_swap(src);
     }
@@ -132,6 +170,9 @@ struct EndianValue {
   bool CompareExchange(T& expected, T desired, std::memory_order order) {
     static_assert(std::atomic_ref<T>::is_always_lock_free);
     REX_ASSERT(std::bit_cast<uintptr_t>(&value) % std::atomic_ref<T>::required_alignment == 0);
+#if defined(REX_SAVESTATE_ANNOUNCE)
+    ::rex::savestate::BeforeHostWrite(&value, sizeof(T));
+#endif
     T raw_expected = expected;
     if constexpr (std::endian::native != E) {
       raw_expected = rex::byte_swap(expected);

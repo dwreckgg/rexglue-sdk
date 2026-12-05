@@ -34,6 +34,14 @@ target_sources(
           platform/locale_parse.cpp
           process_lifecycle.cpp
           ring_buffer.cpp
+          savestate/savestate_announce.cpp
+          savestate/savestate_log.cpp
+          savestate/savestate_map.cpp
+          savestate/savestate_miss.cpp
+          savestate/savestate_observe.cpp
+          savestate/savestate_switch.cpp
+          savestate/savestate_threads.cpp
+          savestate/savestate_view.cpp
           settings/aliases.cpp
           settings/parse.cpp
           settings/setting.cpp
@@ -72,6 +80,18 @@ target_compile_definitions(
   rexbase PUBLIC REX_PHYSICAL_OFFSET_IN_CODE=${REX_PHYSICAL_OFFSET_IN_CODE_VALUE}
 )
 rex_target_pch(rexbase)
+
+if (MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set_source_files_properties(
+    savestate/savestate_miss.cpp
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "/clang:-mno-vzeroupper"
+  )
+elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  set_source_files_properties(
+    savestate/savestate_miss.cpp
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-mno-vzeroupper"
+  )
+endif ()
 
 rexglue_add_version_resource(rexbase DESCRIPTION "ReXGlue base")
 

@@ -176,6 +176,9 @@ inline size_t CopyTruncating(char* dest, const std::string_view source, size_t d
     return 0;
   }
   size_t chars_copied = std::min(source.size(), dest_buffer_count - static_cast<size_t>(1));
+#if defined(REX_SAVESTATE_ANNOUNCE)
+  ::rex::savestate::BeforeHostWrite(dest, (chars_copied + 1) * sizeof(*dest));
+#endif
   std::memcpy(dest, source.data(), chars_copied);
   dest[chars_copied] = '\0';
   return chars_copied;
@@ -193,6 +196,9 @@ inline size_t CopyTruncating(char16_t* dest, const std::u16string_view source,
     return 0;
   }
   size_t chars_copied = std::min(source.size(), dest_buffer_count - static_cast<size_t>(1));
+#if defined(REX_SAVESTATE_ANNOUNCE)
+  ::rex::savestate::BeforeHostWrite(dest, (chars_copied + 1) * sizeof(*dest));
+#endif
   std::memcpy(dest, source.data(), chars_copied * sizeof(char16_t));
   dest[chars_copied] = u'\0';
   return chars_copied;
@@ -210,6 +216,9 @@ inline size_t CopyAndSwapTruncating(char16_t* dest, const std::u16string_view so
     return 0;
   }
   size_t chars_copied = std::min(source.size(), dest_buffer_count - static_cast<size_t>(1));
+#if defined(REX_SAVESTATE_ANNOUNCE)
+  ::rex::savestate::BeforeHostWrite(dest, (chars_copied + 1) * sizeof(*dest));
+#endif
   const std::u16string_view head = source.substr(0, chars_copied);
   memory::copy_and_swap(dest, head.data(), head.size());
   dest[chars_copied] = u'\0';
@@ -228,6 +237,9 @@ inline size_t CopyUnterminated(char* dest, const std::string_view source,
     return 0;
   }
   size_t chars_copied = std::min(source.size(), dest_buffer_count);
+#if defined(REX_SAVESTATE_ANNOUNCE)
+  ::rex::savestate::BeforeHostWrite(dest, chars_copied * sizeof(*dest));
+#endif
   std::memcpy(dest, source.data(), chars_copied);
   return chars_copied;
 }

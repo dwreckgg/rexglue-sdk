@@ -103,6 +103,9 @@ class MappedPtr {
    */
   void Zero() const {
     if (host_ptr_) {
+#if defined(REX_SAVESTATE_ANNOUNCE)
+      ::rex::savestate::BeforeHostWrite(host_ptr_, sizeof(T));
+#endif
       std::memset(host_ptr_, 0, sizeof(T));
     }
   }
@@ -110,6 +113,9 @@ class MappedPtr {
   /** Zeroes bytes at the host pointer. Does nothing when it is null. */
   void Zero(size_t size) const {
     if (host_ptr_) {
+#if defined(REX_SAVESTATE_ANNOUNCE)
+      ::rex::savestate::BeforeHostWrite(host_ptr_, size);
+#endif
       std::memset(host_ptr_, 0, size);
     }
   }
@@ -192,6 +198,9 @@ class MappedPtr<void> {
   /** Zeroes bytes at the host pointer. Does nothing when it is null. */
   void Zero(size_t size) const {
     if (host_ptr_) {
+#if defined(REX_SAVESTATE_ANNOUNCE)
+      ::rex::savestate::BeforeHostWrite(host_ptr_, size);
+#endif
       std::memset(host_ptr_, 0, size);
     }
   }

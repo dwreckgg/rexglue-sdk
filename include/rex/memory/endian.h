@@ -189,6 +189,9 @@ inline std::u16string load_and_swap<std::u16string>(const void* mem) {
 template <typename T>
 inline void store(void* mem, const T& value) {
   static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable");
+#if defined(REX_SAVESTATE_ANNOUNCE)
+  ::rex::savestate::BeforeHostWrite(mem, sizeof(T));
+#endif
   std::memcpy(mem, &value, sizeof(T));
 }
 
