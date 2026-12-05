@@ -108,6 +108,12 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, present_before_vblank_wait, true,
               "Present a finished frame at the vblank WAIT_REG_MEM sleep when the next packet is "
               "its swap");
+  REX_SETTING(bool, gpu_submit_snapshot, false,
+              "Draw animated models from a copy of their vertex data taken at the guest's swap, "
+              "so no model is drawn half from the next frame (seams, jumps)");
+  REX_SETTING(bool, gpu_submit_snapshot_check, false,
+              "Test switch: counts ranges that moved around the VdSwap copy (submit snapshot "
+              "stats line)");
 
  protected:
   XenosSettings() : SettingOwner("gpu.xenos") {}

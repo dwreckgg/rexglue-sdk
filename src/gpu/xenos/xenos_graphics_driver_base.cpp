@@ -29,8 +29,10 @@
 #include <rex/logging/log_category.h>
 #include <rex/gpu/graphics_driver.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/gpu/submit_snapshot.h>
 #include <rex/gpu/unlocked/scene.h>  // unlocked
 #include <rex/path_settings.h>
+#include <rex/platform/thread.h>
 #include <rex/xenos/register.h>
 #include <rex/driver_context.h>
 #include "gpu/xenos/host/graphics_provider.h"
@@ -49,6 +51,25 @@ rex::gpu::CommandProcessor::SwapPostEffect ParseSwapPostEffect(std::string_view 
     return rex::gpu::CommandProcessor::SwapPostEffect::kFXAAExtreme;
   }
   return rex::gpu::CommandProcessor::SwapPostEffect::kNone;
+}
+
+// Submit snapshot: "submit snapshot: on|off" at the first VdSwap, then one line at each change of
+// the value seen there (n = the VdSwap call's number, from 1).
+void NoteSubmitSnapshotSwitch(bool on) {
+  static std::atomic<rex::u64> vdswap_calls{0};
+  static std::atomic<int> last_seen{-1};
+  const rex::u64 n = vdswap_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  const int previous = last_seen.exchange(on ? 1 : 0, std::memory_order_relaxed);
+  if (previous < 0) {
+    REXGPU_INFO("submit snapshot: {}", on ? "on" : "off");
+  } else if (previous != (on ? 1 : 0)) {
+    REXGPU_INFO("submit snapshot: {} from VdSwap {}", on ? "on" : "off", n);
+  }
+}
+
+rex::pace_stats::LagThreadSwap& LagLastSwapThisThread() {
+  thread_local rex::pace_stats::LagThreadSwap last{};
+  return last;
 }
 }  // namespace
 
@@ -366,6 +387,54 @@ void XenosGraphicsDriverBase::SetLagMarksEnabled(bool on) {
   lag_marks_on_.store(on, std::memory_order_relaxed);
 }
 
+void XenosGraphicsDriverBase::OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx,
+                                          GuestSwapWritePacketFn write_packet, void* write_ctx) {
+  // Submit snapshot (include/rex/gpu/submit_snapshot.h): the switch, read once per VdSwap.
+  // On, the ordinal is minted, learned ranges copied, and the swap packet written under
+  // swap_mutex(), so ordinal order is copy order and packet order on every guest thread that
+  // swaps. Off, no new lock is taken.
+  const bool snapshot_on = gpu_submit_snapshot.Get();
+  NoteSubmitSnapshotSwitch(snapshot_on);
+  u32 swap_ordinal = 0;
+  if (!snapshot_on) {
+    if (IsLagMarksEnabled()) {
+      swap_ordinal = guest_swap_ordinal_.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (swap_ordinal == 0) {
+        swap_ordinal = guest_swap_ordinal_.fetch_add(1, std::memory_order_relaxed) + 1;
+      }
+      pace_stats::LagThreadSwap& last = LagLastSwapThisThread();
+      last.index = swap_ordinal;
+      last.qpc = static_cast<i64>(Clock::GetHostTickCount());
+    }
+    if (write_packet) {
+      write_packet(write_ctx, swap_ordinal);
+    }
+    return;
+  }
+
+  submit_snapshot::State& state = submit_snapshot::Global();
+  std::unique_lock<std::mutex> snapshot_lock(state.swap_mutex());
+  swap_ordinal = guest_swap_ordinal_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (swap_ordinal == 0) {  // a wrap: 0 means "no ordinal" in the packet
+    swap_ordinal = guest_swap_ordinal_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  if (IsLagMarksEnabled()) {
+    pace_stats::LagThreadSwap& last = LagLastSwapThisThread();
+    last.index = swap_ordinal;
+    last.qpc = static_cast<i64>(Clock::GetHostTickCount());
+  }
+  state.NoteSwapThread(rex::platform::GetCallerThreadID());
+  const u64 copy_start = Clock::GetHostTickCount();
+  state.GuestSwap(swap_ordinal, read_fn, read_ctx, gpu_submit_snapshot_check.Get());
+  const u64 copy_ticks = Clock::GetHostTickCount() - copy_start;
+  const u64 tick_frequency = Clock::GetHostTickFrequency();
+  const u64 copy_us = tick_frequency ? copy_ticks * 1000000 / tick_frequency : 0;
+  state.NoteCopyMicros(static_cast<u32>(std::min<u64>(copy_us, UINT32_MAX)));
+  if (write_packet) {
+    write_packet(write_ctx, swap_ordinal);
+  }
+}
+
 void XenosGraphicsDriverBase::PushLagMark(const pace_stats::LagPresentMark& mark) const {
   const u32 head = lag_mark_head_.load(std::memory_order_relaxed);
   if (head - lag_mark_tail_.load(std::memory_order_acquire) >= kLagMarkCount) {
@@ -396,7 +465,13 @@ u64 XenosGraphicsDriverBase::GetLagMarksDropped() const {
 }
 
 u32 XenosGraphicsDriverBase::GetLastGuestSwap(i64* qpc_out) const {
-  // Without kernel-side VdSwap ordinal injection, report the GPU swap count and last swap QPC.
+  const pace_stats::LagThreadSwap& last = LagLastSwapThisThread();
+  if (last.index != 0) {
+    if (qpc_out) {
+      *qpc_out = last.qpc;
+    }
+    return last.index;
+  }
   if (qpc_out) {
     *qpc_out = lag_gpu_last_swap_.qpc_swap;
   }

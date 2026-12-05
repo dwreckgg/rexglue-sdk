@@ -279,6 +279,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void OnGammaRampPWLValueWritten() override;
   void OnPrimaryBufferEnd() override;
   void PrefetchFrameUploads() override;
+  void OnSubmitSnapshotFrameBoundary(u32 swap_ordinal) override;
 
   bool IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
   bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;

@@ -61,6 +61,17 @@ REX_DECLARE_PRIVATE_INTERFACE(IGraphicsControl, 1)
   /** Writes a GPU register for a guest MMIO write. */
   virtual void WriteRegister(u32 index, u32 value) = 0;
 
+  using GuestSwapReadFn = bool (*)(void* ctx, u32 address, u32 size, u8* dest);
+  using GuestSwapWritePacketFn = void (*)(void* ctx, u32 swap_ordinal);
+
+  /**
+   * Runs the guest swap packet writer under submit-snapshot synchronization when enabled, copying
+   * learned vertex ranges before the PM4_XE_SWAP packet is emitted. When disabled or without a
+   * Xenos driver, calls write_packet(write_ctx, 0) directly with no lock.
+   */
+  virtual void OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx,
+                           GuestSwapWritePacketFn write_packet, void* write_ctx) = 0;
+
   /**
    * Notifies the present thread that the window changed size. The driver resizes before the next
    * BeginPresent.

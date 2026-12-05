@@ -50,6 +50,8 @@ class GraphicsSystem final : public rex::gpu::IGraphicsSystem,
   void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) override;
   u32 ReadRegister(u32 index) override;
   void WriteRegister(u32 index, u32 value) override;
+  void OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx, GuestSwapWritePacketFn write_packet,
+                   void* write_ctx) override;
   void OnSurfaceResized(u32 width, u32 height) override;
   void SetUIPump(MoveOnlyFunction<bool(std::chrono::milliseconds)> serve) override;
 

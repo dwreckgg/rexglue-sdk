@@ -48,6 +48,16 @@ class IXenosGraphicsDriver : public IGraphicsDriver {
   /** Writes a GPU register for the guest. Any guest thread. */
   virtual void WriteRegister(u32 index, u32 value) = 0;
 
+  using GuestSwapReadFn = bool (*)(void* ctx, u32 address, u32 size, u8* dest);
+  using GuestSwapWritePacketFn = void (*)(void* ctx, u32 swap_ordinal);
+  virtual void OnGuestSwap([[maybe_unused]] GuestSwapReadFn read_fn,
+                           [[maybe_unused]] void* read_ctx,
+                           GuestSwapWritePacketFn write_packet, void* write_ctx) {
+    if (write_packet) {
+      write_packet(write_ctx, 0);
+    }
+  }
+
   // Title-facing control and telemetry hooks (forwarded by GraphicsSystem::IXenosTitleControl).
   virtual u64 GetSwapCount() const { return 0; }
   virtual u32 GetGuestWriteProgress() const { return 0; }

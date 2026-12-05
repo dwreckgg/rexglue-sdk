@@ -207,6 +207,11 @@ class TitleState : public ITitleExit,
    */
   void EnableGPUReadPointerWriteBack(u32 address, u32 block_size_log2);
 
+  using GuestSwapReadFn = bool (*)(void* ctx, u32 address, u32 size, u8* dest);
+  using GuestSwapWritePacketFn = void (*)(void* ctx, u32 swap_ordinal);
+  void OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx, GuestSwapWritePacketFn write_packet,
+                   void* write_ctx);
+
   /** Returns the APU the XAudio and XMA exports reach, null before Launch. */
   kernel::APU* GetAPU() const { return apu_.get(); }
 

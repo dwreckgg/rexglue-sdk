@@ -35,6 +35,7 @@
 #include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/pipeline/shader/shader.h"
 #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+#include <rex/gpu/submit_snapshot.h>
 #include <rex/title.h>
 #include <rex/xenos/register.h>
 #include "gpu/xenos/vulkan/command_processor.h"
@@ -1754,6 +1755,10 @@ bool VulkanCommandProcessor::SetupContext() {
 
 void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  // Submit snapshot: teardown stats line on the GPU thread, then reset learned state (shared
+  // memory is destroyed below, so no pages need invalidating).
+  REXGPU_INFO("{}", submit_snapshot::Global().StatsLine());
+  submit_snapshot::Global().Reset();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -2764,6 +2769,21 @@ bool VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
 void VulkanCommandProcessor::PrefetchFrameUploads() {
   if (shared_memory_ && GetXenosSettings().gpu_upload_prefetch.Get() && BeginSubmission(true)) {
     shared_memory_->PrefetchFrameUploads(true);
+  }
+}
+
+void VulkanCommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal) {
+  if (!shared_memory_) {
+    return;
+  }
+  submit_snapshot::State& snapshot = submit_snapshot::Global();
+  const bool was_on = snapshot.gpu_on();
+  shared_memory_->SubmitSnapshotFrameBoundary(swap_ordinal,
+                                              GetXenosSettings().gpu_submit_snapshot.Get());
+  if (snapshot.gpu_on() || was_on) {
+    // Spec section 3 (vertex-slot cache) & review M3: force each slot's first draw of the frame
+    // through RequestRange, including on the boundary that latches off.
+    InvalidateAllVertexBufferResidency();
   }
 }
 
@@ -3791,11 +3811,20 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                       vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
           return false;
       }
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+      // Submit snapshot: uploaded page count only when latched on (review M1).
+      submit_snapshot::State& snapshot = submit_snapshot::Global();
+      u32 uploaded_pages = 0;
+      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2,
+                                        snapshot.gpu_on() ? &uploaded_pages : nullptr)) {
         REXGPU_FAIL(false,
                     "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
                     "memory",
                     vfetch_constant.address << 2, vfetch_constant.size << 2);
+      }
+      // Submit snapshot: learn the ranges a later pass (bin select) of the frame re-uploads.
+      if (snapshot.gpu_on()) {
+        snapshot.GpuNoteRequest(vfetch_constant.address << 2, vfetch_constant.size << 2,
+                                bin_select_, uploaded_pages);
       }
       vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
     }
@@ -5200,6 +5229,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       primitive_processor_->ClearCache();
 
       shared_memory_->ClearCache();
+      // Submit snapshot: after the pages are cleared (B1); invalidate learned pages, then Reset.
+      shared_memory_->ResetSubmitSnapshot();
     }
   }
 

@@ -86,6 +86,8 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) override;
   u32 ReadRegister(u32 index) override;
   void WriteRegister(u32 index, u32 value) override;
+  void OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx, GuestSwapWritePacketFn write_packet,
+                   void* write_ctx) override;
 
   // IXenosGraphicsDriver title control / telemetry overrides.
   u64 GetSwapCount() const override;
@@ -219,6 +221,7 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
 
   // Lag-trace present mark ring and per-driver state (single-producer presenter, single-consumer drainer).
   static constexpr u32 kLagMarkCount = 4096;
+  std::atomic<u32> guest_swap_ordinal_{0};
   std::atomic<bool> lag_marks_on_{false};
   std::atomic<i64> lag_last_vblank_qpc_{0};
   mutable std::array<pace_stats::LagPresentMark, kLagMarkCount> lag_marks_{};

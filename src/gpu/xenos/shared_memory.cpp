@@ -18,6 +18,7 @@
 #include <rex/assert.h>
 #include <rex/bit.h>
 #include <rex/platform/perf.h>
+#include <rex/gpu/submit_snapshot.h>
 #include <rex/logging/log_category.h>
 #include "gpu/xenos/shared_memory.h"
 #include <rex/math.h>
@@ -90,6 +91,8 @@ void SharedMemory::ShutdownCommon() {
     history.shrink_to_fit();
   }
   upload_prefetch_recording_ = false;
+  submit_snapshot_scratch_.clear();
+  submit_snapshot_scratch_.shrink_to_fit();
   num_system_page_flags_ = 0;
   dirty_blocks_ = 0;
 }
@@ -387,7 +390,11 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 
-bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count) {
+bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count,
+                                 u32* uploaded_pages) {
+  if (uploaded_pages) {
+    *uploaded_pages = 0;
+  }
   if (ranges == nullptr || !count) {
     return true;
   }
@@ -439,11 +446,11 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
     }
   }
 
-  return UploadMergedRanges(merged_ranges.data(), merged_ranges.size(), count);
+  return UploadMergedRanges(merged_ranges.data(), merged_ranges.size(), count, uploaded_pages);
 }
 
 bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
-                                      [[maybe_unused]] size_t request_count) {
+                                      [[maybe_unused]] size_t request_count, u32* uploaded_pages) {
   upload_ranges_.clear();
   auto append_upload_range = [this](u32 page_start, u32 page_count) {
     if (!page_count) {
@@ -524,6 +531,9 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t 
   for (const auto& range : upload_ranges_) {
     pages += range.second;
   }
+  if (uploaded_pages) {
+    *uploaded_pages = static_cast<u32>(pages);
+  }
   upload_calls_.fetch_add(1, std::memory_order_relaxed);
   upload_bytes_.fetch_add(pages << page_size_log2_, std::memory_order_relaxed);
   return UploadRanges(upload_ranges_);
@@ -580,6 +590,34 @@ u32 SharedMemory::PrefetchFrameUploads(bool enabled) {
       }
     }
   }
+  // Submit snapshot (latched on): no page of a learned range is uploaded here; the next frame's
+  // VdSwap copy does not exist yet, so such a page stays invalid and its draw-time upload splices
+  // that copy in. Both lists are sorted by page and disjoint.
+  submit_snapshot::State& snapshot = submit_snapshot::Global();
+  if (snapshot.gpu_on() && !upload_ranges_.empty()) {
+    const std::vector<std::pair<u32, u32>>& learned = snapshot.LearnedPageSpans(page_size_log2_);
+    if (!learned.empty()) {
+      submit_snapshot_scratch_.clear();
+      size_t j = 0;
+      for (const auto& [first, count] : upload_ranges_) {
+        u32 lo = first;
+        const u32 hi = first + count;
+        while (j < learned.size() && learned[j].first + learned[j].second <= lo) {
+          ++j;
+        }
+        for (size_t k = j; k < learned.size() && learned[k].first < hi && lo < hi; ++k) {
+          if (learned[k].first > lo) {
+            submit_snapshot_scratch_.emplace_back(lo, learned[k].first - lo);
+          }
+          lo = std::max(lo, learned[k].first + learned[k].second);
+        }
+        if (lo < hi) {
+          submit_snapshot_scratch_.emplace_back(lo, hi - lo);
+        }
+      }
+      upload_ranges_.swap(submit_snapshot_scratch_);
+    }
+  }
   if (upload_ranges_.empty()) {
     return 0;
   }
@@ -602,7 +640,10 @@ u32 SharedMemory::PrefetchFrameUploads(bool enabled) {
   return pages;
 }
 
-bool SharedMemory::RequestRange(u32 start, u32 length) {
+bool SharedMemory::RequestRange(u32 start, u32 length, u32* uploaded_pages) {
+  if (uploaded_pages) {
+    *uploaded_pages = 0;
+  }
   if (!length) {
     return true;
   }
@@ -616,7 +657,103 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
     return false;
   }
   const std::pair<u32, u32> range(start, length);
-  return UploadMergedRanges(&range, 1, 1);
+  return UploadMergedRanges(&range, 1, 1, uploaded_pages);
+}
+
+bool SharedMemory::AnyPageGpuWrittenLocked(u32 start, u32 length) const {
+  if (!length || start >= kBufferSize) {
+    return false;
+  }
+  length = std::min(length, kBufferSize - start);
+  const u32 page_first = start >> page_size_log2_;
+  const u32 page_last = (start + (length - 1)) >> page_size_log2_;
+  const size_t words = system_page_flags_valid_and_gpu_written_.size();
+  for (u32 w = page_first >> 6; w <= page_last >> 6 && w < words; ++w) {
+    const u32 lo = w == (page_first >> 6) ? (page_first & 63) : 0;
+    const u32 hi = w == (page_last >> 6) ? (page_last & 63) : 63;
+    const u64 mask = (~u64{0} >> (63 - (hi - lo))) << lo;
+    if (system_page_flags_valid_and_gpu_written_[w] & mask) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void SharedMemory::InvalidateSubmitSnapshotPagesLocked(u32 start, u32 length) {
+  if (!length || start >= kBufferSize) {
+    return;
+  }
+  length = std::min(length, kBufferSize - start);
+  const u32 page_first = start >> page_size_log2_;
+  const u32 page_last = (start + (length - 1)) >> page_size_log2_;
+  // Review M2/N1: only pages whose GPU-written bit is clear go the way of a CPU write (exact
+  // OnPhysicalWrite: clears valid bits, marks dirty_blocks_, fires watches under the already-held
+  // write-watch lock); GPU-written pages keep their data and are counted (kept_gpu_written).
+  const u32 skipped = submit_snapshot::ForEachClearPageRun(
+      system_page_flags_valid_and_gpu_written_, page_first, page_last - page_first + 1,
+      [](void* context, u32 run_first, u32 run_count) {
+        auto* self = static_cast<SharedMemory*>(context);
+        self->OnPhysicalWrite(
+            {run_first << self->page_size_log2_, run_count << self->page_size_log2_}, true);
+      },
+      this);
+  if (skipped) {
+    submit_snapshot::Global().NoteKeptGpuWritten(skipped);
+  }
+}
+
+void SharedMemory::SubmitSnapshotInvalidateThunk(void* context, u32 start_bytes, u32 length_bytes) {
+  // Called inside GpuFrameBoundary for each kept span, under the write-watch lock held by
+  // SubmitSnapshotFrameBoundary.
+  static_cast<SharedMemory*>(context)->InvalidateSubmitSnapshotPagesLocked(start_bytes,
+                                                                           length_bytes);
+}
+
+bool SharedMemory::SubmitSnapshotGpuWrittenThunk(void* context, u32 address, u32 size) {
+  // Called inside GpuFrameBoundary, under the write-watch lock held by SubmitSnapshotFrameBoundary.
+  return static_cast<const SharedMemory*>(context)->AnyPageGpuWrittenLocked(address, size);
+}
+
+void SharedMemory::SubmitSnapshotFrameBoundary(u32 swap_ordinal, bool on) {
+  submit_snapshot::State& snapshot = submit_snapshot::Global();
+  // Review M1 ("Off: ... no new lock"): off now and latched off already, the boundary changes
+  // nothing, so return before acquiring the write-watch lock. The boundary that turns the latch
+  // off still runs whole (gpu_on() is still true there).
+  if (!on && !snapshot.gpu_on()) {
+    return;
+  }
+  {
+    // B2: one hold of the write-watch lock for the whole boundary. Lock order: write-watch lock,
+    // then the helper's publish mutex (inside). The GPU thread never takes swap_mutex().
+    auto lock = AcquireLock();
+    snapshot.GpuFrameBoundary(swap_ordinal, on, SubmitSnapshotInvalidateThunk, this,
+                              SubmitSnapshotGpuWrittenThunk, this, page_size_log2_);
+  }
+  if (snapshot.gpu_on() && ++submit_snapshot_frames_on_ % 3600 == 0) {
+    REXGPU_INFO("{}", snapshot.StatsLine());
+    snapshot.ClearWindowRefusal();
+  }
+}
+
+void SharedMemory::ResetSubmitSnapshot() {
+  submit_snapshot::State& snapshot = submit_snapshot::Global();
+  {
+    // State::Reset drops the pages kept this frame without invalidating them, and ClearCache
+    // leaves CPU pages valid when its refresh finds nothing dirty: invalidate every non-GPU-written
+    // page of a learned range first (review M2, as at the boundary).
+    auto lock = AcquireLock();
+    for (const auto& [first, count] : snapshot.LearnedPageSpans(page_size_log2_)) {
+      InvalidateSubmitSnapshotPagesLocked(first << page_size_log2_, count << page_size_log2_);
+    }
+  }
+  snapshot.Reset();
+}
+
+void SharedMemory::SpliceSubmitSnapshot(u32 start_bytes, u32 size_bytes, u8* dest, const u8* live) {
+  submit_snapshot::State& snapshot = submit_snapshot::Global();
+  if (snapshot.gpu_on()) {
+    snapshot.GpuSplice(start_bytes, size_bytes, dest, live, page_size_log2_);
+  }
 }
 
 PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {

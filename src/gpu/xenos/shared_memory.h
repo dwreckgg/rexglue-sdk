@@ -92,9 +92,29 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    * Uploads new data for ranges that changed and makes the host GPU memory backing them resident.
    *
    * @param ranges The ranges as start and length pairs.
+   * @param uploaded_pages Optional out-param receiving the number of pages handed to UploadRanges
+   *                       by this call (0 when every page was valid already, and on early returns).
    */
-  bool RequestRanges(const std::pair<u32, u32>* ranges, size_t count);
-  bool RequestRange(u32 start, u32 length);
+  bool RequestRanges(const std::pair<u32, u32>* ranges, size_t count,
+                     u32* uploaded_pages = nullptr);
+  bool RequestRange(u32 start, u32 length, u32* uploaded_pages = nullptr);
+
+  /**
+   * Submit snapshot (include/rex/gpu/submit_snapshot.h, gpu.xenos.gpu_submit_snapshot): the GPU
+   * thread's frame boundary, at each executed swap packet (CommandProcessor::
+   * OnSubmitSnapshotFrameBoundary). swap_ordinal = the packet's VdSwap ordinal (0: none); on =
+   * gpu_submit_snapshot read now (the latch for the frame). Holds the write-watch lock through the
+   * whole call; returns before the lock when `on` is off and the latch is off already. GPU thread
+   * only.
+   */
+  void SubmitSnapshotFrameBoundary(u32 swap_ordinal, bool on);
+
+  /**
+   * Submit snapshot at a cache clear (after ClearCache, GPU thread): invalidates every page of a
+   * learned range (a superset of the pages kept this frame) that is not GPU-written, then calls
+   * State::Reset.
+   */
+  void ResetSubmitSnapshot();
 
   /**
    * Uploads in one batch the invalid pages that draws requested two frames ago, reducing per-draw
@@ -183,6 +203,16 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    */
   virtual bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) = 0;
 
+  /**
+   * Submit snapshot: dest holds guest bytes [start_bytes, start_bytes + size_bytes) just copied
+   * from guest memory (`live`, the memcpy's source) into an upload buffer; overwrites the bytes of
+   * learned ranges with the current frame's VdSwap copy (a no-op unless the frame is latched on
+   * and has a copy). dest is only written (an upload mapping is write-combined or uncached); the
+   * copy is compared with live. Call in UploadRanges right after each memcpy, without the watch
+   * lock held. GPU thread only.
+   */
+  void SpliceSubmitSnapshot(u32 start_bytes, u32 size_bytes, u8* dest, const u8* live);
+
  private:
   IPhysicalMemory& physical_memory_;
   IPhysicalWriteWatch& write_watch_;
@@ -201,7 +231,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    * @return Whether the upload succeeded.
    */
   bool UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
-                          size_t request_count);
+                          size_t request_count, u32* uploaded_pages = nullptr);
   u32 host_gpu_memory_sparse_granularity_log2_ = UINT32_MAX;
   std::vector<u64> host_gpu_memory_sparse_allocated_;
   u32 host_gpu_memory_sparse_allocations_ = 0;
@@ -217,6 +247,20 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   void NoteRequested(u32 start, u32 length);
   std::array<std::vector<u64>, 3> upload_history_;
   bool upload_prefetch_recording_ = false;
+
+  /** Submit snapshot (GPU thread): frames latched on since start, and prefetch minus learned. */
+  u64 submit_snapshot_frames_on_ = 0;
+  std::vector<std::pair<u32, u32>> submit_snapshot_scratch_;
+  /** Call with the write-watch lock held: any page of [start, start + length) is GPU-written. */
+  bool AnyPageGpuWrittenLocked(u32 start, u32 length) const;
+  /**
+   * Call with the write-watch lock held: invalidates (as a CPU write, exact) only the pages of
+   * [start, start + length) whose GPU-written bit is clear; GPU-written pages keep their data and
+   * are counted via State::NoteKeptGpuWritten.
+   */
+  void InvalidateSubmitSnapshotPagesLocked(u32 start, u32 length);
+  static void SubmitSnapshotInvalidateThunk(void* context, u32 start_bytes, u32 length_bytes);
+  static bool SubmitSnapshotGpuWrittenThunk(void* context, u32 address, u32 size);
 
   std::atomic<u64> upload_calls_{0};
   std::atomic<u64> upload_bytes_{0};

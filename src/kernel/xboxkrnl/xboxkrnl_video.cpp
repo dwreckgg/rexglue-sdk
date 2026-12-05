@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <string>
 
 #include <rex/kernel/types/memory.h>
@@ -39,6 +40,26 @@ namespace {
 /** Display gamma type, 0 linear, 1 sRGB (CRT), 2 BT.709 (HDTV) or 3 power. */
 constexpr u32 kDisplayGammaType = 2;
 constexpr f64 kDisplayGammaPower = 2.22222233;
+
+// Submit snapshot: the guest copy's ReadFn (ctx = the kernel's GuestAddressSpace). A range is
+// readable when its physical heap range access is not kNoAccess; takes the heap mutex only, never
+// the GPU's write-watch lock (called under swap_mutex()).
+bool ReadSnapshotRange(void* ctx, rex::u32 address, rex::u32 size, rex::u8* dest) {
+  auto* memory = static_cast<rex::kernel::GuestAddressSpace*>(ctx);
+  if (!size) {
+    return true;
+  }
+  if (!memory || rex::u64(address) + size > 0x20000000ull) {
+    return false;
+  }
+  rex::kernel::VirtualHeap* heap = memory->GetPhysicalHeap();
+  if (!heap || heap->QueryRangeAccess(address, address + (size - 1)) ==
+                   rex::memory::PageAccess::kNoAccess) {
+    return false;
+  }
+  std::memcpy(dest, memory->TranslatePhysical(address), size);
+  return true;
+}
 
 }  // namespace
 
@@ -422,12 +443,28 @@ void VdSwap_entry(MappedVoid buffer_ptr, MappedVoid fetch_ptr, [[maybe_unused]] 
   dwords[offset++] = gpu_fetch.dword_4;
   dwords[offset++] = gpu_fetch.dword_5;
 
-  dwords[offset++] = xenos::BuildPacketType3(xenos::PM4_XE_SWAP, 4);
-  dwords[offset++] = rex::xenos::kSwapSignature;
-  dwords[offset++] = frontbuffer_physical_address;
-
-  dwords[offset++] = *width;
-  dwords[offset++] = *height;
+  struct SwapPacketCtx {
+    be_u32* dwords;
+    u32* offset;
+    u32 frontbuffer_physical_address;
+    u32 width;
+    u32 height;
+  };
+  SwapPacketCtx packet_ctx{dwords, &offset, frontbuffer_physical_address, *width, *height};
+  auto write_packet = [](void* ctx, u32 swap_ordinal) {
+    auto* p = static_cast<SwapPacketCtx*>(ctx);
+    u32& off = *p->offset;
+    p->dwords[off++] = xenos::BuildPacketType3(xenos::PM4_XE_SWAP, swap_ordinal ? 5 : 4);
+    p->dwords[off++] = rex::xenos::kSwapSignature;
+    p->dwords[off++] = p->frontbuffer_physical_address;
+    p->dwords[off++] = p->width;
+    p->dwords[off++] = p->height;
+    if (swap_ordinal) {
+      p->dwords[off++] = swap_ordinal;  // read by CommandProcessor::ExecutePacketType3_XE_SWAP
+    }
+  };
+  kernel::GetCurrentState().OnGuestSwap(
+      ReadSnapshotRange, kernel::GetCurrentState().GetAddressSpace(), write_packet, &packet_ctx);
 
   for (u32 i = offset; i < 64; i++) {
     dwords[i] = xenos::BuildPacketType2();

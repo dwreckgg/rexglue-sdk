@@ -402,6 +402,15 @@ void TitleState::EnableGPUReadPointerWriteBack(u32 address, u32 block_size_log2)
   }
 }
 
+void TitleState::OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx,
+                             GuestSwapWritePacketFn write_packet, void* write_ctx) {
+  if (graphics_) {
+    graphics_->OnGuestSwap(read_fn, read_ctx, write_packet, write_ctx);
+  } else if (write_packet) {
+    write_packet(write_ctx, 0);
+  }
+}
+
 void TitleState::DetachSystems() {
   if (graphics_attached_) {
     rex::ppc::DetachMMIO(rex::ppc::MMIOBlock::kGPU, this);

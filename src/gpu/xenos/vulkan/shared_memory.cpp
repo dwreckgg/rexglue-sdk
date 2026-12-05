@@ -293,6 +293,11 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
         break;
       }
       std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+      // Submit snapshot: learned ranges from the frame's VdSwap copy instead of live memory
+      // (compared with upload_source: the mapping is non-cached memory, never read back).
+      SpliceSubmitSnapshot(upload_range_start << GetPageSizeLog2(),
+                           static_cast<u32>(upload_buffer_size), upload_buffer_mapping,
+                           upload_source);
       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
         REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
         command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,

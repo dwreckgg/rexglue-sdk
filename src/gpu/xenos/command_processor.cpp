@@ -1088,8 +1088,10 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   u32 frontbuffer_width = reader->ReadAndSwap<u32>();
   u32 frontbuffer_height = reader->ReadAndSwap<u32>();
   u32 lag_swap_index = 0;
+  submit_snapshot_swap_ordinal_ = 0;
   if (count >= 5) {
     lag_swap_index = reader->ReadAndSwap<u32>();
+    submit_snapshot_swap_ordinal_ = lag_swap_index;
     reader->AdvanceRead((count - 5) * sizeof(u32));
   } else {
     reader->AdvanceRead((count - 4) * sizeof(u32));
@@ -1124,6 +1126,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
       graphics_system_->NotifySwap();
     }
   }
+  // Submit snapshot (D2): the frame boundary, at the packet's real execution (never at early
+  // peek), before the next frame's first draw and the prefetch.
+  OnSubmitSnapshotFrameBoundary(submit_snapshot_swap_ordinal_);
   PrefetchFrameUploads();
 
   ++counter_;

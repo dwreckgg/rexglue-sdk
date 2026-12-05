@@ -323,6 +323,11 @@ bool D3D12SharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upl
         return false;
       }
       std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+      // Submit snapshot: learned ranges from the frame's VdSwap copy instead of live memory
+      // (compared with upload_source: the mapping is write-combined, never read back).
+      SpliceSubmitSnapshot(upload_range_start << GetPageSizeLog2(),
+                           static_cast<u32>(upload_buffer_size), upload_buffer_mapping,
+                           upload_source);
       command_list.D3DCopyBufferRegion(buffer_, upload_range_start << GetPageSizeLog2(),
                                        upload_buffer, static_cast<UINT64>(upload_buffer_offset),
                                        static_cast<UINT64>(upload_buffer_size));

@@ -26,6 +26,7 @@
 #include "gpu/xenos/physical_memory.h"
 #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
 #include "gpu/xenos/d3d12/shader.h"
+#include <rex/gpu/submit_snapshot.h>
 #include <rex/title.h>
 #include <rex/xenos/register.h>
 #include "gpu/xenos/draw_state.h"
@@ -1534,6 +1535,10 @@ bool D3D12CommandProcessor::SetupContext() {
 void D3D12CommandProcessor::ShutdownContext() {
   window_title_state_.store(0, std::memory_order_release);
   AwaitAllQueueOperationsCompletion();
+  // Submit snapshot: teardown stats line on the GPU thread, then reset learned state (shared
+  // memory is destroyed below, so no pages need invalidating).
+  REXGPU_INFO("{}", submit_snapshot::Global().StatsLine());
+  submit_snapshot::Global().Reset();
   unlocked::AtExit(*this);  // unlocked: the dev unit's drain and files, then the exit line, always
   GpuTimingShutdown();
   InvalidateAllVertexBufferResidency();
@@ -2158,6 +2163,21 @@ void D3D12CommandProcessor::PrefetchFrameUploads() {
   }
 }
 
+void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal) {
+  if (!shared_memory_) {
+    return;
+  }
+  submit_snapshot::State& snapshot = submit_snapshot::Global();
+  const bool was_on = snapshot.gpu_on();
+  shared_memory_->SubmitSnapshotFrameBoundary(swap_ordinal,
+                                              GetXenosSettings().gpu_submit_snapshot.Get());
+  if (snapshot.gpu_on() || was_on) {
+    // Spec section 3 (vertex-slot cache) & review M3: force each slot's first draw of the frame
+    // through RequestRange, including on the boundary that latches off.
+    InvalidateAllVertexBufferResidency();
+  }
+}
+
 void D3D12CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
   if (unlocked::HasPendingPresents()) {  // unlocked: Task 7 multi-slot high-res pacing
     unlocked::WaitForRegisterWake(*this, register_wait_wake_event_->GetNativeHandle(), timeout);
@@ -2412,11 +2432,20 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
                       vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
           return false;
       }
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+      // Submit snapshot: uploaded page count only when latched on (review M1).
+      submit_snapshot::State& snapshot = submit_snapshot::Global();
+      u32 uploaded_pages = 0;
+      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2,
+                                        snapshot.gpu_on() ? &uploaded_pages : nullptr)) {
         REXGPU_FAIL(false,
                     "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
                     "shared memory",
                     vfetch_constant.address << 2, vfetch_constant.size << 2);
+      }
+      // Submit snapshot: learn the ranges a later pass (bin select) of the frame re-uploads.
+      if (snapshot.gpu_on()) {
+        snapshot.GpuNoteRequest(vfetch_constant.address << 2, vfetch_constant.size << 2,
+                                bin_select_, uploaded_pages);
       }
       vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
     }
@@ -3367,6 +3396,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       render_target_cache_->ClearCache();
 
       shared_memory_->ClearCache();
+      // Submit snapshot: after the pages are cleared (B1); invalidate learned pages, then Reset.
+      shared_memory_->ResetSubmitSnapshot();
     }
   }
 

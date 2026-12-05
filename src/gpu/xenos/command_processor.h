@@ -338,6 +338,12 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   virtual void OnPrimaryBufferEnd() {}
   /** Runs SharedMemory::PrefetchFrameUploads in an open submission when enabled. */
   virtual void PrefetchFrameUploads() {}
+  /**
+   * Submit snapshot (include/rex/gpu/submit_snapshot.h): the GPU thread's frame boundary, once per
+   * executed swap packet, after its IssueSwap block and before PrefetchFrameUploads (never at
+   * PresentBeforeVblankWait's peek). swap_ordinal is the packet's VdSwap ordinal (0 if none).
+   */
+  virtual void OnSubmitSnapshotFrameBoundary([[maybe_unused]] u32 swap_ordinal) {}
   void ExecuteIndirectBuffer(u32 ptr, u32 length);
   bool ExecutePacket(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, u32 packet);
@@ -481,6 +487,9 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   u64 bin_select_ = 0xFFFFFFFFull;
   u64 bin_mask_ = 0xFFFFFFFFull;
+
+  /** Submit snapshot: VdSwap ordinal of the last executed swap packet (5th data dword; 0 if 4). */
+  u32 submit_snapshot_swap_ordinal_ = 0;
 
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;

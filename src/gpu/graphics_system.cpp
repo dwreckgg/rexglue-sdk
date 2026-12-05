@@ -221,6 +221,15 @@ void GraphicsSystem::WriteRegister(u32 index, u32 value) {
   }
 }
 
+void GraphicsSystem::OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx,
+                                 GuestSwapWritePacketFn write_packet, void* write_ctx) {
+  if (state_->xenos != nullptr) {
+    state_->xenos->OnGuestSwap(read_fn, read_ctx, write_packet, write_ctx);
+  } else if (write_packet) {
+    write_packet(write_ctx, 0);
+  }
+}
+
 u64 GraphicsSystem::SwapCount() const {
   return state_->xenos != nullptr ? state_->xenos->GetSwapCount() : 0;
 }
