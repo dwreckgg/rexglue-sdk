@@ -24,6 +24,7 @@
 #include <rex/math.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/kernel/savestate_glue.h>
 #include <rex/types.h>
 #include <rex/kernel/object/module_object.h>
 #include <rex/kernel/object/kernel_thread.h>
@@ -126,6 +127,7 @@ X_HANDLE CreateXboxkrnlModule(TitleRuntime& runtime) {
   u32 p_ke_time_stamp_bundle = mem->SystemHeapAlloc(sizeof(X_KE_TIMESTAMP_BUNDLE));
   auto* timestamp_bundle = mem->TranslateVirtual<X_KE_TIMESTAMP_BUNDLE*>(p_ke_time_stamp_bundle);
   module.SetVariable(0x00AD, p_ke_time_stamp_bundle);
+  rex::savestate::NoteFreeRunning(p_ke_time_stamp_bundle + 16, 4, "KeTimeStampBundle uptime");
   timestamp_bundle->interrupt_time = 0;
   timestamp_bundle->system_time = 0;
   timestamp_bundle->tick_count = Clock::GetGuestUptimeMillis();

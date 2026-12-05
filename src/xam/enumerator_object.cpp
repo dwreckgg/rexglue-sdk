@@ -42,6 +42,7 @@ u32 StaticItemList::Write(u8* buffer_data, u32* written_count) {
 
   size_t size = count * item_size_;
   size_t offset = current_item_ * item_size_;
+  rex::savestate::BeforeHostWrite(buffer_data, size);
   std::memcpy(buffer_data, buffer_.data() + offset, size);
 
   current_item_ += count;
@@ -64,6 +65,7 @@ kernel::X_STATUS CreateEnumerator(kernel::X_HANDLE* out_handle, const Enumerator
   }
   auto* native_object = CurrentTitle().membase.TranslateVirtual<u8*>(block.address);
   auto* guest_object = reinterpret_cast<X_KENUMERATOR*>(native_object);
+  rex::savestate::BeforeHostWrite(guest_object, sizeof(X_KENUMERATOR));
   guest_object->app_id = init.app_id;
   guest_object->open_message = init.open_message;
   guest_object->close_message = init.close_message;

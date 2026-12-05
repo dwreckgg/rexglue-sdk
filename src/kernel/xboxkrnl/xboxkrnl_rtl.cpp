@@ -90,6 +90,7 @@ u32 RtlCompareMemoryUlong_entry(MappedVoid source, u32 length, u32 pattern) {
 
 void RtlFillMemoryUlong_entry(MappedVoid destination, u32 length, u32 pattern) {
   // length must be a multiple of 4.
+  rex::savestate::BeforeHostWrite(destination, static_cast<size_t>(length >> 2) * 4);
   std::fill_n(destination.As<be_u32*>(), length >> 2, pattern);
 }
 
@@ -196,8 +197,10 @@ void RtlCopyString_entry(GuestPtrT<X_ANSI_STRING> destination, GuestPtrT<X_ANSI_
     auto dst_buf =
         kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(destination->pointer);
     auto src_buf = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(source->pointer);
+    rex::savestate::BeforeHostWrite(dst_buf, length);
     std::memcpy(dst_buf, src_buf, length);
   }
+  rex::savestate::BeforeHostWrite(&destination->length, sizeof(destination->length));
   destination->length = length;
 }
 
@@ -213,8 +216,10 @@ void RtlCopyUnicodeString_entry(GuestPtrT<X_UNICODE_STRING> destination,
     auto dst_buf =
         kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(destination->pointer);
     auto src_buf = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(source->pointer);
+    rex::savestate::BeforeHostWrite(dst_buf, length);
     std::memcpy(dst_buf, src_buf, length);
   }
+  rex::savestate::BeforeHostWrite(&destination->length, sizeof(destination->length));
   destination->length = length;
 }
 
@@ -244,6 +249,7 @@ u32 RtlUnicodeStringToAnsiString_entry(GuestPtrT<X_ANSI_STRING> destination_ptr,
   const u32 copy_len = std::min(count, capacity - 1);
   const auto* source = memory->TranslateVirtual<const be_u16*>(source_ptr->pointer);
   u8* buffer = memory->TranslateVirtual(buffer_ptr);
+  rex::savestate::BeforeHostWrite(buffer, static_cast<size_t>(copy_len) + 1);
   std::transform(source, source + copy_len, buffer, [](u16 unit) {
     return unit <= kLastLatin1 ? static_cast<u8>(unit) : kUnmappableChar;
   });
@@ -438,6 +444,7 @@ void AcquireContended(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
 }  // namespace
 
 void RtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs) {
+  rex::savestate::BeforeHostWrite(cs, sizeof(X_RTL_CRITICAL_SECTION));
   cs->header.type = 1;
   cs->header.absolute = 0;
   cs->header.signal_state = 0;
@@ -460,6 +467,7 @@ X_STATUS RtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs, u3
     spin_count_div_256 = 255;
   }
 
+  rex::savestate::BeforeHostWrite(cs, sizeof(X_RTL_CRITICAL_SECTION));
   cs->header.type = 1;
   cs->header.absolute = spin_count_div_256;
   cs->header.signal_state = 0;

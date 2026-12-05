@@ -29,6 +29,7 @@
 #include <rex/ppc/seh.h>
 #include <rex/platform/thread.h>
 #include <rex/platform/timer.h>
+#include <rex/savestate.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/function_dispatcher.h>
@@ -176,7 +177,10 @@ void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<Completi
     }
     REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped,
                  kDeferredOverlappedDelayMillis);
-    rex::platform::SleepFor(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
+    {
+      rex::savestate::WaitScope ss_wait(true);
+      rex::platform::SleepFor(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
+    }
     REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped);
     const CompletionOptions options = work();
     REXSYS_DEBUG("Deferred overlapped {:08X}: completing with result {:08X}", overlapped,
@@ -193,12 +197,14 @@ void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<Completi
 Dispatcher::DPCImpersonationScope Dispatcher::BeginDPCImpersonation(X_KPCR& pcr) {
   DPCImpersonationScope scope;
   scope.previous_irql = pcr.current_irql;
+  rex::savestate::BeforeHostWrite(&pcr, sizeof(X_KPCR));
   pcr.current_irql = kIRQLDispatch;
   pcr.prcb_data.dpc_active = 1;
   return scope;
 }
 
 void Dispatcher::EndDPCImpersonation(X_KPCR& pcr, const DPCImpersonationScope& scope) {
+  rex::savestate::BeforeHostWrite(&pcr, sizeof(X_KPCR));
   pcr.prcb_data.dpc_active = 0;
   pcr.current_irql = scope.previous_irql;
 }
@@ -343,10 +349,14 @@ void Dispatcher::Start() {
   }
   dispatch_thread_running_ = true;
   auto thread = std::make_unique<KernelThread>(runtime_, 128 * 1024, 0, [this]() {
+    rex::savestate::BindHostThreadKind(3, rex::savestate::kNameKernelDispatch);
     std::unique_lock lock(dispatch_mutex_);
     for (;;) {
-      dispatch_cond_.wait(lock,
-                          [this] { return !dispatch_queue_.empty() || !dispatch_thread_running_; });
+      {
+        rex::savestate::WaitScope ss_wait(true);
+        dispatch_cond_.wait(
+            lock, [this] { return !dispatch_queue_.empty() || !dispatch_thread_running_; });
+      }
       if (!dispatch_thread_running_) {
         break;
       }

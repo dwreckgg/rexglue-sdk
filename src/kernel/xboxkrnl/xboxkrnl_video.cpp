@@ -189,6 +189,7 @@ void VdGetCurrentDisplayInformation_entry(GuestPtrT<X_DISPLAY_INFO> display_info
 }
 
 void VdQueryVideoMode(X_VIDEO_MODE* video_mode) {
+  ::rex::savestate::BeforeHostWrite(video_mode, sizeof(X_VIDEO_MODE));
   FillXVideoMode(kernel::GetCurrentState().GetVideoMode(), *video_mode);
 }
 

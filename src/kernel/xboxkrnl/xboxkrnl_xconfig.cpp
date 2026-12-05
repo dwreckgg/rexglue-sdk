@@ -111,6 +111,7 @@ X_STATUS ExGetXConfigSetting(u16 category, u16 setting, void* buffer, u16 buffer
     if (buffer_size < setting_size) {
       return X_STATUS_BUFFER_TOO_SMALL;
     }
+    rex::savestate::BeforeHostWrite(buffer, setting_size);
     std::memcpy(buffer, value, setting_size);
   } else {
     if (buffer_size) {

@@ -22,6 +22,7 @@
 #include <rex/kernel/title_paths.h>
 #include <rex/kernel/runtime_settings.h>
 #include <rex/kernel/kernel_settings.h>
+#include <rex/kernel/savestate_glue.h>
 #include <rex/kernel/title_exit.h>
 #include <rex/setting.h>
 #include <rex/kernel/guest_allocator.h>
@@ -726,6 +727,9 @@ Result<void> TitleState::Launch() {
 }
 
 void TitleState::Unload() {
+  if (rex::savestate::Enabled()) {
+    rex::savestate::Disable();
+  }
   if (!setup_complete_ && !memory_) {
     return;
   }

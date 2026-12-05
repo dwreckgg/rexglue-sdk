@@ -97,7 +97,9 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
     return std::unexpected(OutOfRange());
   }
   kernel::GuestAddressSpace& memory = *StateOf(runtime_).GetAddressSpace();
-  std::memcpy(memory.TranslatePhysical<u8*>(address), data.data(), data.size());
+  u8* const destination = memory.TranslatePhysical<u8*>(address);
+  rex::savestate::BeforeHostWrite(destination, data.size());
+  std::memcpy(destination, data.data(), data.size());
   if (!data.empty()) {
     const u32 length = static_cast<u32>(data.size());
     for (const u32 view_base : kPhysicalViewBases) {

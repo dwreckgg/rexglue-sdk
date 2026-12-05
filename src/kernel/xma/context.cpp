@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 
+#include <rex/savestate.h>
 #include "kernel/xma/context.h"
 #include "kernel/xma/decoder.h"
 #include "kernel/xma/packet.h"
@@ -150,6 +151,7 @@ bool XMAContext::WaitIdle(bool poll) {
   if (poll) {
     return std::unique_lock(lock_, std::try_to_lock).owns_lock();
   }
+  rex::savestate::WaitScope ss_wait(true);
   std::scoped_lock lock(lock_);
   return true;
 }
@@ -198,6 +200,7 @@ void XMAContext::Release() {
   SetAllocated(false);
   ResetDecoderState();
   auto context_ptr = GetAddressSpace()->TranslateVirtual(GetGuestPtr());
+  rex::savestate::BeforeHostWrite(context_ptr, sizeof(XMA_CONTEXT_DATA));
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 }
 
@@ -413,6 +416,7 @@ u8 XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* da
   REX_ASSERT(raw_frame_read_offset >= 0);
 
   if (subframes_to_write > 0) {
+    rex::savestate::BeforeHostWrite(output_rb->GetBuffer(), output_rb->GetCapacity());
     output_rb->Write(
         raw_frame_.data() + static_cast<i64>(kOutputBytesPerBlock) * raw_frame_read_offset,
         static_cast<size_t>(subframes_to_write) * kOutputBytesPerBlock);

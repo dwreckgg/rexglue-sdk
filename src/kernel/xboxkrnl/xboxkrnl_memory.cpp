@@ -22,6 +22,8 @@
 #include <rex/ppc/hook.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/kernel/heap.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/savestate.h>
 #include <rex/types.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/object/kernel_thread.h>
@@ -33,6 +35,16 @@
 #include "kernel/kernel.h"
 
 namespace rex::kernel::xboxkrnl {
+
+namespace {
+void NoteMemoryGrant(uint8_t op, uint32_t base, uint32_t size, uint32_t flags,
+                     const rex::savestate::MemEventScope& scope) {
+  KernelThread* const thread =
+      KernelThread::IsInThread() ? KernelThread::GetCallingThread() : nullptr;
+  rex::savestate::NoteMemory(op, base, size, flags, thread ? thread->GetThreadID() : 0,
+                             scope.Stamp());
+}
+}  // namespace
 using namespace rex::kernel;
 
 namespace {
@@ -189,6 +201,7 @@ u32 NtAllocateVirtualMemory_entry(MappedU32 base_addr_ptr, MappedU32 region_size
   kernel::HeapAllocation prev_alloc_info = {};
   bool was_committed = false;
 
+  rex::savestate::MemEventScope ss_scope;
   if (adjusted_base != 0) {
     heap = kernel::GetCurrentState().GetAddressSpace()->LookupHeap(adjusted_base);
     REX_KERNEL_REQUIRE_NONNULL(heap);
@@ -231,6 +244,9 @@ u32 NtAllocateVirtualMemory_entry(MappedU32 base_addr_ptr, MappedU32 region_size
       "NtAllocateVirtualMemory -> "
       "0x0 addr={:#x} size={:#x}",
       address, adjusted_size);
+  if (rex::savestate::g_on) {
+    NoteMemoryGrant(1, address, adjusted_size, alloc_type, ss_scope);
+  }
   return X_STATUS_SUCCESS;
 }
 
@@ -297,6 +313,7 @@ u32 NtFreeVirtualMemory_entry(MappedU32 base_addr_ptr, MappedU32 region_size_ptr
     return X_STATUS_INVALID_PARAMETER;
   }
   bool result = false;
+  rex::savestate::MemEventScope ss_scope;
   if (free_type == kXMemDecommit) {
     const u32 page_size = heap->GetPageSize();
     if (region_size_value == 0) {
@@ -326,6 +343,12 @@ u32 NtFreeVirtualMemory_entry(MappedU32 base_addr_ptr, MappedU32 region_size_ptr
   REXKRNL_TRACE(
       "NtFreeVirtualMemory -> "
       "0x0");
+  if (rex::savestate::g_on) {
+    const rex::savestate::PageSpan acted = rex::savestate::HeapPagesActedOn(
+        base_addr_value, region_size_value, heap->GetHeapBase(), heap->GetPageSize(),
+        heap->GetHeapSize() / heap->GetPageSize());
+    NoteMemoryGrant(2, acted.base, acted.size, free_type, ss_scope);
+  }
   return X_STATUS_SUCCESS;
 }
 
@@ -372,6 +395,8 @@ u32 NtQueryVirtualMemory_entry(u32 base_address,
   } else {
     x_state = kXMemFree;
   }
+  rex::savestate::BeforeHostWrite(memory_basic_information_ptr.GetHostPtr(),
+                                  sizeof(*memory_basic_information_ptr.GetHostPtr()));
   memory_basic_information_ptr->state = x_state;
   // Only committed pages have a protection.
   memory_basic_information_ptr->protect =
@@ -413,6 +438,7 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
     page_size = kernel::kPageSize16MiB;
   }
 
+  rex::savestate::MemEventScope ss_scope;
   const u32 base_address = kernel::GetCurrentState().GetAddressSpace()->AllocPhysical(
       region_size, page_size, FromXdkProtectFlags(protect_bits), min_addr_range, max_addr_range,
       alignment);
@@ -423,6 +449,10 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
       "MmAllocatePhysicalMemoryEx -> "
       "addr={:#x}",
       base_address);
+  if (rex::savestate::g_on) {
+    NoteMemoryGrant(3, base_address, rex::RoundUpNonZero(region_size, page_size), protect_bits,
+                    ss_scope);
+  }
 
   return base_address;
 }
@@ -441,7 +471,19 @@ void MmFreePhysicalMemory_entry(u32 type, u32 base_address) {
 
   auto heap = kernel::GetCurrentState().GetAddressSpace()->LookupHeap(base_address);
   if (heap) {
-    heap->Release(base_address);
+    if (!rex::savestate::g_on) {
+      heap->Release(base_address);
+      return;
+    }
+    u32 granted_size = 0;
+    heap->QuerySize(base_address, &granted_size);
+    rex::savestate::MemEventScope ss_scope;
+    if (heap->Release(base_address)) {
+      const rex::savestate::PageSpan acted = rex::savestate::HeapPagesActedOn(
+          base_address, granted_size, heap->GetHeapBase(), heap->GetPageSize(),
+          heap->GetHeapSize() / heap->GetPageSize());
+      NoteMemoryGrant(4, acted.base, acted.size, type, ss_scope);
+    }
   }
 }
 

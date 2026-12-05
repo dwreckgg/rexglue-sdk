@@ -706,6 +706,8 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
 
   u8* GetPhysicalMembase() const { return physical_membase_; }
 
+  rex::memory::FileMappingHandle GetMapping() const { return mapping_; }
+
   /** Translates a guest physical address to a host pointer. The contents are big endian. */
   template <typename T = u8*>
   T TranslatePhysical(u32 guest_address) const {

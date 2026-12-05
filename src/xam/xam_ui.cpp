@@ -309,6 +309,7 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, MappedWString default_tex
   if (GetXAMSettings().headless->Get() || !HasWindow()) {
     auto run = [default_text, buffer, buffer_length, buffer_size]() -> kernel::X_RESULT {
       if (!default_text) {
+        rex::savestate::BeforeHostWrite(buffer, buffer_size);
         std::memset(buffer, 0, buffer_size);
       } else {
         rex::string::CopyTruncating(buffer, default_text.GetValue(), buffer_length);

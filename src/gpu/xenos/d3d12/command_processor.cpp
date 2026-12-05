@@ -27,6 +27,7 @@
 #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
 #include "gpu/xenos/d3d12/shader.h"
 #include <rex/gpu/submit_snapshot.h>
+#include <rex/savestate.h>
 #include <rex/title.h>
 #include <rex/xenos/register.h>
 #include "gpu/xenos/draw_state.h"
@@ -182,6 +183,8 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
         sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
     bool is_end_via_z_fail =
         sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+    rex::savestate::DetectorNote(sample_counts, sizeof(xenos::DepthSampleCounts),
+                                 rex::savestate::DetectorSite::kD3d12SampleCountsZpd);
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
@@ -2743,6 +2746,8 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
     if (u8* memexport_destination =
             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
                                 memexport_range.size_bytes)) {
+      rex::savestate::DetectorNote(memexport_destination, memexport_range.size_bytes,
+                                   rex::savestate::DetectorSite::kD3d12Memexport);
       std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
       NoteEmulatorWrite(memexport_destination, memexport_range.size_bytes);
     }
@@ -2845,6 +2850,8 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
     if (u8* memexport_destination =
             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
                                 memexport_range.size_bytes)) {
+      rex::savestate::DetectorNote(memexport_destination, memexport_range.size_bytes,
+                                   rex::savestate::DetectorSite::kD3d12Memexport);
       std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
       NoteEmulatorWrite(memexport_destination, memexport_range.size_bytes);
     }
@@ -3084,7 +3091,9 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
       rb.mapped_data[read_index]) {
     u8* destination = GetPhysicalForWrite(physical_memory_, written_address, written_length);
     if (destination) {
-      std::memcpy(destination, static_cast<u8*>(rb.mapped_data[read_index]), written_length);
+      rex::savestate::LoggedHostWrite(destination, static_cast<const u8*>(rb.mapped_data[read_index]),
+                                      written_length,
+                                      rex::savestate::DetectorSite::kD3d12ResolveReadback);
       NoteEmulatorWrite(destination, written_length);
     }
   }
@@ -3106,7 +3115,10 @@ void D3D12CommandProcessor::CheckSubmissionFence(u64 await_submission) {
                     SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
                         fence_value, fence_completion_event_)))) {
         REX_PERF_INC("command_buffer_stalls");
-        WaitForSingleObject(fence_completion_event_, INFINITE);
+        {
+          rex::savestate::WaitScope ss_wait(true);
+          WaitForSingleObject(fence_completion_event_, INFINITE);
+        }
         queue_operations_done_since_submission_signal_ = false;
       } else {
         REXGPU_ERROR(
@@ -3124,7 +3136,10 @@ void D3D12CommandProcessor::CheckSubmissionFence(u64 await_submission) {
     if (SUCCEEDED(
             submission_fence_->SetEventOnCompletion(await_submission, fence_completion_event_))) {
       REX_PERF_INC("command_buffer_stalls");
-      WaitForSingleObject(fence_completion_event_, INFINITE);
+      {
+        rex::savestate::WaitScope ss_wait(true);
+        WaitForSingleObject(fence_completion_event_, INFINITE);
+      }
       submission_completed_ = submission_fence_->GetCompletedValue();
     }
   }
@@ -4945,6 +4960,8 @@ void D3D12CommandProcessor::WriteGuestOcclusionResult(xenos::DepthSampleCounts* 
     return;
   }
   u32 clamped = samples > static_cast<u64>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(samples);
+  rex::savestate::DetectorNote(sample_counts, sizeof(xenos::DepthSampleCounts),
+                               rex::savestate::DetectorSite::kD3d12OcclusionResult);
   WriteSampleCounts(*sample_counts, clamped);
   NoteEmulatorWrite(sample_counts, sizeof(*sample_counts));
   NoteGuestWrite();

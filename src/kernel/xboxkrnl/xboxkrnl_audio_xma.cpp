@@ -128,6 +128,7 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
   // input_buffer_read_offset values (e.g. interleaved multi-stream / 5.1 XMA) are preserved.
   StoreXMAContextIndexedRegister(kernel::GetCurrent(), 0x1A80, context_ptr.GetGuestAddress());
 
+  rex::savestate::BeforeHostWrite(context_ptr, sizeof(XMA_CONTEXT_DATA));
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 
   XMA_CONTEXT_DATA context(context_ptr);

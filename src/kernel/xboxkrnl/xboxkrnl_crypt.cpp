@@ -49,6 +49,7 @@ void ToHost(const XECRYPT_RC4_STATE& title, EXCRYPT_RC4_STATE& host) {
 }
 
 void ToGuest(const EXCRYPT_RC4_STATE& host, XECRYPT_RC4_STATE& title) {
+  ::rex::savestate::BeforeHostWrite(&title, sizeof(title));
   std::copy(std::begin(host.S), std::end(host.S), title.s);
   title.i = host.i;
   title.j = host.j;
@@ -63,11 +64,13 @@ void XeCryptRc4Key_entry(GuestPtrT<XECRYPT_RC4_STATE> rc4_ctx, MappedVoid key, u
 void XeCryptRc4Ecb_entry(GuestPtrT<XECRYPT_RC4_STATE> rc4_ctx, MappedVoid data, u32 size) {
   EXCRYPT_RC4_STATE state;
   ToHost(*rc4_ctx, state);
+  ::rex::savestate::BeforeHostWrite(data.As<u8*>(), size);
   ExCryptRc4Ecb(&state, data.As<u8*>(), size);
   ToGuest(state, *rc4_ctx);
 }
 
 void XeCryptRc4_entry(MappedVoid key, u32 key_size, MappedVoid data, u32 size) {
+  ::rex::savestate::BeforeHostWrite(data.As<u8*>(), size);
   ExCryptRc4(key.As<const u8*>(), key_size, data.As<u8*>(), size);
 }
 
@@ -117,6 +120,7 @@ template <typename HostState, typename GuestState>
     host.buffer;
   }
 void ToGuest(const HostState& host, GuestState& title) {
+  ::rex::savestate::BeforeHostWrite(&title, sizeof(title));
   title.count = host.count;
   std::copy(std::begin(host.state), std::end(host.state), title.state);
   std::copy_n(host.buffer, host.count % sizeof(host.buffer), title.buffer);
@@ -129,6 +133,7 @@ void ToHost(const XECRYPT_SHA256_STATE& title, EXCRYPT_SHA256_STATE& host) {
 }
 
 void ToGuest(const EXCRYPT_SHA256_STATE& host, XECRYPT_SHA256_STATE& title) {
+  ::rex::savestate::BeforeHostWrite(&title, sizeof(title));
   title.count = host.count / 8;
   std::copy(std::begin(host.hash), std::end(host.hash), title.state);
   std::memcpy(title.buffer, host.wbuf, title.count % sizeof(title.buffer));
@@ -141,6 +146,7 @@ void ToHost(const XECRYPT_SHA512_STATE& title, EXCRYPT_SHA512_STATE& host) {
 }
 
 void ToGuest(const EXCRYPT_SHA512_STATE& host, XECRYPT_SHA512_STATE& title) {
+  ::rex::savestate::BeforeHostWrite(&title, sizeof(title));
   title.count = static_cast<u32>(host.count / 8);
   std::copy(std::begin(host.hash), std::end(host.hash), title.state);
   std::memcpy(title.buffer, host.wbuf, title.count % sizeof(title.buffer));
@@ -173,12 +179,14 @@ void XeCryptShaUpdate_entry(GuestPtrT<XECRYPT_SHA_STATE> sha_state, MappedVoid i
 void XeCryptShaFinal_entry(GuestPtrT<XECRYPT_SHA_STATE> sha_state, MappedVoid out, u32 out_size) {
   EXCRYPT_SHA_STATE state;
   ToHost(*sha_state, state);
+  ::rex::savestate::BeforeHostWrite(out.As<u8*>(), out_size);
   ExCryptShaFinal(&state, out.As<u8*>(), out_size);
   ToGuest(state, *sha_state);
 }
 
 void XeCryptSha_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_2, u32 input_2_size,
                       MappedVoid input_3, u32 input_3_size, MappedVoid output, u32 output_size) {
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), output_size);
   ExCryptSha(input_1.As<const u8*>(), input_1_size, input_2.As<const u8*>(), input_2_size,
              input_3.As<const u8*>(), input_3_size, output.As<u8*>(), output_size);
 }
@@ -201,12 +209,14 @@ void XeCryptSha256Final_entry(GuestPtrT<XECRYPT_SHA256_STATE> sha_state, MappedV
                               u32 out_size) {
   EXCRYPT_SHA256_STATE state;
   ToHost(*sha_state, state);
+  ::rex::savestate::BeforeHostWrite(out.As<u8*>(), out_size);
   ExCryptSha256Final(&state, out.As<u8*>(), out_size);
   ToGuest(state, *sha_state);
 }
 
 void XeCryptSha256_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_2, u32 input_2_size,
                          MappedVoid input_3, u32 input_3_size, MappedVoid output, u32 output_size) {
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), output_size);
   ExCryptSha256(input_1.As<const u8*>(), input_1_size, input_2.As<const u8*>(), input_2_size,
                 input_3.As<const u8*>(), input_3_size, output.As<u8*>(), output_size);
 }
@@ -229,12 +239,14 @@ void XeCryptSha384Final_entry(GuestPtrT<XECRYPT_SHA512_STATE> sha_state, MappedV
                               u32 out_size) {
   EXCRYPT_SHA384_STATE state;
   ToHost(*sha_state, state);
+  ::rex::savestate::BeforeHostWrite(out.As<u8*>(), out_size);
   ExCryptSha384Final(&state, out.As<u8*>(), out_size);
   ToGuest(state, *sha_state);
 }
 
 void XeCryptSha384_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_2, u32 input_2_size,
                          MappedVoid input_3, u32 input_3_size, MappedVoid output, u32 output_size) {
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), output_size);
   ExCryptSha384(input_1.As<const u8*>(), input_1_size, input_2.As<const u8*>(), input_2_size,
                 input_3.As<const u8*>(), input_3_size, output.As<u8*>(), output_size);
 }
@@ -257,12 +269,14 @@ void XeCryptSha512Final_entry(GuestPtrT<XECRYPT_SHA512_STATE> sha_state, MappedV
                               u32 out_size) {
   EXCRYPT_SHA512_STATE state;
   ToHost(*sha_state, state);
+  ::rex::savestate::BeforeHostWrite(out.As<u8*>(), out_size);
   ExCryptSha512Final(&state, out.As<u8*>(), out_size);
   ToGuest(state, *sha_state);
 }
 
 void XeCryptSha512_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_2, u32 input_2_size,
                          MappedVoid input_3, u32 input_3_size, MappedVoid output, u32 output_size) {
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), output_size);
   ExCryptSha512(input_1.As<const u8*>(), input_1_size, input_2.As<const u8*>(), input_2_size,
                 input_3.As<const u8*>(), input_3_size, output.As<u8*>(), output_size);
 }
@@ -273,6 +287,7 @@ void XeCryptSha512_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_
  * @param qw_out Receives the swapped quadwords.
  */
 void XeCryptBnQw_SwapDwQwLeBe_entry(GuestPtrT<u64> qw_inp, GuestPtrT<u64> qw_out, u32 size) {
+  ::rex::savestate::BeforeHostWrite(qw_out, static_cast<size_t>(size) * sizeof(u64));
   memory::copy_and_swap<u64>(qw_out, qw_inp, size);
 }
 
@@ -592,7 +607,9 @@ void FinishHmacMd5(EXCRYPT_HMACMD5_STATE& state, u8* output, u32 output_size) {
   const auto inner = FinishMD5(state.Md5State[0]);
   ExCryptMd5Update(&state.Md5State[1], inner.data(), inner.size());
   const auto digest = FinishMD5(state.Md5State[1]);
-  std::copy_n(digest.begin(), std::min<size_t>(output_size, digest.size()), output);
+  const size_t n = std::min<size_t>(output_size, digest.size());
+  ::rex::savestate::BeforeHostWrite(output, n);
+  std::copy_n(digest.begin(), n, output);
 }
 
 void XeCryptMd5Init_entry(GuestPtrT<XECRYPT_MD5_STATE> md5_state) {
@@ -613,7 +630,9 @@ void XeCryptMd5Final_entry(GuestPtrT<XECRYPT_MD5_STATE> md5_state, MappedVoid ou
   EXCRYPT_MD5_STATE state;
   ToHost(*md5_state, state);
   const auto digest = FinishMD5(state);
-  std::copy_n(digest.begin(), std::min<size_t>(out_size, digest.size()), out.As<u8*>());
+  const size_t n = std::min<size_t>(out_size, digest.size());
+  ::rex::savestate::BeforeHostWrite(out.As<u8*>(), n);
+  std::copy_n(digest.begin(), n, out.As<u8*>());
   ToGuest(state, *md5_state);
 }
 
@@ -629,7 +648,9 @@ void XeCryptMd5_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_2, 
     }
   }
   const auto digest = FinishMD5(state);
-  std::copy_n(digest.begin(), std::min<size_t>(output_size, digest.size()), output.As<u8*>());
+  const size_t n = std::min<size_t>(output_size, digest.size());
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), n);
+  std::copy_n(digest.begin(), n, output.As<u8*>());
 }
 
 void XeCryptHmacMd5Init_entry(GuestPtrT<XECRYPT_HMACMD5_STATE> hmac_state, MappedVoid key,
@@ -685,6 +706,7 @@ void XeCryptBnDwLePkcs1Format_entry(MappedVoid hash, u32 format, MappedVoid outp
   if (output_sig_size < kPkcs1MinSize || output_sig_size > kPkcs1MaxSize) {
     return;
   }
+  ::rex::savestate::BeforeHostWrite(output_sig.As<u8*>(), output_sig_size);
   ExCryptBnDwLePkcs1Format(hash.As<const u8*>(), format, output_sig.As<u8*>(), output_sig_size);
 }
 
@@ -696,6 +718,7 @@ void XeCryptBnDwLePkcs1Format_entry(MappedVoid hash, u32 format, MappedVoid outp
  * @param salt The 10 byte salt.
  */
 void XeCryptBnQwBeSigFormat_entry(MappedVoid sig, MappedVoid hash, MappedVoid salt) {
+  ::rex::savestate::BeforeHostWrite(sig.As<EXCRYPT_SIG*>(), sizeof(EXCRYPT_SIG));
   ExCryptBnQwBeSigFormat(sig.As<EXCRYPT_SIG*>(), hash.As<const u8*>(), salt.As<const u8*>());
 }
 
@@ -749,6 +772,7 @@ u32 XeCryptBnQwBeSigVerify_entry(MappedVoid sig, MappedVoid hash, MappedVoid sal
 }
 
 void XeCryptRandom_entry(MappedVoid buf, u32 buf_size) {
+  ::rex::savestate::BeforeHostWrite(buf, buf_size);
   std::memset(buf, 0xFD, buf_size);
 }
 
@@ -796,6 +820,7 @@ void ToHost(const XECRYPT_DES_STATE& title, EXCRYPT_DES_STATE& host) {
 }
 
 void ToGuest(const EXCRYPT_DES_STATE& host, XECRYPT_DES_STATE& title) {
+  ::rex::savestate::BeforeHostWrite(&title, sizeof(title));
   for (u32 round = 0; round < 16; ++round) {
     for (u32 byte = 0; byte < 8; ++byte) {
       u8 value = 0;
@@ -846,6 +871,7 @@ void ToGuest(const EXCRYPT_AES_SCHEDULE& host, AESSchedule& title) {
  * @param title Receives the schedules.
  */
 void FillAESState(const u8* key, XECRYPT_AES_STATE& title) {
+  ::rex::savestate::BeforeHostWrite(&title, sizeof(title));
   u32 encryption[RKLENGTH(128)];
   u32 decryption[RKLENGTH(128)];
   rijndaelSetupEncrypt(encryption, key, 128);
@@ -872,6 +898,7 @@ void FillAESState(const u8* key, XECRYPT_AES_STATE& title) {
 void XeCryptDesParity_entry(MappedVoid inp, u32 inp_size, MappedVoid out_ptr) {
   std::vector<u8> key(inp.As<const u8*>(), inp.As<const u8*>() + inp_size);
   std::ranges::transform(key, key.begin(), [](u8 byte) { return static_cast<u8>(byte & 0xFE); });
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), inp_size);
   ExCryptDesParity(key.data(), inp_size, out_ptr.As<u8*>());
 }
 
@@ -969,6 +996,7 @@ void XeCryptAesEcb_entry(GuestPtrT<XECRYPT_AES_STATE> state_ptr, MappedVoid inp_
                          MappedVoid out_ptr, u32 encrypt) {
   alignas(16) EXCRYPT_AES_STATE state;
   ToHost(*state_ptr, state);
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), 16);
   ExCryptAesEcb(&state, inp_ptr.As<const u8*>(), out_ptr.As<u8*>(), static_cast<u8>(encrypt != 0));
 }
 
@@ -976,6 +1004,8 @@ void XeCryptAesCbc_entry(GuestPtrT<XECRYPT_AES_STATE> state_ptr, MappedVoid inp_
                          MappedVoid out_ptr, MappedVoid feed_ptr, u32 encrypt) {
   alignas(16) EXCRYPT_AES_STATE state;
   ToHost(*state_ptr, state);
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), inp_size);
+  ::rex::savestate::BeforeHostWrite(feed_ptr.As<u8*>(), 16);
   ExCryptAesCbc(&state, inp_ptr.As<const u8*>(), inp_size, out_ptr.As<u8*>(), feed_ptr.As<u8*>(),
                 static_cast<u8>(encrypt != 0));
 }
@@ -1010,6 +1040,7 @@ void XeCryptAesEncryptOne_entry(GuestPtrT<AESSchedule> schedule_ptr, MappedVoid 
                                 MappedVoid out_ptr) {
   alignas(16) EXCRYPT_AES_SCHEDULE schedule;
   ToHost(*schedule_ptr, schedule);
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), 16);
   ExCryptAesEncryptOne(&schedule, inp_ptr.As<const u8*>(), out_ptr.As<u8*>());
 }
 
@@ -1017,6 +1048,7 @@ void XeCryptAesDecryptOne_entry(GuestPtrT<AESSchedule> schedule_ptr, MappedVoid 
                                 MappedVoid out_ptr) {
   alignas(16) EXCRYPT_AES_SCHEDULE schedule;
   ToHost(*schedule_ptr, schedule);
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), 16);
   ExCryptAesDecryptOne(&schedule, inp_ptr.As<const u8*>(), out_ptr.As<u8*>());
 }
 
@@ -1024,6 +1056,8 @@ void XeCryptAesCbcEncrypt_entry(GuestPtrT<AESSchedule> schedule_ptr, MappedVoid 
                                 u32 inp_size, MappedVoid out_ptr, MappedVoid feed_ptr) {
   alignas(16) EXCRYPT_AES_SCHEDULE schedule;
   ToHost(*schedule_ptr, schedule);
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), inp_size);
+  ::rex::savestate::BeforeHostWrite(feed_ptr.As<u8*>(), 16);
   ExCryptAesCbcEncrypt(&schedule, inp_ptr.As<const u8*>(), inp_size, out_ptr.As<u8*>(),
                        feed_ptr.As<u8*>());
 }
@@ -1032,6 +1066,8 @@ void XeCryptAesCbcDecrypt_entry(GuestPtrT<AESSchedule> schedule_ptr, MappedVoid 
                                 u32 inp_size, MappedVoid out_ptr, MappedVoid feed_ptr) {
   alignas(16) EXCRYPT_AES_SCHEDULE schedule;
   ToHost(*schedule_ptr, schedule);
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), inp_size);
+  ::rex::savestate::BeforeHostWrite(feed_ptr.As<u8*>(), 16);
   ExCryptAesCbcDecrypt(&schedule, inp_ptr.As<const u8*>(), inp_size, out_ptr.As<u8*>(),
                        feed_ptr.As<u8*>());
 }
@@ -1058,30 +1094,37 @@ u32 XeCryptEccGetCurveParameters_entry(u32 curve_id, GuestPtrT<be_u32> out_ptr) 
 }
 
 void XeCryptBnDw_Zero_entry(MappedVoid data, u32 dwords) {
+  ::rex::savestate::BeforeHostWrite(data.As<u32*>(), static_cast<size_t>(dwords) * sizeof(u32));
   ExCryptBnDw_Zero(data.As<u32*>(), dwords);
 }
 
 void XeCryptBnDw_Copy_entry(MappedVoid source, MappedVoid dest, u32 dwords) {
+  ::rex::savestate::BeforeHostWrite(dest.As<u32*>(), static_cast<size_t>(dwords) * sizeof(u32));
   ExCryptBnDw_Copy(source.As<const u32*>(), dest.As<u32*>(), dwords);
 }
 
 void XeCryptBnDw_SwapLeBe_entry(MappedVoid source, MappedVoid dest, u32 dwords) {
+  ::rex::savestate::BeforeHostWrite(dest.As<u32*>(), static_cast<size_t>(dwords) * sizeof(u32));
   ExCryptBnDw_SwapLeBe(source.As<const u32*>(), dest.As<u32*>(), dwords);
 }
 
 void XeCryptBnQw_Zero_entry(MappedVoid data, u32 qwords) {
+  ::rex::savestate::BeforeHostWrite(data.As<u64*>(), static_cast<size_t>(qwords) * sizeof(u64));
   ExCryptBnQw_Zero(data.As<u64*>(), qwords);
 }
 
 void XeCryptBnQw_Copy_entry(MappedVoid source, MappedVoid dest, u32 qwords) {
+  ::rex::savestate::BeforeHostWrite(dest.As<u64*>(), static_cast<size_t>(qwords) * sizeof(u64));
   ExCryptBnQw_Copy(source.As<const u64*>(), dest.As<u64*>(), qwords);
 }
 
 void XeCryptBnQw_SwapLeBe_entry(MappedVoid source, MappedVoid dest, u32 qwords) {
+  ::rex::savestate::BeforeHostWrite(dest.As<u64*>(), static_cast<size_t>(qwords) * sizeof(u64));
   ExCryptBnQw_SwapLeBe(source.As<const u64*>(), dest.As<u64*>(), qwords);
 }
 
 void XeCryptBnQw_SwapDwQw_entry(MappedVoid source, MappedVoid dest, u32 qwords) {
+  ::rex::savestate::BeforeHostWrite(dest.As<u64*>(), static_cast<size_t>(qwords) * sizeof(u64));
   ExCryptBnQw_SwapDwQw(source.As<const u64*>(), dest.As<u64*>(), qwords);
 }
 
@@ -1121,12 +1164,14 @@ u64 XeCryptBnQwNeModInv_entry(u64 input) {
 }
 
 void XeCryptParveEcb_entry(MappedVoid key, MappedVoid sbox, MappedVoid input, MappedVoid output) {
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), 8);
   ExCryptParveEcb(key.As<const u8*>(), sbox.As<const u8*>(), input.As<const u8*>(),
                   output.As<u8*>());
 }
 
 void XeCryptParveCbcMac_entry(MappedVoid key, MappedVoid sbox, MappedVoid iv, MappedVoid input,
                               u32 input_size, MappedVoid output) {
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), 8);
   ExCryptParveCbcMac(key.As<const u8*>(), sbox.As<const u8*>(), iv.As<const u8*>(),
                      input.As<const u8*>(), input_size, output.As<u8*>());
 }
@@ -1147,6 +1192,7 @@ void XeCryptChainAndSumMac_entry(MappedU32 cd, MappedU32 ab, MappedU32 input, u3
 
 void XeCryptRotSumSha_entry(MappedVoid input_1, u32 input_1_size, MappedVoid input_2,
                             u32 input_2_size, MappedVoid output, u32 output_size) {
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), output_size);
   ExCryptRotSumSha(input_1.As<const u8*>(), input_1_size, input_2.As<const u8*>(), input_2_size,
                    output.As<u8*>(), output_size);
 }
@@ -1170,6 +1216,7 @@ void XeCryptHmacShaFinal_entry(GuestPtrT<XECRYPT_HMACSHA_STATE> hmac_state, Mapp
                                u32 out_size) {
   EXCRYPT_HMACSHA_STATE state;
   ToHost(*hmac_state, state);
+  ::rex::savestate::BeforeHostWrite(out.As<u8*>(), out_size);
   ExCryptHmacShaFinal(&state, out.As<u8*>(), out_size);
   ToGuest(state, *hmac_state);
 }
@@ -1177,6 +1224,7 @@ void XeCryptHmacShaFinal_entry(GuestPtrT<XECRYPT_HMACSHA_STATE> hmac_state, Mapp
 void XeCryptHmacSha_entry(MappedVoid key, u32 key_size, MappedVoid inp_1, u32 inp_1_size,
                           MappedVoid inp_2, u32 inp_2_size, MappedVoid inp_3, u32 inp_3_size,
                           MappedVoid out, u32 out_size) {
+  ::rex::savestate::BeforeHostWrite(out.As<u8*>(), out_size);
   ExCryptHmacSha(key.As<const u8*>(), key_size, inp_1.As<const u8*>(), inp_1_size,
                  inp_2.As<const u8*>(), inp_2_size, inp_3.As<const u8*>(), inp_3_size,
                  out.As<u8*>(), out_size);
@@ -1244,6 +1292,8 @@ u32 XeKeysAesCbcUsingKey_entry(MappedVoid obscured_key, MappedVoid inp_ptr, u32 
 
   alignas(16) EXCRYPT_AES_STATE aes;
   ExCryptAesKey(&aes, key);
+  ::rex::savestate::BeforeHostWrite(out_ptr.As<u8*>(), inp_size);
+  ::rex::savestate::BeforeHostWrite(feed_ptr.As<u8*>(), 16);
   ExCryptAesCbc(&aes, inp_ptr.As<const u8*>(), inp_size, out_ptr.As<u8*>(), feed_ptr.As<u8*>(),
                 static_cast<u8>(encrypt != 0));
 
@@ -1253,6 +1303,7 @@ u32 XeKeysAesCbcUsingKey_entry(MappedVoid obscured_key, MappedVoid inp_ptr, u32 
 u32 XeKeysObscureKey_entry(MappedVoid input, MappedVoid output) {
   alignas(16) EXCRYPT_AES_STATE aes;
   ExCryptAesKey(&aes, kKeyObfuscationKey);
+  ::rex::savestate::BeforeHostWrite(output.As<u8*>(), 16);
   ExCryptAesEcb(&aes, input.As<const u8*>(), output.As<u8*>(), 1);
 
   return X_STATUS_SUCCESS;
@@ -1300,6 +1351,7 @@ u32 XeKeysConsolePrivateKeySign_entry(MappedVoid hash,
   if (!hash || !output) {
     return 0;
   }
+  ::rex::savestate::BeforeHostWrite(output.GetHostPtr(), sizeof(ConsoleCertificate));
   *output = ConsoleCertificate{};
   constexpr u8 kConsoleId[5] = {0x93, 0x01, 0x64, 0xE6, 0x07};
   constexpr u8 kManufactureDate[8] = {2, 0, 0, 5, 1, 1, 2, 2};

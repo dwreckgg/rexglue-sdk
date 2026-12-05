@@ -94,6 +94,7 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, [[maybe_unused]] u32 flags,
     return static_cast<i32>(kernel::X_E_INVALIDARG);
   }
 
+  rex::savestate::BeforeHostWrite(info, sizeof(X_USER_SIGNIN_INFO));
   std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
   if (user_index) {
     return static_cast<i32>(kernel::X_E_NO_SUCH_USER);
@@ -223,6 +224,7 @@ u32 XamUserReadProfileSettingsEx([[maybe_unused]] u32 title_id, u32 user_index, 
         REX_XAM_STUB("XamUserReadProfileSettingsEx setting {:08X}", setting_id);
       }
 
+      rex::savestate::BeforeHostWrite(out_setting, sizeof(rex::xam::X_USER_PROFILE_SETTING));
       std::memset(out_setting, 0, sizeof(rex::xam::X_USER_PROFILE_SETTING));
       out_setting->from = !setting || !setting->is_set ? 0 : setting->IsTitleSpecific() ? 2 : 1;
       if (by_xuid) {
@@ -488,6 +490,8 @@ class AchievementItemList {
 
     auto details = reinterpret_cast<X_ACHIEVEMENT_DETAILS*>(buffer_data);
     size_t string_offset = items_per_enumerate_ * sizeof(X_ACHIEVEMENT_DETAILS);
+    rex::savestate::BeforeHostWrite(
+        buffer_data, string_offset + count * X_ACHIEVEMENT_DETAILS::kStringBufferSize);
     auto string_buffer =
         StringBuffer{buffer_ptr + static_cast<u32>(string_offset), &buffer_data[string_offset],
                      count * X_ACHIEVEMENT_DETAILS::kStringBufferSize};
@@ -675,6 +679,8 @@ u32 XamUserCreateStatsEnumerator_entry([[maybe_unused]] u32 title_id, [[maybe_un
         }
         delivered = true;
         const u32 view_count = static_cast<u32>(view_ids.size());
+        rex::savestate::BeforeHostWrite(buffer_data,
+                                        kStatsResultsSize + view_count * kStatsViewSize);
         std::memset(buffer_data, 0, kStatsResultsSize + view_count * kStatsViewSize);
         *reinterpret_cast<be_u32*>(buffer_data) = view_count;
         *reinterpret_cast<be_u32*>(buffer_data + 4) = buffer_ptr + kStatsResultsSize;
@@ -719,6 +725,7 @@ u32 XamReadTileToTexture_entry([[maybe_unused]] u32 unknown, [[maybe_unused]] u3
   }
 
   size_t size = static_cast<size_t>(stride) * static_cast<size_t>(height);
+  rex::savestate::BeforeHostWrite(buffer_ptr, size);
   std::memset(buffer_ptr, 0xFF, size);
 
   if (overlapped_ptr) {

@@ -15,6 +15,7 @@
 #include <rex/gpu/graphics_driver.h>
 #include <rex/gpu/xenos_title_control.h>
 #include <rex/pace_stats.h>
+#include <rex/savestate.h>
 #include <rex/types.h>
 
 namespace rex::gpu {
@@ -83,6 +84,15 @@ class IXenosGraphicsDriver : public IGraphicsDriver {
     return false;
   }
   virtual bool CaptureGuestOutput([[maybe_unused]] CapturedFrame& out) { return false; }
+
+  // Rollback savestate GPU drain / discard controls (default no-op for non-Xenos drivers).
+  virtual savestate::GpuDrain DrainGpu([[maybe_unused]] u32 timeout_ms) {
+    return savestate::GpuDrain::kNoGpu;
+  }
+  virtual void BeginGpuDiscard() {}
+  virtual void EndGpuDiscard() {}
+  virtual void ResetGpuDiscard() {}
+  virtual savestate::GpuDiscardStats GetGpuDiscardStats() const { return {}; }
 };
 
 }  // namespace rex::gpu

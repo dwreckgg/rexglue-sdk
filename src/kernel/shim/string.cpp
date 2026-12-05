@@ -18,6 +18,7 @@ REX_SHIM_FN(strncmp, int, const char* s1, const char* s2, u32 n) {
 }
 
 REX_SHIM_FN(strncpy, char*, char* dst, const char* src, u32 n) {
+  rex::savestate::BeforeHostWrite(dst, n);
   const size_t length = strnlen(src, n);
   std::memcpy(dst, src, length);
   std::memset(dst + length, 0, n - length);
@@ -40,6 +41,9 @@ REX_SHIM_FN(strtok, char*, char* s, const char* delim) {
   static thread_local char* host_context = nullptr;
   ThreadState* state = ThreadState::Get();
   char*& context = state ? state->GetStrtokContext() : host_context;
+  if (char* const target = s ? s : context) {
+    rex::savestate::BeforeHostWrite(target, std::strlen(target) + 1);
+  }
 #if REX_PLATFORM_WIN32
   return strtok_s(s, delim, &context);
 #else
@@ -69,10 +73,12 @@ REX_SHIM_FN(strcpy_s, int, char* dst, u32 dstsz, const char* src) {
   if (!dst || dstsz == 0)
     return 22;
   if (!src) {
+    rex::savestate::BeforeHostWrite(dst, 1);
     dst[0] = '\0';
     return 22;
   }
   const size_t copied = std::min<size_t>(std::strlen(src) + 1, dstsz);
+  rex::savestate::BeforeHostWrite(dst, copied);
   std::memcpy(dst, src, copied);
   if (dst[copied - 1] != '\0') {
     dst[0] = '\0';
@@ -142,6 +148,8 @@ REX_SHIM_FN(wcsrchr, be_u16*, const be_u16* str, u16 ch) {
 }
 
 REX_SHIM_FN(wcscpy, be_u16*, be_u16* dst, const be_u16* src) {
+  const u32 len = wcslen_shim(src);
+  rex::savestate::BeforeHostWrite(dst, (static_cast<size_t>(len) + 1) * sizeof(be_u16));
   be_u16* out = dst;
   while ((*out++ = *src++))
     ;
@@ -149,6 +157,7 @@ REX_SHIM_FN(wcscpy, be_u16*, be_u16* dst, const be_u16* src) {
 }
 
 REX_SHIM_FN(wcsncpy, be_u16*, be_u16* dst, const be_u16* src, u32 count) {
+  rex::savestate::BeforeHostWrite(dst, static_cast<size_t>(count) * sizeof(be_u16));
   u32 i = 0;
   for (; i < count && src[i]; ++i) {
     dst[i] = src[i];
@@ -167,6 +176,7 @@ REX_SHIM_FN(wcsncpy_s, u32, be_u16* dst, u32 dstsz, const be_u16* src, u32 count
   if (!dst || dstsz == 0) {
     return 22;
   }
+  rex::savestate::BeforeHostWrite(dst, static_cast<size_t>(dstsz) * sizeof(be_u16));
   if (count == 0) {
     dst[0] = be_u16(0);
     return 0;

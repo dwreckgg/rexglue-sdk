@@ -30,7 +30,9 @@
 #include <rex/gpu/graphics_driver.h>
 #include <rex/gpu/graphics_system.h>
 #include <rex/gpu/submit_snapshot.h>
+#include <rex/gpu/cp_drain.h>
 #include <rex/gpu/unlocked/scene.h>  // unlocked
+#include <rex/savestate.h>
 #include <rex/path_settings.h>
 #include <rex/platform/thread.h>
 #include <rex/xenos/register.h>
@@ -193,6 +195,7 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
 
   vsync_worker_running_ = true;
   auto thread = guest_interrupts_->StartHostThread("GPU VSync", [this](const std::stop_token&) {
+    rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuVsync);
     f64 refresh_rate_hz = std::max(1.0, static_cast<f64>(title_info_.video_mode.refresh_rate));
     u64 guest_tick_frequency = Clock::GetGuestTickFrequency();
     u64 no_vsync_interval_ticks = std::max(static_cast<u64>(1), guest_tick_frequency / 1000);
@@ -215,10 +218,13 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
       const u64 current_time = Clock::QueryGuestTickCount();
       const u64 next_time = last_frame_time + interval_ticks;
       const u64 remaining_ticks = next_time > current_time ? next_time - current_time : 0;
-      rex::platform::SleepFor(std::min<std::chrono::nanoseconds>(
-          std::chrono::nanoseconds(
-              static_cast<i64>(static_cast<f64>(remaining_ticks) * nanoseconds_per_tick)),
-          kLongestSleep));
+      {
+        rex::savestate::WaitScope ss_wait(true);
+        rex::platform::SleepFor(std::min<std::chrono::nanoseconds>(
+            std::chrono::nanoseconds(
+                static_cast<i64>(static_cast<f64>(remaining_ticks) * nanoseconds_per_tick)),
+            kLongestSleep));
+      }
     }
   });
   if (!thread) {
@@ -414,6 +420,9 @@ void XenosGraphicsDriverBase::OnGuestSwap(GuestSwapReadFn read_fn, void* read_ct
       last.index = swap_ordinal;
       last.qpc = static_cast<i64>(Clock::GetHostTickCount());
     }
+    if (rex::savestate::Enabled() && command_processor_) {
+      command_processor_->NoteGuestSwapRecorded();
+    }
     if (write_packet) {
       write_packet(write_ctx, swap_ordinal);
     }
@@ -438,9 +447,68 @@ void XenosGraphicsDriverBase::OnGuestSwap(GuestSwapReadFn read_fn, void* read_ct
   const u64 tick_frequency = Clock::GetHostTickFrequency();
   const u64 copy_us = tick_frequency ? copy_ticks * 1000000 / tick_frequency : 0;
   state.NoteCopyMicros(static_cast<u32>(std::min<u64>(copy_us, UINT32_MAX)));
+  if (rex::savestate::Enabled() && command_processor_) {
+    command_processor_->NoteGuestSwapRecorded();
+  }
   if (write_packet) {
     write_packet(write_ctx, swap_ordinal);
   }
+}
+
+savestate::GpuDrain XenosGraphicsDriverBase::DrainGpu(u32 timeout_ms) {
+  if (!rex::savestate::Enabled()) {
+    return savestate::GpuDrain::kNoGpu;
+  }
+  CommandProcessor* const processor = command_processor_.get();
+  if (!processor || !processor->IsWorkerRunning()) {
+    return savestate::GpuDrain::kNoGpu;
+  }
+  if (processor->InWorkerThread()) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+      REXGPU_ERROR(
+          "savestate DrainGpu: called on the command processor's own thread; answered kNoGpu");
+    }
+    return savestate::GpuDrain::kNoGpu;
+  }
+  struct DrainReleaseGuard {
+    CommandProcessor* cp;
+    explicit DrainReleaseGuard(CommandProcessor* p) : cp(p) { cp->BeginDrainReleaseWait(); }
+    ~DrainReleaseGuard() { cp->EndDrainReleaseWait(); }
+    DrainReleaseGuard(const DrainReleaseGuard&) = delete;
+    DrainReleaseGuard& operator=(const DrainReleaseGuard&) = delete;
+  };
+  auto fence = std::make_shared<cp_drain::DrainFence>();
+  processor->QueueForNextPass([processor, fence]() { cp_drain::DrainStep(*processor, fence); });
+  DrainReleaseGuard release_guard(processor);
+  return fence->WaitFor(std::chrono::milliseconds(timeout_ms)) ? savestate::GpuDrain::kIdle
+                                                               : savestate::GpuDrain::kTimeout;
+}
+
+void XenosGraphicsDriverBase::BeginGpuDiscard() {
+  if (rex::savestate::Enabled() && command_processor_) {
+    command_processor_->BeginDiscard();
+  }
+}
+
+void XenosGraphicsDriverBase::EndGpuDiscard() {
+  if (rex::savestate::Enabled() && command_processor_) {
+    command_processor_->EndDiscard();
+  }
+}
+
+void XenosGraphicsDriverBase::ResetGpuDiscard() {
+  if (command_processor_) {
+    command_processor_->ResetDiscard();
+  }
+}
+
+savestate::GpuDiscardStats XenosGraphicsDriverBase::GetGpuDiscardStats() const {
+  if (!rex::savestate::Enabled() || !command_processor_) {
+    return {};
+  }
+  const auto stats = command_processor_->GetDiscardStats();
+  return savestate::GpuDiscardStats{stats.frames, stats.draws, stats.waits};
 }
 
 void XenosGraphicsDriverBase::PushLagMark(const pace_stats::LagPresentMark& mark) const {

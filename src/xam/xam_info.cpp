@@ -74,6 +74,7 @@ u32 XamGetOnlineSchema_entry() {
     schema_address = CurrentTitle().heap.SystemHeapAlloc(sizeof(XAMSchema) + sizeof(g_schema_bin));
     xam.SetOnlineSchemaAddress(schema_address);
     auto* info = CurrentTitle().membase.TranslateVirtual<XAMSchema*>(schema_address);
+    rex::savestate::BeforeHostWrite(info + 1, sizeof(g_schema_bin));
     std::memcpy(info + 1, g_schema_bin, sizeof(g_schema_bin));
     info->data_ptr = schema_address + sizeof(XAMSchema);
     info->size = static_cast<u32>(sizeof(g_schema_bin));
@@ -120,6 +121,7 @@ static LocalDateTime ToLocalDateTime(u64 filetime) {
 
 void XamFormatDateString_entry([[maybe_unused]] u32 unk, u64 filetime, MappedVoid output_buffer,
                                u32 output_count) {
+  rex::savestate::BeforeHostWrite(output_buffer, output_count * sizeof(char16_t));
   std::memset(output_buffer, 0, output_count * sizeof(char16_t));
 
   const LocalDateTime local = ToLocalDateTime(filetime);
@@ -130,6 +132,7 @@ void XamFormatDateString_entry([[maybe_unused]] u32 unk, u64 filetime, MappedVoi
 
 void XamFormatTimeString_entry([[maybe_unused]] u32 unk, u64 filetime, MappedVoid output_buffer,
                                u32 output_count) {
+  rex::savestate::BeforeHostWrite(output_buffer, output_count * sizeof(char16_t));
   std::memset(output_buffer, 0, output_count * sizeof(char16_t));
 
   const LocalDateTime local = ToLocalDateTime(filetime);
@@ -273,6 +276,7 @@ u32 XamLoaderGetLaunchData_entry(MappedVoid buffer_ptr, u32 buffer_size) {
   }
 
   u32 copy_size = std::min(static_cast<u32>(loader_data.launch_data.size()), buffer_size);
+  rex::savestate::BeforeHostWrite(buffer_ptr, copy_size);
   std::memcpy(buffer_ptr, loader_data.launch_data.data(), copy_size);
   return kernel::X_ERROR_SUCCESS;
 }
@@ -386,7 +390,9 @@ u32 XamAllocEx_entry(u32 attributes, u32 flags, u32 size, MappedU32 out_ptr) {
     return kernel::kXEOutOfMemory;
   }
   if (attributes & kXamAllocExZero) {
-    std::memset(CurrentTitle().membase.TranslateVirtual<u8*>(address), 0, size);
+    auto* const dst = CurrentTitle().membase.TranslateVirtual<u8*>(address);
+    rex::savestate::BeforeHostWrite(dst, size);
+    std::memset(dst, 0, size);
   }
   *out_ptr = address;
   return kernel::X_E_SUCCESS;

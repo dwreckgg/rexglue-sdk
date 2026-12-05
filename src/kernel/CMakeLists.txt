@@ -11,7 +11,7 @@ foreach (kernel_target rexkernel-objects rexkernel)
                VISIBILITY_INLINES_HIDDEN ON
                POSITION_INDEPENDENT_CODE ON
   )
-  target_compile_definitions(${kernel_target} PRIVATE REX_BUILDING_KERNEL)
+  target_compile_definitions(${kernel_target} PRIVATE REX_BUILDING_KERNEL REX_SAVESTATE_ANNOUNCE)
 endforeach ()
 rexglue_add_version_resource(rexkernel DESCRIPTION "ReXGlue runtime")
 
@@ -113,6 +113,7 @@ set(REXKERNEL_SOURCES
     guest_memory.cpp
     guest_allocator.cpp
     workspace_heap.cpp
+    savestate_glue.cpp
     function_dispatcher.cpp
     # __imp__Xbdm* symbols
     xbdm/forward.cpp

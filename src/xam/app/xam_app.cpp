@@ -65,6 +65,7 @@ kernel::X_HRESULT XAMApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       }
       REX_ASSERT(extra->magic == kernel::kStashSignature);
       if (data->buffer_size) {
+        rex::savestate::BeforeHostWrite(content_buffer, data->buffer_size);
         std::memset(content_buffer, 0, data->buffer_size);
       }
       u32 item_count = 0;

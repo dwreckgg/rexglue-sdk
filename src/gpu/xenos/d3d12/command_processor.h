@@ -373,6 +373,7 @@ class D3D12CommandProcessor : public CommandProcessor {
     CheckSubmissionFence(submission_current_);
     return submission_completed_ + 1 >= submission_current_;
   }
+  bool AwaitHostQueueIdle() override { return AwaitAllQueueOperationsCompletion(); }
   void LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason);
 
   void UpdateDebugMarkersEnabled();

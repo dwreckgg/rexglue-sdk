@@ -19,6 +19,7 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/object/timer_object.h>
 #include <rex/platform/timer.h>
+#include <rex/savestate.h>
 
 #include "kernel/dispatcher.h"
 #include "kernel/title_state.h"
@@ -126,6 +127,7 @@ X_STATUS TimerObject::SetDPC(TitleRuntime& runtime, u32 ktimer, i64 due_time, u3
   const u32 scaled_period = Clock::ScaleGuestDurationMillis(period_ms);
   auto callback = [runtime = &runtime, host = host_timer, ktimer, dpc,
                    periodic = scaled_period != 0](void*) {
+    rex::savestate::HostThreadKindScope ss_kind(3, rex::savestate::kNameTimerApc);
     auto* object = StateOf(*runtime).GetAddressSpace()->TranslateVirtual<X_KTIMER*>(ktimer);
     object->header.signal_state = 1;
     if (!periodic) {

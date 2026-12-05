@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -179,6 +180,25 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
 
   /** Returns a copy of the registered thread notifications, in registration order. */
   std::vector<u32> GetThreadNotifications();
+
+  /** Visits every registered thread under the registry's shared lock (no allocation). */
+  template <typename Fn>
+  void ForEachLocked(Fn&& fn) {
+    std::shared_lock lock(mutex_);
+    for (auto& [id, thread] : threads_) {
+      fn(thread.get());
+    }
+  }
+
+  /** Visits a single registered thread by id under the registry's shared lock. */
+  template <typename Fn>
+  void WithThreadLocked(u32 thread_id, Fn&& fn) {
+    std::shared_lock lock(mutex_);
+    auto it = threads_.find(thread_id);
+    if (it != threads_.end()) {
+      fn(it->second.get());
+    }
+  }
 
  private:
   static void Dispose(std::unique_ptr<KernelThread> thread);

@@ -20,8 +20,10 @@
 #include <rex/kernel/object/object.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/netplay/audio_control.h>
+#include <rex/netplay/audio_lockstep_rules.h>
 #include <rex/netplay/lockstep.h>
 #include <rex/platform/sync.h>
+#include <rex/savestate.h>
 
 #include "kernel/thread_wait.h"
 #include "kernel/xma/decoder.h"
@@ -144,15 +146,20 @@ bool APU::WaitForLockstepBudget() {
       platform::Wait(shutdown_event_.get(), false);
       if (paused_) {
         pause_fence_.Signal();
+        rex::savestate::WaitScope ss_wait(true);
         platform::Wait(resume_event_.get(), false);
       }
       continue;
     }
     std::unique_lock lock(wait.mutex);
-    const bool changed = wait.changed.wait_for(lock, kLockstepPoll, [this] {
-      return !IsAudioLockstep() || g_callbacks_done < g_callback_budget || !worker_running_ ||
-             paused_;
-    });
+    bool changed = false;
+    {
+      rex::savestate::WaitScope ss_wait(true);
+      changed = wait.changed.wait_for(lock, kLockstepPoll, [this] {
+        return !IsAudioLockstep() || g_callbacks_done < g_callback_budget || !worker_running_ ||
+               paused_;
+      });
+    }
     if (changed && worker_running_ && !paused_) {
       return true;
     }
@@ -161,13 +168,18 @@ bool APU::WaitForLockstepBudget() {
 }
 
 void APU::WorkerMain() {
+  rex::savestate::BindHostThreadKind(2, rex::savestate::kNameAudioWorker);
   t_audio_worker = true;
   while (worker_running_) {
     if (!WaitForLockstepBudget()) {
       break;
     }
-    auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
-                                    std::chrono::milliseconds(500));
+    std::pair<platform::WaitResult, size_t> result;
+    {
+      rex::savestate::WaitScope ss_wait(true);
+      result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
+                                 std::chrono::milliseconds(500));
+    }
     if (result.first == platform::WaitResult::kFailed) {
       REXAPU_WARN("Audio worker: WaitAny failed");
       continue;
@@ -176,6 +188,7 @@ void APU::WorkerMain() {
     if (result.first == platform::WaitResult::kSuccess && result.second == kMaxClients) {
       if (paused_) {
         pause_fence_.Signal();
+        rex::savestate::WaitScope ss_wait(true);
         platform::Wait(resume_event_.get(), false);
       }
       continue;
@@ -215,6 +228,7 @@ void APU::WorkerMain() {
       // A start of the lockstep ends the pause, the title waits for its callbacks then.
       LockstepWait& wait = GetLockstepWait();
       std::unique_lock lock(wait.mutex);
+      rex::savestate::WaitScope ss_wait(true);
       wait.changed.wait_for(lock, kIdlePause, [] { return IsAudioLockstep(); });
     }
   }
@@ -432,4 +446,29 @@ extern "C" int rex_audio_worker_callback(rex::u64* index) {
 
 extern "C" rex::u32 rex_audio_registrations() {
   return rex::kernel::g_registrations.load(std::memory_order_acquire);
+}
+
+extern "C" bool rex_audio_lockstep_get(rex::u64* done, rex::u64* budget, rex::u64* lock_base) {
+  if (!done || !budget || !lock_base) {
+    return false;
+  }
+  if (!rex::kernel::IsAudioLockstep() || !rex::savestate::Enabled()) {
+    return false;
+  }
+  *done = rex::kernel::g_callbacks_done.load();
+  *budget = rex::kernel::g_callback_budget.load();
+  *lock_base = rex::kernel::g_callback_base.load();
+  return true;
+}
+
+extern "C" bool rex_audio_lockstep_set(rex::u64 done, rex::u64 budget, rex::u64 lock_base) {
+  if (!rex::audio::LockstepSetAllowed(rex::kernel::IsAudioLockstep(), rex::savestate::Enabled(),
+                                      rex::kernel::g_callbacks_done.load(),
+                                      rex::kernel::g_callback_budget.load())) {
+    return false;
+  }
+  rex::kernel::g_callbacks_done = done;
+  rex::kernel::g_callback_budget = budget;
+  rex::kernel::g_callback_base = lock_base;
+  return true;
 }

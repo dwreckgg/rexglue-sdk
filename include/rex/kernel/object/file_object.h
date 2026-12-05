@@ -81,6 +81,10 @@ class X_FILE_DIRECTORY_INFORMATION {
     do {
       auto left = reinterpret_cast<X_FILE_DIRECTORY_INFORMATION*>(dst);
       right = reinterpret_cast<X_FILE_DIRECTORY_INFORMATION*>(src);
+#if defined(REX_SAVESTATE_ANNOUNCE)
+      ::rex::savestate::BeforeHostWrite(
+          left, offsetof(X_FILE_DIRECTORY_INFORMATION, file_name) + right->file_name_length);
+#endif
       left->next_entry_offset = right->next_entry_offset;
       left->file_index = right->file_index;
       left->creation_time = right->creation_time;

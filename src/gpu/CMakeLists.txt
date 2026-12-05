@@ -9,7 +9,7 @@ set_target_properties(
              CXX_VISIBILITY_PRESET hidden
              VISIBILITY_INLINES_HIDDEN ON
 )
-target_compile_definitions(rexgpu PRIVATE REX_BUILDING_GPU)
+target_compile_definitions(rexgpu PRIVATE REX_BUILDING_GPU REX_SAVESTATE_ANNOUNCE)
 rex_target_pch(rexgpu)
 target_include_directories(
   rexgpu PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/thirdparty

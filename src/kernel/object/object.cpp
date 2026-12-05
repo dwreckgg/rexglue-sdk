@@ -30,6 +30,7 @@
 #include <rex/kernel/thread_registry.h>
 #include <rex/kernel/guest_allocator.h>
 #include <rex/platform/sync.h>
+#include <rex/savestate.h>
 #include <rex/platform/thread.h>
 #include <rex/kernel/object/object_table.h>
 #include "kernel/categories.h"
@@ -98,7 +99,10 @@ auto WaitGuest(u32 alertable, std::chrono::milliseconds timeout, Wait wait,
   const bool infinite = timeout == std::chrono::milliseconds::max();
   const auto deadline = infinite ? clock::time_point::max() : clock::now() + timeout;
   while (true) {
-    auto result = wait(timeout);
+    auto result = [&] {
+      rex::savestate::WaitScope ss_wait(timeout.count() != 0);
+      return wait(timeout);
+    }();
     if (!is_callback(result)) {
       return result;
     }

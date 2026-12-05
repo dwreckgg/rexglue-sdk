@@ -632,6 +632,7 @@ u32 NtQuerySymbolicLinkObject_entry(u32 handle, GuestPtrT<X_ANSI_STRING> target)
   if (length > 0) {
     auto target_buf =
         kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(target->pointer);
+    rex::savestate::BeforeHostWrite(target_buf, length);
     std::memcpy(target_buf, symlink->target.c_str(), length);
   }
   target->length = static_cast<u16>(length);
@@ -754,6 +755,7 @@ u32 IoCreateDevice_entry([[maybe_unused]] u32 device_struct, [[maybe_unused]] u3
   auto out_guest = kernel::GetCurrentState().GetAddressSpace()->SystemHeapAlloc(0x24);
 
   auto out = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<u8*>(out_guest);
+  rex::savestate::BeforeHostWrite(out, 0x24);
   memset(out, 0, 0x24);
 
   auto out_guest2 = kernel::GetCurrentState().GetAddressSpace()->SystemHeapAlloc(0x1000);

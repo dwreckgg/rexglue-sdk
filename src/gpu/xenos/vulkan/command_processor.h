@@ -447,6 +447,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     CheckSubmissionFenceAndDeviceLoss(GetCurrentSubmission());
     return !submission_open_ && submissions_in_flight_fences_.empty();
   }
+  bool AwaitHostQueueIdle() override { return AwaitAllQueueOperationsCompletion(); }
   /** Reports whether a submission can end immediately at the primary buffer end. */
   bool CanEndSubmissionImmediately() const;
 

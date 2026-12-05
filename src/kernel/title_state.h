@@ -378,6 +378,8 @@ class TitleState : public ITitleExit,
   void RemoveTitleTerminateNotification(u32 registration);
 
   KernelSettings& GetKernelSettings() const;
+  gpu::IGraphicsControl* GetGraphicsControl() const { return graphics_; }
+  ThreadRegistry& GetThreadRegistryImpl() { return *thread_registry_; }
 
   kernel::shim::GuestHeap heap;
   std::atomic<u32> fiber_count{0}; /**< Fibers created, for unique IDs. */

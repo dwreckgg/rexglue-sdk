@@ -83,13 +83,13 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
                 memory::PageAccess::kReadWrite) {
           result = X_STATUS_ACCESS_VIOLATION;
         } else {
-          auto read = file->Read(
-              std::span<u8>(buffer_physical_heap
-                                ? memory->TranslatePhysical(
-                                      buffer_physical_heap->GetPhysicalAddress(buffer_address))
-                                : memory->TranslateVirtual(buffer_address),
-                            buffer_length),
-              byte_offset);
+          u8* const read_dst =
+              buffer_physical_heap
+                  ? memory->TranslatePhysical(
+                        buffer_physical_heap->GetPhysicalAddress(buffer_address))
+                  : memory->TranslateVirtual(buffer_address);
+          rex::savestate::BeforeHostWrite(read_dst, buffer_length);
+          auto read = file->Read(std::span<u8>(read_dst, buffer_length), byte_offset);
           if (read) {
             bytes_read = *read;
           } else {
@@ -188,6 +188,7 @@ X_STATUS FileObject::QueryDirectory(TitleRuntime&, X_FILE_DIRECTORY_INFORMATION*
   out_info->allocation_size = entry->allocation_size;
   out_info->attributes = std::to_underlying(entry->attributes);
   out_info->file_name_length = static_cast<u32>(entry_name.size());
+  rex::savestate::BeforeHostWrite(out_info->file_name, entry_name.size());
   std::memcpy(out_info->file_name, entry_name.data(), entry_name.size());
 
   return X_STATUS_SUCCESS;

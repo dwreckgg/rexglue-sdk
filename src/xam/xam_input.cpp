@@ -77,6 +77,7 @@ u32 XamInputGetCapabilities_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_C
     return ToInputResult(result.error());
   }
   X_INPUT_CAPABILITIES* out = caps;
+  rex::savestate::BeforeHostWrite(out, sizeof(*out));
   *out = ToXInputCapabilities(*result);
   return kernel::X_ERROR_SUCCESS;
 }
@@ -102,6 +103,7 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
     return ToInputResult(result.error());
   }
   X_INPUT_CAPABILITIES* out = caps;
+  rex::savestate::BeforeHostWrite(out, sizeof(*out));
   *out = ToXInputCapabilities(*result);
   return kernel::X_ERROR_SUCCESS;
 }
@@ -127,6 +129,7 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_STATE> i
   }
   if (input_state) {
     X_INPUT_STATE* out = input_state;
+    rex::savestate::BeforeHostWrite(out, sizeof(*out));
     *out = ToXInputState(*result);
   }
   return kernel::X_ERROR_SUCCESS;
@@ -164,6 +167,7 @@ u32 GetKeystroke(u32& user, u32 flags, GuestPtrT<X_INPUT_KEYSTROKE> keystroke) {
     *out = {};
     return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
   }
+  rex::savestate::BeforeHostWrite(out, sizeof(*out));
   return TakeInputKeystroke(*input, user, flags, *out);
 }
 

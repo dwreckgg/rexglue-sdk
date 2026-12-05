@@ -58,8 +58,10 @@ REX_HOOK_RAW(__imp__sprintf) {
   DirectMemory memory(base);
   i32 count = FormatCore(memory, data, args, false);
   if (count <= 0) {
+    ::rex::savestate::BeforeHostWrite(buffer, 1);
     buffer[0] = '\0';
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, static_cast<size_t>(count) + 1);
     std::memcpy(buffer, data.GetOutput().c_str(), count);
     buffer[count] = '\0';
   }
@@ -86,14 +88,18 @@ REX_HOOK_RAW(__imp___snprintf) {
   i32 count = FormatCore(memory, data, args, false);
   if (count < 0) {
     if (buffer_count > 0) {
+      ::rex::savestate::BeforeHostWrite(buffer, 1);
       buffer[0] = '\0';
     }
   } else if (count <= buffer_count) {
+    ::rex::savestate::BeforeHostWrite(
+        buffer, static_cast<size_t>(count) + (count < buffer_count ? 1 : 0));
     std::memcpy(buffer, data.GetOutput().c_str(), count);
     if (count < buffer_count) {
       buffer[count] = '\0';
     }
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, static_cast<size_t>(buffer_count));
     std::memcpy(buffer, data.GetOutput().c_str(), buffer_count);
     count = -1;
   }
@@ -118,8 +124,10 @@ REX_HOOK_RAW(__imp__swprintf) {
   DirectMemory memory(base);
   i32 count = FormatCore(memory, data, args, true);
   if (count <= 0) {
+    ::rex::savestate::BeforeHostWrite(buffer, sizeof(u16));
     buffer[0] = '\0';
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, (static_cast<size_t>(count) + 1) * sizeof(u16));
     rex::memory::copy_and_swap(buffer, reinterpret_cast<const u16*>(data.GetOutput().c_str()),
                                count);
     buffer[count] = '\0';
@@ -147,15 +155,19 @@ REX_HOOK_RAW(__imp___snwprintf) {
   i32 count = FormatCore(memory, data, args, true);
   if (count < 0) {
     if (buffer_count > 0) {
+      ::rex::savestate::BeforeHostWrite(buffer, sizeof(u16));
       buffer[0] = '\0';
     }
   } else if (count <= buffer_count) {
+    ::rex::savestate::BeforeHostWrite(
+        buffer, (static_cast<size_t>(count) + (count < buffer_count ? 1 : 0)) * sizeof(u16));
     rex::memory::copy_and_swap(buffer, reinterpret_cast<const u16*>(data.GetOutput().c_str()),
                                count);
     if (count < buffer_count) {
       buffer[count] = '\0';
     }
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, static_cast<size_t>(buffer_count) * sizeof(u16));
     rex::memory::copy_and_swap(buffer, reinterpret_cast<const u16*>(data.GetOutput().c_str()),
                                buffer_count);
     count = -1;
@@ -182,8 +194,10 @@ REX_HOOK_RAW(__imp__vsprintf) {
   DirectMemory memory(base);
   i32 count = FormatCore(memory, data, args, false);
   if (count <= 0) {
+    ::rex::savestate::BeforeHostWrite(buffer, 1);
     buffer[0] = '\0';
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, static_cast<size_t>(count) + 1);
     std::memcpy(buffer, data.GetOutput().c_str(), count);
     buffer[count] = '\0';
   }
@@ -211,14 +225,18 @@ REX_HOOK_RAW(__imp___vsnprintf) {
   i32 count = FormatCore(memory, data, args, false);
   if (count < 0) {
     if (buffer_count > 0) {
+      ::rex::savestate::BeforeHostWrite(buffer, 1);
       buffer[0] = '\0';
     }
   } else if (count <= buffer_count) {
+    ::rex::savestate::BeforeHostWrite(
+        buffer, static_cast<size_t>(count) + (count < buffer_count ? 1 : 0));
     std::memcpy(buffer, data.GetOutput().c_str(), count);
     if (count < buffer_count) {
       buffer[count] = '\0';
     }
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, static_cast<size_t>(buffer_count));
     std::memcpy(buffer, data.GetOutput().c_str(), buffer_count);
   }
   ctx.r3.u64 = count;
@@ -243,8 +261,10 @@ REX_HOOK_RAW(__imp__vswprintf) {
   DirectMemory memory(base);
   i32 count = FormatCore(memory, data, args, true);
   if (count <= 0) {
+    ::rex::savestate::BeforeHostWrite(buffer, sizeof(u16));
     buffer[0] = '\0';
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, (static_cast<size_t>(count) + 1) * sizeof(u16));
     rex::memory::copy_and_swap(buffer, reinterpret_cast<const u16*>(data.GetOutput().c_str()),
                                count);
     buffer[count] = '\0';
@@ -273,15 +293,19 @@ REX_HOOK_RAW(__imp___vsnwprintf) {
   i32 count = FormatCore(memory, data, args, true);
   if (count < 0) {
     if (buffer_count > 0) {
+      ::rex::savestate::BeforeHostWrite(buffer, sizeof(u16));
       buffer[0] = '\0';
     }
   } else if (count <= buffer_count) {
+    ::rex::savestate::BeforeHostWrite(
+        buffer, (static_cast<size_t>(count) + (count < buffer_count ? 1 : 0)) * sizeof(u16));
     rex::memory::copy_and_swap(buffer, reinterpret_cast<const u16*>(data.GetOutput().c_str()),
                                count);
     if (count < buffer_count) {
       buffer[count] = '\0';
     }
   } else {
+    ::rex::savestate::BeforeHostWrite(buffer, static_cast<size_t>(buffer_count) * sizeof(u16));
     rex::memory::copy_and_swap(buffer, reinterpret_cast<const u16*>(data.GetOutput().c_str()),
                                buffer_count);
   }

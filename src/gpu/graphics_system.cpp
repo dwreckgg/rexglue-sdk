@@ -235,6 +235,34 @@ void GraphicsSystem::OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx,
   }
 }
 
+savestate::GpuDrain GraphicsSystem::DrainGpu(u32 timeout_ms) {
+  return state_->xenos != nullptr ? state_->xenos->DrainGpu(timeout_ms)
+                                  : savestate::GpuDrain::kNoGpu;
+}
+
+void GraphicsSystem::BeginGpuDiscard() {
+  if (state_->xenos != nullptr) {
+    state_->xenos->BeginGpuDiscard();
+  }
+}
+
+void GraphicsSystem::EndGpuDiscard() {
+  if (state_->xenos != nullptr) {
+    state_->xenos->EndGpuDiscard();
+  }
+}
+
+void GraphicsSystem::ResetGpuDiscard() {
+  if (state_->xenos != nullptr) {
+    state_->xenos->ResetGpuDiscard();
+  }
+}
+
+savestate::GpuDiscardStats GraphicsSystem::GetGpuDiscardStats() const {
+  return state_->xenos != nullptr ? state_->xenos->GetGpuDiscardStats()
+                                  : savestate::GpuDiscardStats{};
+}
+
 u64 GraphicsSystem::SwapCount() const {
   return state_->xenos != nullptr ? state_->xenos->GetSwapCount() : 0;
 }

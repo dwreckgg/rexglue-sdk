@@ -114,6 +114,7 @@ struct XMA_CONTEXT_DATA {
   }
 
   void Store(void* ptr) {
+    rex::savestate::BeforeHostWrite(ptr, sizeof(XMA_CONTEXT_DATA));
     memory::copy_and_swap(reinterpret_cast<u32*>(ptr), reinterpret_cast<const u32*>(this),
                           sizeof(XMA_CONTEXT_DATA) / 4);
   }

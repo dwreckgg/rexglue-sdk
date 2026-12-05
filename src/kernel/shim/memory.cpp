@@ -17,14 +17,17 @@
 namespace rex::kernel::shim {
 
 REX_SHIM_FN(memcpy, void*, void* dst, const void* src, u32 n) {
+  rex::savestate::BeforeHostWrite(dst, n);
   return std::memcpy(dst, src, n);
 }
 
 REX_SHIM_FN(memmove, void*, void* dst, const void* src, u32 n) {
+  rex::savestate::BeforeHostWrite(dst, n);
   return std::memmove(dst, src, n);
 }
 
 REX_SHIM_FN(memset, void*, void* dst, int val, u32 n) {
+  rex::savestate::BeforeHostWrite(dst, n);
   return std::memset(dst, val, n);
 }
 
@@ -33,10 +36,12 @@ REX_SHIM_FN(memchr, void*, const void* ptr, int val, u32 n) {
 }
 
 REX_SHIM_FN(XMemSet128, void*, void* dst, int val, u32 n) {
+  rex::savestate::BeforeHostWrite(dst, n);
   return std::memset(dst, val, n);
 }
 
 REX_SHIM_FN(memset_vmx, void*, void* dst, int val, u32 n) {
+  rex::savestate::BeforeHostWrite(dst, n);
   return std::memset(dst, val, n);
 }
 
@@ -46,9 +51,11 @@ REX_SHIM_FN(memcpy_s, int, void* dst, u32 dstsz, const void* src, u32 count) {
   if (!dst)
     return 22;
   if (!src || dstsz < count) {
+    rex::savestate::BeforeHostWrite(dst, dstsz);
     std::memset(dst, 0, dstsz);
     return src ? 34 : 22;
   }
+  rex::savestate::BeforeHostWrite(dst, count);
   std::memcpy(dst, src, count);
   return 0;
 }
@@ -60,6 +67,7 @@ REX_SHIM_FN(memmove_s, int, void* dst, u32 dstsz, const void* src, u32 count) {
     return 22;
   if (dstsz < count)
     return 34;
+  rex::savestate::BeforeHostWrite(dst, count);
   std::memmove(dst, src, count);
   return 0;
 }

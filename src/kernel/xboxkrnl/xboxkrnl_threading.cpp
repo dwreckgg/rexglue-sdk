@@ -303,6 +303,7 @@ u32 KeSetBasePriorityThread_entry(MappedVoid thread_ptr, u32 increment) {
 }
 
 u32 KeSetDisableBoostThread_entry(GuestPtrT<X_KTHREAD> thread_ptr, u32 disabled) {
+  ::rex::savestate::BeforeHostWrite(&thread_ptr->boost_disabled, 1);
   auto old_boost_disabled = reinterpret_cast<std::atomic_uint8_t*>(&thread_ptr->boost_disabled)
                                 ->exchange(static_cast<u8>(disabled));
   return old_boost_disabled;
@@ -334,6 +335,7 @@ void KeSetCurrentProcessType_entry(u32 type) {
       static_cast<u32>(context->r13.u64));
 
   if (pcr->prcb_data.dpc_active) {
+    ::rex::savestate::BeforeHostWrite(&pcr->processtype_value_in_dpc, 1);
     pcr->processtype_value_in_dpc = static_cast<u8>(type);
   }
 }
@@ -447,6 +449,7 @@ void KeInitializeEvent_entry(GuestPtrT<X_KEVENT> event_ptr, u32 event_type, u32 
   auto& table = kernel::GetCurrent().GetObjectTable();
   if (Pinned<EventObject> existing(table.GetByAddress(event_ptr.GetGuestAddress()));
       existing && existing->manual_reset == (event_type == 0)) {
+    ::rex::savestate::BeforeHostWrite(&event_ptr->header.type, 1);
     event_ptr->header.type = static_cast<u8>(event_type);
     event_ptr->header.signal_state = initial_state;
     initial_state ? existing->Set() : existing->Reset();
@@ -515,6 +518,7 @@ u32 NtCreateEvent_entry(MappedU32 handle_ptr, GuestPtrT<X_OBJECT_ATTRIBUTES> obj
   if (auto object = kernel::GetCurrent().GetObjectTable().Get(handle)) {
     auto* body = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_KEVENT*>(
         object.GetGuestAddress());
+    ::rex::savestate::BeforeHostWrite(&body->header.type, 1);
     body->header.type = static_cast<u8>(event_type);
     body->header.signal_state = initial_state;
     InitializeWaitList(body->header, object.GetGuestAddress());
@@ -581,6 +585,7 @@ u32 NtClearEvent_entry(u32 handle) {
 void KeInitializeSemaphore_entry(GuestPtrT<X_KSEMAPHORE> semaphore_ptr, u32 count, u32 limit) {
   kernel::GetCurrent().GetObjectTable().ForgetAddress(semaphore_ptr.GetGuestAddress());
   // The header type 5 marks a semaphore.
+  ::rex::savestate::BeforeHostWrite(&semaphore_ptr->header.type, 1);
   semaphore_ptr->header.type = 5;
   InitializeWaitList(semaphore_ptr->header, semaphore_ptr.GetGuestAddress());
   semaphore_ptr->header.signal_state = count;
@@ -641,6 +646,7 @@ u32 NtCreateSemaphore_entry(MappedU32 handle_ptr, MappedVoid obj_attributes_ptr,
   if (auto object = kernel::GetCurrent().GetObjectTable().Get(handle)) {
     auto* body = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_KSEMAPHORE*>(
         object.GetGuestAddress());
+    ::rex::savestate::BeforeHostWrite(&body->header.type, 1);
     body->header.type = kDispatcherSemaphore;
     body->header.signal_state = count;
     InitializeWaitList(body->header, object.GetGuestAddress());
@@ -694,6 +700,7 @@ u32 NtCreateMutant_entry(MappedU32 handle_out, GuestPtrT<X_OBJECT_ATTRIBUTES> ob
         object.GetGuestAddress());
     KernelThread* thread = KernelThread::GetCallingThread();
     const bool owned = initial_owner && thread;
+    ::rex::savestate::BeforeHostWrite(&body->header.type, 1);
     body->header.type = kDispatcherMutant;
     body->header.signal_state = owned ? 0 : 1;
     InitializeWaitList(body->header, object.GetGuestAddress());
@@ -723,6 +730,7 @@ u32 NtReleaseMutant_entry(u32 mutant_handle, MappedU32 previous_count_ptr) {
 void KeInitializeMutant_entry(GuestPtrT<X_KMUTANT> mutant, u32 initial_owner) {
   kernel::GetCurrent().GetObjectTable().ForgetAddress(mutant.GetGuestAddress());
   KernelThread* thread = KernelThread::GetCallingThread();
+  ::rex::savestate::BeforeHostWrite(&mutant->header.type, 1);
   mutant->header.type = kDispatcherMutant;
   InitializeWaitList(mutant->header, mutant.GetGuestAddress());
   const bool owned = initial_owner && thread;
@@ -731,6 +739,7 @@ void KeInitializeMutant_entry(GuestPtrT<X_KMUTANT> mutant, u32 initial_owner) {
   }
   mutant->header.signal_state = owned ? 0 : 1;
   mutant->owner_thread = owned ? thread->GetGuestObject() : 0;
+  ::rex::savestate::BeforeHostWrite(&mutant->abandoned, 1);
   mutant->abandoned = 0;
   (void)kernel::GetCurrent().GetObjectTable().Resolve<MutantObject>(mutant.GetGuestAddress(),
                                                                     kDispatcherMutant);
@@ -750,6 +759,7 @@ u32 KeReleaseMutant_entry(GuestPtrT<X_KMUTANT> mutant, [[maybe_unused]] u32 incr
   }
   if (abandoned) {
     mutant->header.signal_state = 1;
+    ::rex::savestate::BeforeHostWrite(&mutant->abandoned, 1);
     mutant->abandoned = 1;
     mutant->owner_thread = 0;
     return static_cast<u32>(previous);
@@ -790,6 +800,7 @@ u32 NtCreateTimer_entry(MappedU32 handle_ptr, MappedVoid obj_attributes_ptr, u32
   if (auto object = kernel::GetCurrent().GetObjectTable().Get(handle)) {
     auto* body = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_KTIMER*>(
         object.GetGuestAddress());
+    ::rex::savestate::BeforeHostWrite(&body->header, sizeof(body->header));
     body->header.type = static_cast<u8>(timer_type + kDispatcherManualResetTimer);
     body->header.process_type = static_cast<u8>(kernel::GetCurrentState().GetProcessType());
     InitializeWaitList(body->header, object.GetGuestAddress());
@@ -803,6 +814,7 @@ u32 NtCreateTimer_entry(MappedU32 handle_ptr, MappedVoid obj_attributes_ptr, u32
 
 void KeInitializeTimerEx_entry(GuestPtrT<X_KTIMER> timer_ptr, u32 timer_type, u32 proc_type) {
   kernel::GetCurrent().GetObjectTable().ForgetAddress(timer_ptr.GetGuestAddress());
+  ::rex::savestate::BeforeHostWrite(&timer_ptr->header, sizeof(timer_ptr->header));
   InitializeWaitList(timer_ptr->header, timer_ptr.GetGuestAddress());
   timer_ptr->header.type = static_cast<u8>(timer_type + kDispatcherManualResetTimer);
   timer_ptr->header.process_type = static_cast<u8>(proc_type);
@@ -846,6 +858,7 @@ u32 NtCancelTimer_entry(u32 timer_handle, GuestPtrT<u8> current_state_ptr) {
     return X_STATUS_INVALID_HANDLE;
   }
   if (current_state_ptr.GetGuestAddress() != 0) {
+    ::rex::savestate::BeforeHostWrite(current_state_ptr.GetHostPtr(), 1);
     *current_state_ptr = 0;
   }
   return timer->Cancel();
@@ -861,6 +874,7 @@ u32 ArmKeTimer(GuestPtrT<X_KTIMER> timer, i64 due_time, u32 period_ms, GuestPtrT
   }
   (void)object->Cancel();
   const u32 was_set = timer->header.inserted;
+  ::rex::savestate::BeforeHostWrite(&timer->header.inserted, 1);
   timer->header.inserted = 1;
   timer->header.signal_state = 0;
   timer->due_time = static_cast<u64>(due_time);
@@ -868,6 +882,7 @@ u32 ArmKeTimer(GuestPtrT<X_KTIMER> timer, i64 due_time, u32 period_ms, GuestPtrT
   timer->dpc = dpc.GetGuestAddress();
   if (XFAILED(object->SetDPC(runtime, timer.GetGuestAddress(), due_time, period_ms,
                              dpc.GetGuestAddress()))) {
+    ::rex::savestate::BeforeHostWrite(&timer->header.inserted, 1);
     timer->header.inserted = 0;
   }
   return was_set ? 1 : 0;
@@ -890,6 +905,7 @@ u32 KeCancelTimer_entry(GuestPtrT<X_KTIMER> timer) {
     (void)object->Cancel();
   }
   const u32 was_set = timer->header.inserted;
+  ::rex::savestate::BeforeHostWrite(&timer->header.inserted, 1);
   timer->header.inserted = 0;
   return was_set ? 1 : 0;
 }
@@ -1032,6 +1048,7 @@ static unsigned char KfRaiseIrql(kernel::GuestAddressSpace& memory, PPCContext* 
                                  unsigned char new_irql) {
   auto pcr = memory.TranslateVirtual<X_KPCR*>(static_cast<u32>(ctx->r13.u64));
   u8 old_irql = pcr->current_irql;
+  ::rex::savestate::BeforeHostWrite(&pcr->current_irql, sizeof(pcr->current_irql));
   pcr->current_irql = new_irql;
   return old_irql;
 }
@@ -1039,6 +1056,7 @@ static unsigned char KfRaiseIrql(kernel::GuestAddressSpace& memory, PPCContext* 
 static void KfLowerIrql(kernel::GuestAddressSpace& memory, PPCContext* ctx,
                         unsigned char new_irql) {
   auto pcr = memory.TranslateVirtual<X_KPCR*>(static_cast<u32>(ctx->r13.u64));
+  ::rex::savestate::BeforeHostWrite(&pcr->current_irql, sizeof(pcr->current_irql));
   pcr->current_irql = new_irql;
 }
 
@@ -1085,6 +1103,7 @@ void KeKfReleaseSpinLock(kernel::GuestAddressSpace& memory, PPCContext* ctx, X_K
 
 void KeInitializeApc(XAPC* apc, u32 thread_ptr, u32 kernel_routine, u32 rundown_routine,
                      u32 normal_routine, u32 apc_mode, u32 normal_context) {
+  ::rex::savestate::BeforeHostWrite(apc, sizeof(*apc));
   apc->thread_ptr = thread_ptr;
   apc->kernel_routine = kernel_routine;
   apc->rundown_routine = rundown_routine;
@@ -1137,6 +1156,7 @@ u32 KeInsertQueueApc(kernel::GuestAddressSpace& memory, XAPC* apc, u32 arg1, u32
       }
     }
 
+    ::rex::savestate::BeforeHostWrite(&apc->enqueued, 1);
     apc->enqueued = 1;
     result = 1;
   }
@@ -1300,6 +1320,7 @@ u32 KeRemoveQueueApc_entry(GuestPtrT<XAPC> apc) {
 
   bool result = false;
   if (apc->enqueued) {
+    ::rex::savestate::BeforeHostWrite(&apc->enqueued, 1);
     apc->enqueued = 0;
     kernel::RemoveEntryList(&apc->list_entry, mem);
     result = true;
@@ -1314,6 +1335,7 @@ u32 KiApcNormalRoutineNop_entry([[maybe_unused]] u32 unk0, [[maybe_unused]] u32 
 }
 
 void KeInitializeDpc_entry(GuestPtrT<X_KDPC> dpc, MappedVoid routine, MappedVoid context) {
+  ::rex::savestate::BeforeHostWrite(dpc.GetHostPtr(), sizeof(X_KDPC));
   dpc->Initialize(routine.GetGuestAddress(), context.GetGuestAddress());
 }
 
@@ -1351,6 +1373,7 @@ constexpr u8 kInterruptConnected = 0x01;
 void KeInitializeInterrupt_entry(GuestPtrT<X_KINTERRUPT> interrupt, u32 service_routine,
                                  u32 service_context, u32 bus_irql, u32 irql, u32 mode,
                                  u32 target_number) {
+  ::rex::savestate::BeforeHostWrite(interrupt.GetHostPtr(), sizeof(X_KINTERRUPT));
   interrupt->service_routine = service_routine;
   interrupt->service_context = service_context;
   interrupt->spin_lock = 0;
@@ -1362,11 +1385,13 @@ void KeInitializeInterrupt_entry(GuestPtrT<X_KINTERRUPT> interrupt, u32 service_
 }
 
 u32 KeConnectInterrupt_entry(GuestPtrT<X_KINTERRUPT> interrupt) {
+  ::rex::savestate::BeforeHostWrite(&interrupt->mode_connected, 1);
   std::atomic_ref<u8> state(interrupt->mode_connected);
   return (state.fetch_or(kInterruptConnected) & kInterruptConnected) ? 0 : 1;
 }
 
 u32 KeDisconnectInterrupt_entry(GuestPtrT<X_KINTERRUPT> interrupt) {
+  ::rex::savestate::BeforeHostWrite(&interrupt->mode_connected, 1);
   std::atomic_ref<u8> state(interrupt->mode_connected);
   return (state.fetch_and(static_cast<u8>(~kInterruptConnected)) & kInterruptConnected) ? 1 : 0;
 }
@@ -1526,6 +1551,7 @@ namespace {
 
 bool SListCompareExchange(GuestPtrT<X_SLIST_HEADER> plist_ptr, const X_SLIST_HEADER& expected,
                           const X_SLIST_HEADER& desired) {
+  ::rex::savestate::BeforeHostWrite(plist_ptr.GetHostPtr(), sizeof(X_SLIST_HEADER));
   std::atomic_ref<u64> header(*reinterpret_cast<u64*>(plist_ptr.GetHostPtr()));
   u64 compare = std::bit_cast<u64>(expected);
   return header.compare_exchange_strong(compare, std::bit_cast<u64>(desired));

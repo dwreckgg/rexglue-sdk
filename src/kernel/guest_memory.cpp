@@ -74,6 +74,7 @@ Result<void> GuestMemory::CopyFrom(u32 address, std::span<std::byte> out) const 
 
 Result<void> GuestMemory::CopyTo(u32 address, std::span<const std::byte> data) {
   REX_TRY(u8 * destination, state_->Resolve(address, data.size(), kernel::kMemoryProtectWrite));
+  rex::savestate::BeforeHostWrite(destination, data.size());
   std::memcpy(destination, data.data(), data.size());
   return {};
 }

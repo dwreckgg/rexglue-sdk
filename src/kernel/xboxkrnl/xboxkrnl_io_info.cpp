@@ -369,6 +369,7 @@ u32 NtQueryVolumeInformationFile_entry(u32 file_handle,
       info->component_name_max_length = static_cast<i32>(volume.component_name_max_length);
       info->name_length = static_cast<u32>(name.size());
       if (info_length >= 12 + name.size()) {
+        rex::savestate::BeforeHostWrite(info->name, name.size());
         std::memcpy(info->name, name.data(), name.size());
         out_length = offsetof(X_FILE_FS_ATTRIBUTE_INFORMATION, name) + info->name_length;
       } else {

@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <rex/gpu/cp_discard.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include <rex/pace_stats.h>
@@ -155,6 +156,23 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    * worker or the worker is not running.
    */
   void CallInThreadAndWait(rex::MoveOnlyFunction<void()> fn);
+  void QueueForNextPass(rex::MoveOnlyFunction<void()> fn);
+  bool IsWorkerRunning() const { return worker_running_.load(std::memory_order_acquire); }
+  bool InWorkerThread() const { return worker_thread_id_.load() == std::this_thread::get_id(); }
+  u32 read_ptr_index() const { return read_ptr_index_; }
+  u32 write_ptr_index() const { return write_ptr_index_.load(std::memory_order_acquire); }
+  virtual bool AwaitHostQueueIdle() { return true; }
+
+  void BeginDrainReleaseWait();
+  void EndDrainReleaseWait();
+
+  void NoteGuestSwapRecorded() { discard_tracker_.NoteSwapRecorded(); }
+  void BeginDiscard() {
+    discard_tracker_.BeginDiscard(discard_swaps_executed_.load(std::memory_order_relaxed));
+  }
+  void EndDiscard() { discard_tracker_.EndDiscard(); }
+  void ResetDiscard() { discard_tracker_.Reset(); }
+  cp_discard::DiscardStats GetDiscardStats() const { return discard_tracker_.Stats(); }
 
   virtual void ClearCaches();
   virtual void InvalidateGPUMemory();
@@ -474,7 +492,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   std::mutex pending_mutex_;
   std::queue<rex::MoveOnlyFunction<void()>> pending_fns_;
-  std::atomic<bool> has_pending_fns_{false};
+  std::atomic<size_t> pending_count_{0};
 
   bool plain_register_writes_ = true;
 
@@ -526,6 +544,15 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   void UnregisterReadbackSettingWatches();
   bool PresentBeforeVblankWait(memory::RingBuffer peek, i64 lag_wait_enter, u32 wait_poll,
                                u32 wait_ref, u32 wait_info);
+  bool PeekFollowingXeSwap(memory::RingBuffer peek, u32* out_fetch, u32* out_frontbuffer_ptr,
+                           u32* out_width, u32* out_height, u32* out_lag_swap_index) const;
+  bool IsWaitBeforeXeSwap(memory::RingBuffer peek) const;
+  bool IsDiscardingFrame();
+
+  cp_discard::DiscardTracker discard_tracker_;
+  cp_discard::DiscardTracker::LocalCache discard_cache_;
+  std::atomic<u64> discard_swaps_executed_{0};
+  std::atomic<u32> drain_release_wait_{0};
 
   std::atomic<ReadbackResolveMode> cached_readback_resolve_mode_{ReadbackResolveMode::kDisabled};
   std::atomic<bool> cached_readback_resolve_non_default_{false};

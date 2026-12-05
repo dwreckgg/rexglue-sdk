@@ -216,6 +216,8 @@ u32 kernel::TitleState::GetProcessType() const {
 
 void kernel::TitleState::SetProcessType(u32 value) {
   auto globals = memory_->TranslateVirtual<KernelGuestGlobals*>(kernel_guest_globals_);
+  rex::savestate::BeforeHostWrite(&globals->title_process.process_type,
+                                  sizeof(globals->title_process.process_type));
   globals->title_process.process_type = static_cast<u8>(value);
 }
 

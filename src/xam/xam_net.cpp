@@ -131,6 +131,7 @@ void StoreFrom(GuestPtrT<XSOCKADDR_IN> from_ptr, MappedU32 from_len, const Recei
   from.sin_family = result.from.sin_family;
   from.sin_port = result.from.sin_port;
   from.sin_addr = result.from.sin_addr;
+  rex::savestate::BeforeHostWrite(from_ptr.GetHostPtr(), std::min<u32>(*from_len, sizeof(from)));
   std::memcpy(from_ptr.GetHostPtr(), &from, std::min<u32>(*from_len, sizeof(from)));
   *from_len = result.from_len;
 }
@@ -262,6 +263,7 @@ u32 NetDll_XNetGetOpt_entry(u32 one, u32 option_id, MappedVoid buffer_ptr, Mappe
         // WSAEMSGSIZE
         return 0x2738;
       }
+      rex::savestate::BeforeHostWrite(buffer_ptr, sizeof(XNetStartupParams));
       std::memcpy(buffer_ptr, CurrentXAM().GetNetStartupParams().data(), sizeof(XNetStartupParams));
       return 0;
     default:
@@ -272,6 +274,7 @@ u32 NetDll_XNetGetOpt_entry(u32 one, u32 option_id, MappedVoid buffer_ptr, Mappe
 }
 
 u32 NetDll_XNetRandom_entry([[maybe_unused]] u32 caller, MappedVoid buffer_ptr, u32 length) {
+  rex::savestate::BeforeHostWrite(buffer_ptr, length);
   std::memset(buffer_ptr, 0xBB, length);
 
   return 0;
@@ -285,6 +288,7 @@ u32 NetDll_WSAStartup_entry([[maybe_unused]] u32 caller, u16 version,
   int ret = WSAStartup(version, &wsa_data);
 
   if (data_ptr) {
+    rex::savestate::BeforeHostWrite(data_ptr.GetHostPtr(), sizeof(X_WSADATA));
     data_ptr->version = wsa_data.wVersion;
     data_ptr->version_high = wsa_data.wHighVersion;
     std::memcpy(&data_ptr->description, wsa_data.szDescription, 0x100);
@@ -295,6 +299,7 @@ u32 NetDll_WSAStartup_entry([[maybe_unused]] u32 caller, u16 version,
 #else
   int ret = 0;
   if (data_ptr) {
+    rex::savestate::BeforeHostWrite(data_ptr.GetHostPtr(), sizeof(X_WSADATA));
     data_ptr->version = version;
     data_ptr->description[0] = '\0';
     data_ptr->system_status[0] = '\0';
@@ -375,6 +380,7 @@ u32 NetDll_WSARecvFrom_entry([[maybe_unused]] u32 caller, u32 socket_handle,
 
   ReceiveResult result;
   if (!overlapped) {
+    rex::savestate::BeforeHostWrite(buf, buf_len);
     result.received = socket->RecvFrom(buf, buf_len, 0, &result.from, &result.from_len);
     if (result.received == -1) {
       SetCallError(*socket);
@@ -629,6 +635,7 @@ u32 NetDll_XNetGetTitleXnAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADD
   addr_ptr->wPortOnline = 0;
 
   // A zero abEnet makes titles that derive random numbers from it fail.
+  rex::savestate::BeforeHostWrite(addr_ptr.GetHostPtr(), sizeof(XNADDR));
   std::memset(addr_ptr->abEnet, 0xCC, 6);
 
   std::memset(addr_ptr->abOnline, 0, 20);
@@ -664,6 +671,7 @@ u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADD
   if (!addr) {
     std::memcpy(&addr, &xn_addr->ina, sizeof(addr));
   }
+  rex::savestate::BeforeHostWrite(in_addr.GetHostPtr(), sizeof(addr));
   std::memcpy(in_addr.GetHostPtr(), &addr, sizeof(addr));
   return addr ? 0 : 1;
 }
@@ -696,6 +704,7 @@ u32 NetDll_XNetDnsLookup_entry([[maybe_unused]] u32 caller, [[maybe_unused]] Map
   if (pdns) {
     auto dns_guest = CurrentTitle().heap.SystemHeapAlloc(sizeof(XNDNS));
     auto dns = CurrentTitle().membase.TranslateVirtual<XNDNS*>(dns_guest);
+    rex::savestate::BeforeHostWrite(dns, sizeof(XNDNS));
     // A non zero status is an error.
     dns->status = 1;
     *pdns = dns_guest;
@@ -722,6 +731,7 @@ u32 NetDll_XNetQosServiceLookup_entry([[maybe_unused]] u32 caller, [[maybe_unuse
   if (pqos) {
     auto qos_guest = CurrentTitle().heap.SystemHeapAlloc(sizeof(XNQOS));
     auto qos = CurrentTitle().membase.TranslateVirtual<XNQOS*>(qos_guest);
+    rex::savestate::BeforeHostWrite(qos, sizeof(XNQOS));
     qos->count = qos->count_pending = 0;
     *pqos = qos_guest;
   }
@@ -967,6 +977,7 @@ u32 NetDll_getsockname_entry([[maybe_unused]] u32 caller, u32 socket_handle,
     return -1;
   }
   name_ptr->address_family = native_name.address_family;
+  rex::savestate::BeforeHostWrite(name_ptr->sa_data, sizeof(native_name.sa_data));
   std::memcpy(name_ptr->sa_data, native_name.sa_data, sizeof(native_name.sa_data));
   *namelen_ptr = sizeof(XSOCKADDR_IN);
   return 0;
@@ -1025,6 +1036,7 @@ u32 NetDll_accept_entry([[maybe_unused]] u32 caller, u32 socket_handle,
     return -1;
   }
   if (addr_ptr) {
+    rex::savestate::BeforeHostWrite(addr_ptr.GetHostPtr(), sizeof(XSOCKADDR));
     addr_ptr->address_family = native_addr.address_family;
     std::memcpy(addr_ptr->sa_data, native_addr.sa_data,
                 static_cast<size_t>(
@@ -1183,6 +1195,7 @@ u32 NetDll_recv_entry([[maybe_unused]] u32 caller, u32 socket_handle, MappedVoid
     return -1;
   }
 
+  rex::savestate::BeforeHostWrite(buf_ptr.GetHostPtr(), buf_len);
   const int ret = socket->Recv(buf_ptr, buf_len, flags);
   if (ret == -1) {
     SetCallError(*socket);
@@ -1210,6 +1223,7 @@ u32 NetDll_recvfrom_entry([[maybe_unused]] u32 caller, u32 socket_handle, Mapped
     native_from = *from_ptr;
   }
   u32 native_fromlen = fromlen_ptr ? fromlen_ptr.GetValue() : 0;
+  rex::savestate::BeforeHostWrite(buf_ptr.GetHostPtr(), buf_len);
   int ret;
   if (live::AddressAsked()) {
     LiveEndpoint seen;
@@ -1243,6 +1257,7 @@ u32 NetDll_recvfrom_entry([[maybe_unused]] u32 caller, u32 socket_handle, Mapped
   }
 
   if (from_ptr) {
+    rex::savestate::BeforeHostWrite(from_ptr.GetHostPtr(), sizeof(XSOCKADDR_IN));
     from_ptr->sin_family = native_from.sin_family;
     from_ptr->sin_port = native_from.sin_port;
     from_ptr->sin_addr = native_from.sin_addr;

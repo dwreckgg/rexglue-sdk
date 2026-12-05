@@ -132,4 +132,8 @@ REX_KERNEL_API int rex_audio_worker_callback(rex::u64* index);
 /** Returns how many audio clients the title registered since the program started. */
 REX_KERNEL_API rex::u32 rex_audio_registrations();
 
+/** Rollback rung-2 audio lockstep snapshot/restore (lock-free, never takes audio wait mutex). */
+REX_KERNEL_API bool rex_audio_lockstep_get(rex::u64* done, rex::u64* budget, rex::u64* lock_base);
+REX_KERNEL_API bool rex_audio_lockstep_set(rex::u64 done, rex::u64 budget, rex::u64 lock_base);
+
 }  // extern "C"

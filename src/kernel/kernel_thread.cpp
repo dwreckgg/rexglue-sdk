@@ -94,6 +94,11 @@ KernelThread::KernelThread(TitleRuntime& runtime, u32 stack_size, u32 creation_f
 }
 
 KernelThread::~KernelThread() {
+  if (rex::savestate::Enabled()) {
+    rex::savestate::NoteThreadEnded(&savestate_record_, thread_id_,
+                                    guest_thread_ ? creation_params_.start_address : 0,
+                                    stack_limit_, stack_base_);
+  }
   if (host_slot_ && !host_slot_->IsEntered()) {
     host_slot_->Leave();
   }
@@ -195,11 +200,13 @@ bool KernelThread::ForceStop() {
 
 void KernelThread::SleepFor(std::chrono::microseconds duration) {
   if (!GetBoundCurrentThread()) {
+    rex::savestate::WaitScope ss_wait(duration.count() > 0);
     rex::platform::SleepFor(duration);
     return;
   }
   const auto deadline = std::chrono::steady_clock::now() + duration;
   CheckStop();
+  rex::savestate::WaitScope ss_wait(duration.count() > 0);
   for (auto left = duration; left.count() > 0;
        left = std::chrono::duration_cast<std::chrono::microseconds>(
            deadline - std::chrono::steady_clock::now())) {
@@ -513,6 +520,14 @@ X_STATUS KernelThread::Create() {
     thread_->SetPriority(creation_params_.creation_flags & 0x20 ? 1 : 0);
   }
 
+  const u32 ss_start = guest_thread_ ? creation_params_.start_address : 0;
+  savestate_record_.kind = rex::savestate::KindOfStart(ss_start);
+  savestate_record_.kind_name = rex::savestate::KindNameOfStart(ss_start);
+  if (rex::savestate::Enabled()) {
+    rex::savestate::Count(rex::savestate::Counter::kThrNew);
+    rex::savestate::NoteThreadCreated(thread_id_, ss_start, stack_limit_, stack_base_);
+  }
+
   SetActiveCPU(cpu_index);
 
   return X_STATUS_SUCCESS;
@@ -602,6 +617,11 @@ void KernelThread::Finish(int exit_code) {
   if (main_fiber_) {
     main_fiber_->Destroy();
     main_fiber_ = nullptr;
+  }
+  if (rex::savestate::Enabled()) {
+    rex::savestate::NoteThreadEnded(&savestate_record_, thread_id_,
+                                    guest_thread_ ? creation_params_.start_address : 0,
+                                    stack_limit_, stack_base_);
   }
   ReleaseSelf();
 }
@@ -1005,6 +1025,8 @@ X_STATUS KernelThread::Resume(u32* out_suspend_count) {
   if (previous == 0) {
     return X_STATUS_SUCCESS;
   }
+  rex::savestate::BeforeHostWrite(&guest_thread->suspend_count,
+                                  sizeof(guest_thread->suspend_count));
   guest_thread->suspend_count = static_cast<u8>(previous - 1);
   if (previous > 1) {
     return X_STATUS_SUCCESS;
@@ -1029,7 +1051,12 @@ X_STATUS KernelThread::Suspend(u32* out_suspend_count) {
   if (out_suspend_count) {
     *out_suspend_count = previous;
   }
+  rex::savestate::BeforeHostWrite(&guest_thread->suspend_count,
+                                  sizeof(guest_thread->suspend_count));
   guest_thread->suspend_count = static_cast<u8>(previous + 1);
+  if (rex::savestate::Enabled()) {
+    rex::savestate::Count(rex::savestate::Counter::kSusp);
+  }
   if (previous > 0) {
     return X_STATUS_SUCCESS;
   }
@@ -1054,6 +1081,8 @@ X_STATUS KernelThread::SelfSuspend(u32* out_suspend_count) {
     if (out_suspend_count) {
       *out_suspend_count = previous;
     }
+    rex::savestate::BeforeHostWrite(&guest_thread->suspend_count,
+                                    sizeof(guest_thread->suspend_count));
     guest_thread->suspend_count = static_cast<u8>(previous + 1);
     if (previous == 0) {
       suspend_deferred_.store(true, std::memory_order_release);
@@ -1070,6 +1099,7 @@ void KernelThread::TakeDeferredSuspend() {
 }
 
 void KernelThread::WaitForResume(std::unique_lock<std::mutex>& lock) {
+  rex::savestate::WaitScope ss_wait(true);
   suspend_wait_->cv.wait(lock, [this] {
     return !suspend_deferred_.load(std::memory_order_acquire) || thread_state_->IsStopRequested();
   });
@@ -1098,7 +1128,11 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
   WriteKernelTime();
   if (alertable) {
     ObserveDelay(duration, true);
-    auto result = rex::platform::AlertableSleep(duration);
+    rex::platform::SleepResult result;
+    {
+      rex::savestate::WaitScope ss_wait(duration.count() > 0);
+      result = rex::platform::AlertableSleep(duration);
+    }
     CheckStop();
     switch (result) {
       default:

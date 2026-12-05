@@ -14,6 +14,7 @@
 
 #include "kernel/apu.h"
 #include "kernel/xma/context.h"
+#include <rex/savestate.h>
 #include "kernel/xma/decoder.h"
 #include <rex/platform/perf.h>
 #include <rex/logging/log_category.h>
@@ -102,6 +103,7 @@ X_STATUS XMADecoder::Setup() {
 }
 
 void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
+  rex::savestate::BindHostThreadKind(2, rex::savestate::kNameXmaDecoder);
   constexpr std::chrono::milliseconds kLockstepPoll{100};
   while (!stop.stop_requested()) {
     if (IsAudioLockstep()) {
@@ -109,9 +111,13 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
       // while the decode runs.
       if (paused_) {
         pause_fence_.Signal();
+        rex::savestate::WaitScope ss_wait(true);
         resume_fence_.Wait();
       }
-      rex::platform::Wait(work_event_.get(), false, kLockstepPoll);
+      {
+        rex::savestate::WaitScope ss_wait(true);
+        rex::platform::Wait(work_event_.get(), false, kLockstepPoll);
+      }
       continue;
     }
     bool did_work = false;
@@ -133,7 +139,10 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
     if (did_work) {
       continue;
     }
-    rex::platform::Wait(work_event_.get(), false);
+    {
+      rex::savestate::WaitScope ss_wait(true);
+      rex::platform::Wait(work_event_.get(), false);
+    }
   }
 }
 

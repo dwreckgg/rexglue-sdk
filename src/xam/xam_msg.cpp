@@ -144,6 +144,7 @@ u32 XamGetOverlappedResult_entry(GuestPtrT<kernel::XOVERLAPPED> overlapped_ptr,
                                         : kernel::xboxkrnl::RtlNtStatusToDosError(result);
   }
   if (kernel::XSUCCEEDED(result) && length_ptr) {
+    rex::savestate::BeforeHostWrite(length_ptr.GetHostPtr(), 4);
     *length_ptr = overlapped->length;
   }
   return result;

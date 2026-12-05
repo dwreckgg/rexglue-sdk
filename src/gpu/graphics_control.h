@@ -18,6 +18,7 @@
 #include <rex/module.h>
 #include <rex/platform.h>
 #include <rex/result.h>
+#include <rex/savestate.h>
 #include <rex/title.h>
 #include <rex/types.h>
 
@@ -85,6 +86,13 @@ REX_DECLARE_PRIVATE_INTERFACE(IGraphicsControl, 1)
    *        has ended. An empty function serves nothing.
    */
   virtual void SetUIPump(MoveOnlyFunction<bool(std::chrono::milliseconds)> serve) = 0;
+
+  // Rollback savestate GPU drain / discard controls.
+  virtual savestate::GpuDrain DrainGpu(u32 timeout_ms) = 0;
+  virtual void BeginGpuDiscard() = 0;
+  virtual void EndGpuDiscard() = 0;
+  virtual void ResetGpuDiscard() = 0;
+  virtual savestate::GpuDiscardStats GetGpuDiscardStats() const = 0;
 };
 
 }  // namespace rex::gpu

@@ -31,6 +31,7 @@
 #include <rex/kernel/types/memory.h>
 #include <rex/kernel/types/thread.h>
 #include <rex/platform/thread.h>
+#include <rex/savestate.h>
 #include <rex/types.h>
 #include <rex/utility.h>
 
@@ -286,6 +287,11 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   kernel::ThreadState* GetThreadState() { return thread_state_.get(); }
 
+  u32 GetStackLimit() const { return stack_limit_; }
+  u32 GetStackBase() const { return stack_base_; }
+  rex::savestate::ThreadRecord* GetSavestateRecord() { return &savestate_record_; }
+  const rex::savestate::ThreadRecord* GetSavestateRecord() const { return &savestate_record_; }
+
   PinCount pins; /**< Transient pins that keep the object alive while a caller uses it. */
 
  protected:
@@ -408,6 +414,7 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   std::atomic<bool> abandoned_{false};
   bool exited_ = false;
   bool handles_closed_ = false;
+  rex::savestate::ThreadRecord savestate_record_{};
 };
 
 }  // namespace rex::kernel

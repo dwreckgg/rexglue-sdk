@@ -56,7 +56,7 @@ foreach (xam_target rexxam-objects rexxam)
                VISIBILITY_INLINES_HIDDEN ON
                POSITION_INDEPENDENT_CODE ON
   )
-  target_compile_definitions(${xam_target} PRIVATE REX_BUILDING_XAM)
+  target_compile_definitions(${xam_target} PRIVATE REX_BUILDING_XAM REX_SAVESTATE_ANNOUNCE)
   target_include_directories(
     ${xam_target}
     PUBLIC $<BUILD_INTERFACE:${REXGLUE_ROOT}/include>

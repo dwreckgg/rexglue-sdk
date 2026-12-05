@@ -32,6 +32,7 @@
 
 #include <rex/assert.h>
 #include <rex/chrono.h>
+#include <rex/savestate.h>
 #include <rex/platform/perf.h>
 #include "gpu/xenos/d3d12/command_processor.h"
 #include "gpu/xenos/d3d12/pipeline_cache.h"
@@ -644,7 +645,10 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
         }
         if (await_creation_completion_event) {
           creation_request_cond_.notify_one();
-          rex::platform::Wait(creation_completion_event_.get(), false);
+          {
+            rex::savestate::WaitScope ss_wait(true);
+            rex::platform::Wait(creation_completion_event_.get(), false);
+          }
         }
       }
     }
@@ -713,7 +717,10 @@ void PipelineCache::EndSubmission() {
     }
     if (await_creation_completion_event) {
       creation_request_cond_.notify_one();
-      rex::platform::Wait(creation_completion_event_.get(), false);
+      {
+        rex::savestate::WaitScope ss_wait(true);
+        rex::platform::Wait(creation_completion_event_.get(), false);
+      }
     }
   }
 }

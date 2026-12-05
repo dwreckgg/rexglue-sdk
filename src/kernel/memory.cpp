@@ -29,6 +29,8 @@
 #include <rex/platform/perf.h>
 #include <rex/platform/exception_handler.h>
 #include <rex/logging/log_category.h>
+#include <rex/memory/map_table.h>
+#include <rex/savestate.h>
 #include <rex/math.h>
 #include <rex/bit.h>
 #include <rex/kernel/function_dispatcher.h>
@@ -498,57 +500,7 @@ bool GuestAddressSpace::Initialize() {
  *
  * The physical ranges map onto the lower 512MB, so 0xA0000000 is physical 0x00000000.
  */
-static const struct {
-  u64 virtual_address_start;
-  u64 virtual_address_end;
-  u64 target_address;
-} kViewRanges[] = {
-    {
-        0x00000000,
-        0x3FFFFFFF,
-        0x0000000000000000ull,
-    },
-    {
-        0x40000000,
-        0x7EFFFFFF,
-        0x0000000040000000ull,
-    },
-    {
-        0x7F000000,
-        0x7FFFFFFF,
-        0x0000000100000000ull,
-    },
-    {
-        0x80000000,
-        0x8FFFFFFF,
-        0x0000000080000000ull,
-    },
-    {
-        0x90000000,
-        0x9FFFFFFF,
-        0x0000000080000000ull,
-    },
-    {
-        0xA0000000,
-        0xBFFFFFFF,
-        0x0000000100000000ull,
-    },
-    {
-        0xC0000000,
-        0xDFFFFFFF,
-        0x0000000100000000ull,
-    },
-    {
-        0xE0000000,
-        0xFFFFFFFF,
-        0x0000000100001000ull,
-    },
-    {
-        0x100000000,
-        0x11FFFFFFF,
-        0x0000000100000000ull,
-    },
-};
+static constexpr auto& kViewRanges = rex::memory::map_table::kViews;
 #if REX_PLATFORM_MAC
 int GuestAddressSpace::MapViewsMac() {
   REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));
@@ -677,16 +629,21 @@ u32 GuestAddressSpace::GetPhysicalAddress(u32 address) const {
 }
 
 void GuestAddressSpace::Zero(u32 address, u32 size) const {
-  std::memset(TranslateVirtual(address), 0, size);
+  u8* pdest = TranslateVirtual(address);
+  rex::savestate::BeforeHostWrite(pdest, size);
+  std::memset(pdest, 0, size);
 }
 
 void GuestAddressSpace::Fill(u32 address, u32 size, u8 value) const {
-  std::memset(TranslateVirtual(address), value, size);
+  u8* pdest = TranslateVirtual(address);
+  rex::savestate::BeforeHostWrite(pdest, size);
+  std::memset(pdest, value, size);
 }
 
 void GuestAddressSpace::Copy(u32 dest, u32 src, u32 size) const {
   u8* pdest = TranslateVirtual(dest);
   const u8* psrc = TranslateVirtual(src);
+  rex::savestate::BeforeHostWrite(pdest, size);
   std::memcpy(pdest, psrc, size);
 }
 
@@ -1337,6 +1294,7 @@ bool BaseHeap::AllocSystemHeap(u32 size, u32 alignment, u32 allocation_type, u32
 
 bool BaseHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 allocation_type,
                           u32 protect) {
+  rex::savestate::HeapPass ss_pass;
   PendingScribble scribble(allocation_type, protect);
   const DeferredLogScope deferred_logs;
   auto reconcile_lock = AcquireHostPageReconcileLock();
@@ -1344,6 +1302,7 @@ bool BaseHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 allocat
     return false;
   }
   scribble.Add(*this, base_address, size);
+  ss_pass.Count(rex::savestate::Counter::kVaAlloc);
   return true;
 }
 
@@ -1450,11 +1409,13 @@ bool BaseHeap::AllocFixedLocked(u32 base_address, u32 size, u32 alignment, u32 a
     return false;
   }
 
+  rex::savestate::detail::TakeMemSeq();
   return true;
 }
 
 bool BaseHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 alignment,
                           u32 allocation_type, u32 protect, bool top_down, u32* out_address) {
+  rex::savestate::HeapPass ss_pass;
   PendingScribble scribble(allocation_type, protect);
   const DeferredLogScope deferred_logs;
   auto reconcile_lock = AcquireHostPageReconcileLock();
@@ -1463,6 +1424,7 @@ bool BaseHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 align
     return false;
   }
   scribble.Add(*this, *out_address, size);
+  ss_pass.Count(rex::savestate::Counter::kVaAlloc);
   return true;
 }
 
@@ -1607,14 +1569,20 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
     return false;
   }
 
+  rex::savestate::detail::TakeMemSeq();
   *out_address = heap_base_ + (start_page_number << page_size_shift_);
   return true;
 }
 
 bool BaseHeap::Decommit(u32 address, u32 size) {
+  rex::savestate::HeapPass ss_pass;
   const DeferredLogScope deferred_logs;
   auto reconcile_lock = AcquireHostPageReconcileLock();
-  return DecommitLocked(address, size);
+  if (!DecommitLocked(address, size)) {
+    return false;
+  }
+  ss_pass.Count(rex::savestate::Counter::kVaFree);
+  return true;
 }
 
 bool BaseHeap::DecommitLocked(u32 address, u32 size) {
@@ -1646,13 +1614,19 @@ bool BaseHeap::DecommitLocked(u32 address, u32 size) {
     return false;
   }
 
+  rex::savestate::detail::TakeMemSeq();
   return true;
 }
 
 bool BaseHeap::Release(u32 base_address, u32* out_region_size) {
+  rex::savestate::HeapPass ss_pass;
   const DeferredLogScope deferred_logs;
   auto reconcile_lock = AcquireHostPageReconcileLock();
-  return ReleaseLocked(base_address, out_region_size);
+  if (!ReleaseLocked(base_address, out_region_size)) {
+    return false;
+  }
+  ss_pass.Count(rex::savestate::Counter::kVaFree);
+  return true;
 }
 
 bool BaseHeap::ReleaseLocked(u32 base_address, u32* out_region_size) {
@@ -1706,13 +1680,19 @@ bool BaseHeap::ReleaseLocked(u32 base_address, u32* out_region_size) {
     return false;
   }
 
+  rex::savestate::detail::TakeMemSeq();
   return true;
 }
 
 bool BaseHeap::ReleaseRange(u32 address, u32 size, u32* out_address, u32* out_size) {
+  rex::savestate::HeapPass ss_pass;
   const DeferredLogScope deferred_logs;
   auto reconcile_lock = AcquireHostPageReconcileLock();
-  return ReleaseRangeLocked(address, size, out_address, out_size);
+  if (!ReleaseRangeLocked(address, size, out_address, out_size)) {
+    return false;
+  }
+  ss_pass.Count(rex::savestate::Counter::kVaFree);
+  return true;
 }
 
 bool BaseHeap::ReleaseRangeLocked(u32 address, u32 size, u32* out_address, u32* out_size) {
@@ -1795,7 +1775,11 @@ bool BaseHeap::ReleaseRangeLocked(u32 address, u32 size, u32* out_address, u32* 
   if (out_size) {
     *out_size = range_bytes;
   }
-  return SyncHostPageAccess(first_page, last_page);
+  if (!SyncHostPageAccess(first_page, last_page)) {
+    return false;
+  }
+  rex::savestate::detail::TakeMemSeq();
+  return true;
 }
 
 bool BaseHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect) {
@@ -2077,6 +2061,7 @@ bool PhysicalHeap::Alloc(u32 size, u32 alignment, u32 allocation_type, u32 prote
 
 bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 allocation_type,
                               u32 protect) {
+  rex::savestate::HeapPass ss_pass;
   size = rex::RoundUpNonZero(size, page_size_);
   alignment = rex::RoundUpNonZero(alignment, page_size_);
 
@@ -2128,6 +2113,7 @@ bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 all
   }
   scribble.Add(*parent_heap_, parent_base_address, size);
   scribble.Add(*this, address, size);
+  ss_pass.Count(rex::savestate::Counter::kPaAlloc);
 
   // A commit over committed pages can make a watched page writable. The watch lock comes first.
   parent_lock.unlock();
@@ -2213,6 +2199,7 @@ void PhysicalHeap::CheckSoftWatchContents(u32 system_page, bool by_protect) {
 
 bool PhysicalHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 alignment,
                               u32 allocation_type, u32 protect, bool top_down, u32* out_address) {
+  rex::savestate::HeapPass ss_pass;
   *out_address = 0;
 
   size = rex::RoundUpNonZero(size, page_size_);
@@ -2248,6 +2235,7 @@ bool PhysicalHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 a
   scribble.Add(*parent_heap_, parent_address, size);
   scribble.Add(*this, address, size);
   *out_address = address;
+  ss_pass.Count(rex::savestate::Counter::kPaAlloc);
   return true;
 }
 
@@ -2257,6 +2245,7 @@ bool PhysicalHeap::AllocSystemHeap(u32 size, u32 alignment, u32 allocation_type,
 }
 
 bool PhysicalHeap::Decommit(u32 address, u32 size) {
+  rex::savestate::HeapPass ss_pass;
   const DeferredLogScope deferred_logs;
   std::lock_guard lock(memory_->watch_mutex_);
 
@@ -2268,10 +2257,15 @@ bool PhysicalHeap::Decommit(u32 address, u32 size) {
 
   TriggerCallbacksLocked(address, size, true, true);
 
-  return BaseHeap::DecommitLocked(address, size);
+  if (!BaseHeap::DecommitLocked(address, size)) {
+    return false;
+  }
+  ss_pass.Count(rex::savestate::Counter::kPaFree);
+  return true;
 }
 
 bool PhysicalHeap::Release(u32 base_address, u32* out_region_size) {
+  rex::savestate::HeapPass ss_pass;
   const DeferredLogScope deferred_logs;
   std::lock_guard lock(memory_->watch_mutex_);
 
@@ -2287,7 +2281,11 @@ bool PhysicalHeap::Release(u32 base_address, u32* out_region_size) {
     TriggerCallbacksLocked(base_address, region_size, true, true);
   }
 
-  return BaseHeap::ReleaseLocked(base_address, out_region_size);
+  if (!BaseHeap::ReleaseLocked(base_address, out_region_size)) {
+    return false;
+  }
+  ss_pass.Count(rex::savestate::Counter::kPaFree);
+  return true;
 }
 
 /**

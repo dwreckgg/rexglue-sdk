@@ -33,8 +33,10 @@
 #include "gpu/xenos/env_switch.h"
 #include "gpu/xenos/register_copy.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
+#include <rex/gpu/cp_drain.h>
 #include <rex/gpu/early_swap.h>
 #include <rex/gpu/unlocked/scene.h>  // unlocked
+#include <rex/savestate.h>
 #include "gpu/xenos/physical_memory.h"
 #include <rex/xenos/texture.h>
 #include "gpu/xenos/sampler_info.h"
@@ -326,41 +328,45 @@ bool CommandProcessor::IsWorkerThread() {
 }
 
 bool CommandProcessor::HasPendingFns() {
-  return has_pending_fns_.load(std::memory_order_acquire);
+  return !cp_drain::PendingEmpty(pending_count_);
 }
 
 void CommandProcessor::RunPendingFns() {
-  while (has_pending_fns_.load(std::memory_order_acquire)) {
-    rex::MoveOnlyFunction<void()> fn;
-    {
-      std::lock_guard lock(pending_mutex_);
-      if (pending_fns_.empty()) {
-        has_pending_fns_.store(false, std::memory_order_release);
-        return;
-      }
-      fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
-      if (pending_fns_.empty()) {
-        has_pending_fns_.store(false, std::memory_order_release);
-      }
-    }
-    fn();
-  }
+  cp_drain::RunPendingBatch(pending_mutex_, pending_fns_, pending_count_);
 }
 
 void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
-  if (!HasPendingFns() && IsWorkerThread()) {
+  if (cp_drain::PendingEmpty(pending_count_) && IsWorkerThread()) {
     fn();
     return;
   }
-  {
-    std::lock_guard lock(pending_mutex_);
-    pending_fns_.push(std::move(fn));
-    has_pending_fns_.store(true, std::memory_order_seq_cst);
-  }
+  cp_drain::PushPending(pending_mutex_, pending_fns_, pending_count_, std::move(fn));
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   if (worker_waiting_.load(std::memory_order_seq_cst)) {
     write_ptr_index_event_->Set();
   }
+}
+
+void CommandProcessor::QueueForNextPass(rex::MoveOnlyFunction<void()> fn) {
+  cp_drain::PushPending(pending_mutex_, pending_fns_, pending_count_, std::move(fn));
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (worker_waiting_.load(std::memory_order_seq_cst)) {
+    write_ptr_index_event_->Set();
+  }
+}
+
+void CommandProcessor::BeginDrainReleaseWait() {
+  drain_release_wait_.fetch_add(1, std::memory_order_seq_cst);
+  if (register_wait_wake_event_) {
+    register_wait_wake_event_->Set();
+  }
+  if (write_ptr_index_event_ && worker_waiting_.load(std::memory_order_seq_cst)) {
+    write_ptr_index_event_->Set();
+  }
+}
+
+void CommandProcessor::EndDrainReleaseWait() {
+  drain_release_wait_.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void CommandProcessor::CallInThreadAndWait(rex::MoveOnlyFunction<void()> fn) {
@@ -423,6 +429,7 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
 }
 
 void CommandProcessor::WorkerThreadMain() {
+  rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuCommands);
   if (!SetupContext()) {
     REXGPU_FATAL("Unable to setup command processor internal state");
   }
@@ -438,7 +445,7 @@ void CommandProcessor::WorkerThreadMain() {
       constexpr u32 kIdlePauseSpins = 128;
       u32 spin_count = 0;
       while (worker_running_.load(std::memory_order_acquire) &&
-             !has_pending_fns_.load(std::memory_order_acquire) &&
+             cp_drain::PendingEmpty(pending_count_) &&
              (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
         if (spin_count < kIdlePauseSpins) {
           CpuPause();
@@ -449,20 +456,23 @@ void CommandProcessor::WorkerThreadMain() {
         worker_waiting_.store(true, std::memory_order_seq_cst);
         write_ptr_index = write_ptr_index_.load(std::memory_order_seq_cst);
         if (!worker_running_.load(std::memory_order_seq_cst) ||
-            has_pending_fns_.load(std::memory_order_seq_cst) ||
+            pending_count_.load(std::memory_order_seq_cst) != 0 ||
             (write_ptr_index != 0xBAADF00D && read_ptr_index_ != write_ptr_index)) {
           worker_waiting_.store(false, std::memory_order_release);
           break;
         }
         constexpr int kWaitTimeMs = 5;
-        rex::platform::Wait(write_ptr_index_event_.get(), true,
-                            std::chrono::milliseconds(kWaitTimeMs));
+        {
+          rex::savestate::WaitScope ss_wait(true);
+          rex::platform::Wait(write_ptr_index_event_.get(), true,
+                              std::chrono::milliseconds(kWaitTimeMs));
+        }
         worker_waiting_.store(false, std::memory_order_release);
         write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
       }
       ReturnFromWait();
       if (!worker_running_.load(std::memory_order_acquire) ||
-          has_pending_fns_.load(std::memory_order_acquire)) {
+          !cp_drain::PendingEmpty(pending_count_)) {
         continue;
       }
     }
@@ -1162,6 +1172,20 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
     pending = {};
   }
 
+  if (IsDiscardingFrame()) {
+    const bool already_counted = early_swap_.valid;
+    early_swap_.valid = false;
+    if (unlocked::Instrumented()) unlocked::ClaimWait(already_counted);
+    OnSubmitSnapshotFrameBoundary(submit_snapshot_swap_ordinal_);
+    ++counter_;
+    if (!already_counted) {
+      swap_count_.fetch_add(1, std::memory_order_release);
+    }
+    discard_swaps_executed_.fetch_add(1, std::memory_order_relaxed);
+    discard_tracker_.CountFrame();
+    return true;
+  }
+
   const bool presented_early = early_swap_.valid;
   bool matches = false;
   if (presented_early) {
@@ -1191,11 +1215,23 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   if (swap_action.count_swap) {
     swap_count_.fetch_add(1, std::memory_order_release);
   }
+  if (rex::savestate::Enabled()) {
+    discard_swaps_executed_.fetch_add(1, std::memory_order_relaxed);
+  }
   return true;
 }
 
-bool CommandProcessor::PresentBeforeVblankWait(memory::RingBuffer peek, i64 lag_wait_enter,
-                                               u32 wait_poll, u32 wait_ref, u32 wait_info) {
+bool CommandProcessor::IsDiscardingFrame() {
+  if (!rex::savestate::Enabled()) {
+    return false;
+  }
+  return discard_tracker_.IsDiscarding(
+      discard_swaps_executed_.load(std::memory_order_relaxed) + 1, &discard_cache_);
+}
+
+bool CommandProcessor::PeekFollowingXeSwap(memory::RingBuffer peek, u32* out_fetch,
+                                           u32* out_frontbuffer_ptr, u32* out_width,
+                                           u32* out_height, u32* out_lag_swap_index) const {
   auto next_packet = [&peek](u32* out_packet) {
     while (peek.GetReadCount() >= sizeof(u32)) {
       const u32 p = peek.ReadAndSwap<u32>();
@@ -1242,6 +1278,41 @@ bool CommandProcessor::PresentBeforeVblankWait(memory::RingBuffer peek, i64 lag_
   const u32 frontbuffer_width = peek.ReadAndSwap<u32>();
   const u32 frontbuffer_height = peek.ReadAndSwap<u32>();
   const u32 lag_swap_index = count >= 5 ? peek.ReadAndSwap<u32>() : 0;
+  if (out_fetch) {
+    for (u32 i = 0; i < 6; ++i) {
+      out_fetch[i] = fetch[i];
+    }
+  }
+  if (out_frontbuffer_ptr) {
+    *out_frontbuffer_ptr = frontbuffer_ptr;
+  }
+  if (out_width) {
+    *out_width = frontbuffer_width;
+  }
+  if (out_height) {
+    *out_height = frontbuffer_height;
+  }
+  if (out_lag_swap_index) {
+    *out_lag_swap_index = lag_swap_index;
+  }
+  return true;
+}
+
+bool CommandProcessor::IsWaitBeforeXeSwap(memory::RingBuffer peek) const {
+  return PeekFollowingXeSwap(peek, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
+bool CommandProcessor::PresentBeforeVblankWait(memory::RingBuffer peek, i64 lag_wait_enter,
+                                               u32 wait_poll, u32 wait_ref, u32 wait_info) {
+  u32 fetch[6] = {};
+  u32 frontbuffer_ptr = 0;
+  u32 frontbuffer_width = 0;
+  u32 frontbuffer_height = 0;
+  u32 lag_swap_index = 0;
+  if (!PeekFollowingXeSwap(peek, fetch, &frontbuffer_ptr, &frontbuffer_width, &frontbuffer_height,
+                           &lag_swap_index)) {
+    return false;
+  }
 
   if (graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
     graphics_system_->LagGpuSwapIndex() = lag_swap_index;
@@ -1366,12 +1437,46 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      if (is_memory && rex::savestate::Enabled()) {
+        const bool discard_wait = IsDiscardingFrame();
+        const bool drain_wait =
+            !discard_wait &&
+            cp_drain::ShouldReleasePreSwapWait(
+                true, false, drain_release_wait_.load(std::memory_order_seq_cst));
+        if ((discard_wait || drain_wait) && IsWaitBeforeXeSwap(*reader)) {
+          if (discard_wait) {
+            static bool logged_discard_wait = false;
+            if (!logged_discard_wait) {
+              logged_discard_wait = true;
+              REXGPU_INFO(
+                  "cp_discard: pre-swap WAIT_REG_MEM wait_info={:#x} func={} poll_addr={:#x} "
+                  "mask={:#x} ref={:#x}",
+                  wait_info, wait_info & 0x7, poll_reg_addr, mask, ref);
+            }
+          }
+          if ((wait_info & 0x7) == 0x3) {
+            const u32 next_val = (value & ~mask) | (ref & mask);
+            if ((next_val & mask) == ref) {
+              const u32 phys_addr = poll_reg_addr & ~static_cast<u32>(0x3);
+              const auto endian = static_cast<xenos::Endian>(poll_reg_addr & 0x3);
+              StoreRelease(physical_memory_, phys_addr, xenos::GPUSwap(next_val, endian));
+              NoteGuestWrite();
+              if (discard_wait) {
+                discard_tracker_.CountWait();
+              }
+              matched = true;
+              break;
+            }
+          }
+        }
+      }
       if (!lag_wait_enter && graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
         lag_wait_enter = static_cast<i64>(Clock::GetHostTickCount());
       }
       if (unlocked::Instrumented()) unlocked::NoteWaitEnter();  // unlocked: the first unmet check's stamp
       if (wait >= 0x100) {
-        if (!early_tried && graphics_system_ && graphics_system_->IsVSyncEnabled() &&
+        if (!early_tried && !IsDiscardingFrame() && graphics_system_ &&
+            graphics_system_->IsVSyncEnabled() &&
             GetXenosSettings().present_before_vblank_wait.Get() && !early_swap_.valid) {
           early_tried = true;
           uf_early = PresentBeforeVblankWait(*reader, lag_wait_enter, poll_reg_addr, ref, wait_info);  // unlocked
@@ -1381,6 +1486,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
           back_off();
         } else {
           // Woken early by the guest vblank (WakeRegisterWaits) instead of waiting out the poll.
+          rex::savestate::WaitScope ss_wait(true);
           WaitForRegisterWake(std::chrono::milliseconds(wait / 0x100));
         }
         rex::platform::SyncMemory();
@@ -1593,6 +1699,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
   if (!extents_destination) {
     return true;
   }
+  rex::savestate::DetectorNote(extents_destination, sizeof(extents),
+                               rex::savestate::DetectorSite::kCpEventWriteExt);
   memory::copy_and_swap_16_unaligned(extents_destination, extents, rex::CountOf(extents));
   NoteEmulatorWrite(address, sizeof(extents));
   NoteGuestWrite();
@@ -1641,6 +1749,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
     // Older D3D versions check ZFail.
     bool is_end_via_z_fail =
         sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+    rex::savestate::DetectorNote(sample_counts, sizeof(DepthSampleCounts),
+                                 rex::savestate::DetectorSite::kCpSampleCountsZpd);
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
@@ -1715,6 +1825,11 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
   }
 
   reader->AdvanceRead(count_remaining * sizeof(u32));
+
+  if (IsDiscardingFrame()) {
+    discard_tracker_.CountDraw();
+    return true;
+  }
 
   if (draw_succeeded) {
     auto viz_query = register_file_->Get<xenos::reg::PA_SC_VIZ_QUERY>();

@@ -102,6 +102,13 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;
   bool CaptureGuestOutput(CapturedFrame& out) override;
 
+  // Rollback savestate GPU drain / discard overrides.
+  savestate::GpuDrain DrainGpu(u32 timeout_ms) override;
+  void BeginGpuDiscard() override;
+  void EndGpuDiscard() override;
+  void ResetGpuDiscard() override;
+  savestate::GpuDiscardStats GetGpuDiscardStats() const override;
+
   // Lag-mark state shared between CommandProcessor (GPU thread), VSync thread, and Presenter.
   bool IsLagMarksEnabled() const { return lag_marks_on_.load(std::memory_order_relaxed); }
   void PushLagMark(const pace_stats::LagPresentMark& mark) const;

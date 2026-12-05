@@ -54,6 +54,11 @@ class GraphicsSystem final : public rex::gpu::IGraphicsSystem,
                    void* write_ctx) override;
   void OnSurfaceResized(u32 width, u32 height) override;
   void SetUIPump(MoveOnlyFunction<bool(std::chrono::milliseconds)> serve) override;
+  savestate::GpuDrain DrainGpu(u32 timeout_ms) override;
+  void BeginGpuDiscard() override;
+  void EndGpuDiscard() override;
+  void ResetGpuDiscard() override;
+  savestate::GpuDiscardStats GetGpuDiscardStats() const override;
 
   // IXenosTitleControl
   u64 SwapCount() const override;

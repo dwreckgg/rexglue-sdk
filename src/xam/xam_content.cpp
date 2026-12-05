@@ -382,6 +382,7 @@ u32 XamContentGetThumbnail_entry([[maybe_unused]] u32 user_index, MappedVoid con
       if (buffer_size < buffer.size()) {
         result = kernel::X_ERROR_INSUFFICIENT_BUFFER;
       } else {
+        rex::savestate::BeforeHostWrite(static_cast<u8*>(buffer_ptr), buffer.size());
         std::memcpy(static_cast<u8*>(buffer_ptr), buffer.data(), buffer.size());
       }
     }
