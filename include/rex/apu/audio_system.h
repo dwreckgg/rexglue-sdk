@@ -53,7 +53,7 @@ class REX_APU_API AudioSettings final : public SettingOwner {
   REX_SETTING(std::string, speakers, "auto",
               "Speaker layout: auto (follow the device), stereo, or surround (5.1)",
               Allowed("auto", "stereo", "surround"), kInitOnly);
-  REX_SETTING(bool, follow_speed, false,
+  REX_SETTING(bool, follow_speed, true,
               "Online: slow audio playback with the game instead of crackling");
   REX_SETTING(bool, limiter, false,
               "Apply soft peak limiter and stereo downmix make-up gain on the output mix");

@@ -30,6 +30,7 @@
 #include <rex/chrono.h>
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
+#include <rex/gpu/early_swap.h>
 #include <rex/gpu/unlocked/scene.h>  // unlocked
 #include "gpu/xenos/physical_memory.h"
 #include <rex/xenos/texture.h>
@@ -1118,9 +1119,8 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   }
   if (unlocked::Instrumented()) unlocked::ClaimWait(presented_early);  // unlocked: the waited loop's stamps, this swap's
 
-  const bool do_issue_swap = !presented_early || !matches;
-  const bool do_count_swap = !presented_early;
-  if (do_issue_swap) {
+  const early_swap::PacketAction swap_action = early_swap::AtSwapPacket(presented_early, matches);
+  if (swap_action.issue_swap) {
     IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
     if (graphics_system_) {
       graphics_system_->NotifySwap();
@@ -1132,7 +1132,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   PrefetchFrameUploads();
 
   ++counter_;
-  if (do_count_swap) {
+  if (swap_action.count_swap) {
     swap_count_.fetch_add(1, std::memory_order_release);
   }
   return true;

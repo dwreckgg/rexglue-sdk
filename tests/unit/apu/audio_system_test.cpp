@@ -661,7 +661,7 @@ REX_TEST_CASE("API serves the new audio system after the module retires", "[apu]
 }
 
 REX_TEST_CASE("the device gets exactly the samples it asks for", "[apu]") {
-  Run({{"apu.driver", "fake"}}, [](rex::apu::IAudioSystem& audio) {
+  Run({{"apu.driver", "fake"}, {"apu.follow_speed", "false"}}, [](rex::apu::IAudioSystem& audio) {
     auto stream = audio.OpenStream([] {});
     REQUIRE(stream);
     g_device.pull.SetPaused(true);
