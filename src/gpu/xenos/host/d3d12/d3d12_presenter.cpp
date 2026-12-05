@@ -20,6 +20,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include <rex/pace_stats.h>
+#include <rex/gpu/unlocked/scene.h>
 #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
 #include "gpu/xenos/host/d3d12/d3d12_provider.h"
 #include "gpu/xenos/host/d3d12/d3d12_objects.h"
@@ -543,8 +544,10 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
     ui_submission_tracker_.NextSubmission();
   }
   paint_context_.paint_submission_tracker.NextSubmission();
+  const bool present_vsync =
+      GetPaintConnectionVsync() && (rex::gpu::unlocked::ActiveRate() == 60);
   const PresentSync present_sync =
-      ChoosePresentSync(GetPaintConnectionVsync(), paint_context_.swap_chain_allows_tearing);
+      ChoosePresentSync(present_vsync, paint_context_.swap_chain_allows_tearing);
   UINT present_flags = 0;
   if (present_sync.sync_interval == 0) {
     present_flags =

@@ -105,7 +105,7 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, gpu_upload_prefetch, false,
               "Batch-upload at frame end the guest memory pages draws read two frames ago that "
               "are currently invalid");
-  REX_SETTING(bool, present_before_vblank_wait, false,
+  REX_SETTING(bool, present_before_vblank_wait, true,
               "Present a finished frame at the vblank WAIT_REG_MEM sleep when the next packet is "
               "its swap");
 
