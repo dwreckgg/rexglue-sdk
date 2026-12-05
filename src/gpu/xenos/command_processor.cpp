@@ -30,6 +30,7 @@
 #include <rex/chrono.h>
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
+#include <rex/gpu/unlocked/scene.h>  // unlocked
 #include "gpu/xenos/physical_memory.h"
 #include <rex/xenos/texture.h>
 #include "gpu/xenos/sampler_info.h"
@@ -729,6 +730,10 @@ void CommandProcessor::PrepareForWait(bool /*is_memory*/, u32 /*address*/, u32 /
 
 void CommandProcessor::ReturnFromWait(bool /*is_memory*/, u32 /*address*/, u32 /*attempt*/) {}
 
+void CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
+  rex::platform::Wait(register_wait_wake_event_.get(), false, timeout);
+}
+
 u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
   REX_PROFILE_SCOPE("gpu");
 
@@ -1109,6 +1114,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
     }
     early_swap_.valid = false;
   }
+  if (unlocked::Instrumented()) unlocked::ClaimWait(presented_early);  // unlocked: the waited loop's stamps, this swap's
 
   const bool do_issue_swap = !presented_early || !matches;
   const bool do_count_swap = !presented_early;
@@ -1230,6 +1236,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
 
   i64 lag_wait_enter = 0;
   bool early_tried = false;
+  bool uf_early = false;  // unlocked: PresentBeforeVblankWait's return in this loop (design 7 `early`)
   bool matched = false;
   u32 attempts = 0;
   const auto back_off = [&attempts] {
@@ -1290,19 +1297,19 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       if (!lag_wait_enter && graphics_system_ && graphics_system_->IsLagMarksEnabled()) {
         lag_wait_enter = static_cast<i64>(Clock::GetHostTickCount());
       }
+      if (unlocked::Instrumented()) unlocked::NoteWaitEnter();  // unlocked: the first unmet check's stamp
       if (wait >= 0x100) {
         if (!early_tried && graphics_system_ && graphics_system_->IsVSyncEnabled() &&
             GetXenosSettings().present_before_vblank_wait.Get() && !early_swap_.valid) {
           early_tried = true;
-          PresentBeforeVblankWait(*reader, lag_wait_enter, poll_reg_addr, ref, wait_info);
+          uf_early = PresentBeforeVblankWait(*reader, lag_wait_enter, poll_reg_addr, ref, wait_info);  // unlocked
         }
         PrepareForWait(is_memory, poll_reg_addr, attempts);
         if (!graphics_system_ || !graphics_system_->IsVSyncEnabled()) {
           back_off();
         } else {
           // Woken early by the guest vblank (WakeRegisterWaits) instead of waiting out the poll.
-          rex::platform::Wait(register_wait_wake_event_.get(), false,
-                              std::chrono::milliseconds(wait / 0x100));
+          WaitForRegisterWake(std::chrono::milliseconds(wait / 0x100));
         }
         rex::platform::SyncMemory();
         ReturnFromWait(is_memory, poll_reg_addr, attempts);
@@ -1316,6 +1323,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       }
     }
   } while (!matched);
+  if (unlocked::Instrumented()) unlocked::NoteWake(uf_early);  // unlocked: the wake, when this loop waited
 
   if (lag_wait_enter && graphics_system_) {
     const i64 wake = static_cast<i64>(Clock::GetHostTickCount());

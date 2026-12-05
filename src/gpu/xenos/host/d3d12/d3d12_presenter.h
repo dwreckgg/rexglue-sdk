@@ -232,6 +232,10 @@ class D3D12Presenter final : public Presenter {
    */
   std::array<std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>, kGuestOutputMailboxSize>
       guest_output_resources_;
+  // Unlocked frame rate (D8): preserves the latest real 60 Hz frame for CaptureGuestOutput without
+  // copying (swapped lazily into real_backup_resource_ only if a predicted refresh would reuse its slot).
+  std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>> real_backup_resource_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> last_real_guest_output_;
   D3D12SubmissionTracker guest_output_resource_refresher_submission_tracker_;
 
   /** Submission tracker whose indices go to UI drawers, accessed from the UI thread only. */

@@ -7,6 +7,7 @@ target_link_libraries(
             rexkernel
             rexxam
             rexxbdm
+            rexgpu
             rexapp
 )
 set_target_properties(rexsdk PROPERTIES EXPORT_NAME sdk)

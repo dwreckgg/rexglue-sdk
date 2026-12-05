@@ -38,6 +38,7 @@
 #include <rex/string/text.h>
 #include "gpu/xenos/host/d3d12/d3d12_provider.h"
 #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+#include "gpu/xenos/d3d12/unlocked_frames.h"  // unlocked
 
 namespace rex::gpu::d3d12 {
 
@@ -1263,6 +1264,10 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
 
           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                             resolve_info.copy_dest_extent_length);
+          if (unlocked::Enabled()) {  // unlocked: a resolve range of the tick (design 1, `resolve`)
+            unlocked::NoteRange(resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,  // unlocked
+                                draw_resolution_scaled);  // unlocked: Task 5b, the scaled class at scale > 1
+          }  // unlocked
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
           copied = true;

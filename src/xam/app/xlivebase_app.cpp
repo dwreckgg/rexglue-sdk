@@ -11,6 +11,7 @@
 
 #include "xam/app/xam_apps.h"
 #include <rex/logging/log_category.h>
+#include <rex/memory/virtual_memory.h>
 #include "xam/categories.h"
 #include <rex/platform/thread.h>
 #include <rex/xam/title_lifecycle.h>
@@ -53,9 +54,27 @@ kernel::X_HRESULT XLiveBaseApp::DispatchMessageSync(u32 message, u32 buffer_ptr,
       return 0x80151802;
     }
     case 0x0005800E: {
-      // Mute-list query polled every frame in online rooms; return X_E_FAIL quietly
-      // instead of spamming REXXAM_FAIL every frame.
-      return kernel::X_E_FAIL;
+      // XUserMuteListQuery:
+      //   buffer_ptr (arg1)    = { be<u32> user_index, u32 pad, be<u64> xuid, be<u32> out_result }
+      //   buffer_length (arg2) = guest pointer to be<u32> pfOnMuteList (BOOL*)
+      auto is_writable = [this](u32 guest_addr) -> bool {
+        if (!guest_addr || !membase_.GetBase()) {
+          return false;
+        }
+        size_t region_len = 0;
+        memory::PageAccess access = memory::PageAccess::kNoAccess;
+        return memory::QueryProtect(membase_.TranslateVirtual(guest_addr), region_len, access) &&
+               region_len >= sizeof(u32) &&
+               (access == memory::PageAccess::kReadWrite ||
+                access == memory::PageAccess::kExecuteReadWrite);
+      };
+      if (buffer_length && buffer_length <= 0xFFFFFFFCu && is_writable(buffer_length)) {
+        memory::store<be_u32>(membase_.TranslateVirtual(buffer_length), 0);
+      }
+      if (buffer_ptr && buffer_ptr <= 0xFFFFFFECu && is_writable(buffer_ptr + 16)) {
+        memory::store<be_u32>(buffer + 16, 0);
+      }
+      return kernel::X_E_SUCCESS;
     }
     case 0x00058020: {
       REX_XAM_STUB("CXLiveFriends::Enumerate({:08X}, {:08X})", buffer_ptr, buffer_length);

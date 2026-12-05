@@ -151,6 +151,12 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
       u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
       u32 display_aspect_ratio_y,
       rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher);
+  // Unlocked frame rate: refreshes the mailbox with a predicted intermediate frame without stamping
+  // lag_swap_index or overwriting the real frame preserved for CaptureGuestOutput.
+  bool RefreshPredictedGuestOutput(
+      u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
+      u32 display_aspect_ratio_y,
+      rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher);
 
   void AddOverlayLayer(gpu::IOverlayLayer* layer, size_t z_order) override;
   void RemoveOverlayLayer(gpu::IOverlayLayer* layer) override;
@@ -378,6 +384,9 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
 
   /** Executes the UI drawers on behalf of the painting implementations. */
   void ExecuteOverlayLayersFromUIThread(gpu::OverlayDrawContext& ui_draw_context);
+
+  bool IsPredictedRefresh() const { return is_predicted_refresh_; }
+  std::mutex& guest_output_mailbox_consumer_mutex() { return guest_output_mailbox_consumer_mutex_; }
 
   /**
    * The vsync value the current paint connection was made with. Connection and painting use it
@@ -634,7 +643,14 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   std::array<GuestOutputProperties, kGuestOutputMailboxSize> guest_output_properties_;
   /** Accessed only by refreshing, true when the last refresh contained an image. */
   bool guest_output_active_last_refresh_ = false;
+  bool is_predicted_refresh_ = false;
   std::atomic<u64> host_present_count_{0};
+
+  bool RefreshGuestOutputInternal(
+      u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
+      u32 display_aspect_ratio_y,
+      rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher,
+      bool is_predicted);
 
   /**
    * Ordered by Z order, then by time of addition.

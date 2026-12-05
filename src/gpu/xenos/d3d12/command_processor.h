@@ -46,7 +46,12 @@
 
 namespace rex::gpu::d3d12 {
 
+namespace unlocked {  // unlocked
+struct CpAccess;      // unlocked: src/gpu/xenos/d3d12/unlocked_frames.cpp reads the processor's state through it
+}  // namespace unlocked  // unlocked
+
 class D3D12CommandProcessor : public CommandProcessor {
+  friend struct unlocked::CpAccess;  // unlocked
  public:
   explicit D3D12CommandProcessor(D3D12XenosGraphicsDriver* graphics_system, const TitleInfo& info,
                                  IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
@@ -246,6 +251,7 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   void OnPrimaryBufferEnd() override;
   void PrefetchFrameUploads() override;
+  void WaitForRegisterWake(std::chrono::milliseconds timeout) override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, u32 guest_address, const u32* host_address,
                      u32 dword_count) override;

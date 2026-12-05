@@ -40,6 +40,8 @@ namespace shaders {
 D3D12Presenter::~D3D12Presenter() {
   paint_context_.AwaitSwapChainUsageCompletion();
   guest_output_resource_refresher_submission_tracker_.Shutdown();
+  last_real_guest_output_.Reset();
+  real_backup_resource_.second.Reset();
   ui_submission_tracker_.Shutdown();
 }
 
@@ -195,8 +197,14 @@ bool D3D12Presenter::DriverRefreshGuestOutput(
     bool& is_8bpc_out_ref) {
   REX_ASSERT(frontbuffer_width != 0);
   REX_ASSERT(frontbuffer_height != 0);
+  const bool is_predicted = IsPredictedRefresh();
   std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>& guest_output_resource_ref =
       guest_output_resources_[mailbox_index];
+  if (is_predicted && guest_output_resource_ref.second &&
+      guest_output_resource_ref.second == last_real_guest_output_) {
+    // Preserve the latest real 60 Hz texture for CaptureGuestOutput by swapping in the spare slot (zero GPU copy).
+    std::swap(guest_output_resource_ref, real_backup_resource_);
+  }
   if (guest_output_resource_ref.second) {
     D3D12_RESOURCE_DESC guest_output_resource_current_desc =
         guest_output_resource_ref.second->GetDesc();
@@ -235,6 +243,10 @@ bool D3D12Presenter::DriverRefreshGuestOutput(
   guest_output_resource_ref.first =
       guest_output_resource_refresher_submission_tracker_.GetCurrentSubmission();
   guest_output_resource_refresher_submission_tracker_.NextSubmission();
+  if (!is_predicted && refresher_succeeded) {
+    std::lock_guard<std::mutex> lock(guest_output_mailbox_consumer_mutex());
+    last_real_guest_output_ = guest_output_resource_ref.second;
+  }
   return refresher_succeeded;
 }
 
@@ -771,7 +783,9 @@ bool D3D12Presenter::CaptureGuestOutput(CapturedFrame& image_out) {
     u32 guest_output_mailbox_index;
     std::unique_lock<std::mutex> guest_output_consumer_lock(
         ConsumeGuestOutput(guest_output_mailbox_index, nullptr, nullptr));
-    if (guest_output_mailbox_index != UINT32_MAX) {
+    if (last_real_guest_output_) {
+      guest_output_resource = last_real_guest_output_;
+    } else if (guest_output_mailbox_index != UINT32_MAX) {
       guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
     }
   }

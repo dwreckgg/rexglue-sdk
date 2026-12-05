@@ -332,6 +332,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    * @param attempt Back-off attempt counter for this packet, as passed to PrepareForWait.
    */
   virtual void ReturnFromWait(bool is_memory = false, u32 address = 0, u32 attempt = 0);
+  virtual void WaitForRegisterWake(std::chrono::milliseconds timeout);
 
   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
   virtual void OnPrimaryBufferEnd() {}

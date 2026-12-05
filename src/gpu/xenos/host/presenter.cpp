@@ -222,6 +222,22 @@ bool Presenter::RefreshGuestOutput(
     u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
     u32 display_aspect_ratio_y,
     rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher) {
+  return RefreshGuestOutputInternal(frontbuffer_width, frontbuffer_height, display_aspect_ratio_x,
+                                    display_aspect_ratio_y, std::move(refresher), false);
+}
+
+bool Presenter::RefreshPredictedGuestOutput(
+    u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
+    u32 display_aspect_ratio_y,
+    rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher) {
+  return RefreshGuestOutputInternal(frontbuffer_width, frontbuffer_height, display_aspect_ratio_x,
+                                    display_aspect_ratio_y, std::move(refresher), true);
+}
+
+bool Presenter::RefreshGuestOutputInternal(
+    u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
+    u32 display_aspect_ratio_y,
+    rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher, bool is_predicted) {
   GuestOutputProperties& writable_properties =
       guest_output_properties_[guest_output_mailbox_writable_];
   writable_properties.frontbuffer_width = frontbuffer_width;
@@ -229,7 +245,8 @@ bool Presenter::RefreshGuestOutput(
   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
-  if (driver_.IsLagMarksEnabled()) {
+  // Predicted refreshes carry swap index 0 so lag traces still count one real present per swap.
+  if (!is_predicted && driver_.IsLagMarksEnabled()) {
     writable_properties.lag_swap_index = driver_.LagGpuSwapIndex();
     writable_properties.lag_gpu = driver_.LagGpuLastSwap();
   } else {
@@ -238,9 +255,13 @@ bool Presenter::RefreshGuestOutput(
   }
   bool is_active = writable_properties.IsActive();
   if (is_active) {
-    if (!DriverRefreshGuestOutput(guest_output_mailbox_writable_, frontbuffer_width,
-                                  frontbuffer_height, std::move(refresher),
-                                  writable_properties.is_8bpc)) {
+    is_predicted_refresh_ = is_predicted;
+    const bool refreshed = DriverRefreshGuestOutput(guest_output_mailbox_writable_,
+                                                    frontbuffer_width, frontbuffer_height,
+                                                    std::move(refresher),
+                                                    writable_properties.is_8bpc);
+    is_predicted_refresh_ = false;
+    if (!refreshed) {
       return false;
     }
     guest_output_active_last_refresh_ = true;

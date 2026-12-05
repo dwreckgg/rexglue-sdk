@@ -13,6 +13,7 @@ set(REXGLUE_INSTALL_TARGETS
     rexkernel
     rexxam
     rexxbdm
+    rexgpu
     rexapp
     rexsdk
     simde
@@ -24,7 +25,6 @@ set(REXGLUE_MODULE_TARGETS
     rexapu
     rexhid
     rexui
-    rexgpu
     rexui-sdl3
     rexapu-sdl3
     rexhid-sdl3

@@ -94,6 +94,8 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     {"d3d12.queue_priority", "gpu.d3d12.queue_priority"},
     {"gpu.debug_markers", "gpu.d3d12.debug_markers"},
     {"gpu.d3d12_adapter", "gpu.d3d12.adapter"},
+    {"unlocked_frame_rate", "gpu.unlocked_frame_rate"},
+    {"unlocked_damp", "gpu.unlocked_damp"},
     {"bind.debug", "ui.bind.debug"},
     {"bind.console", "ui.bind.console"},
     {"bind.settings", "ui.bind.settings"},

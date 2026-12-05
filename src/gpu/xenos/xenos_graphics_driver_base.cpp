@@ -29,6 +29,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/gpu/graphics_driver.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/gpu/unlocked/scene.h>  // unlocked
 #include <rex/path_settings.h>
 #include <rex/xenos/register.h>
 #include <rex/driver_context.h>
@@ -129,6 +130,14 @@ u32 XenosGraphicsDriverBase::GetResolutionScaleY() const {
 
 i32 XenosGraphicsDriverBase::GetAnisotropicOverride() const {
   return graphics_settings_ != nullptr ? graphics_settings_->anisotropic_override.Get() : 3;
+}
+
+i32 XenosGraphicsDriverBase::GetUnlockedFrameRate() const {
+  return graphics_settings_ != nullptr ? graphics_settings_->unlocked_frame_rate.Get() : 60;
+}
+
+f64 XenosGraphicsDriverBase::GetUnlockedDamp() const {
+  return graphics_settings_ != nullptr ? graphics_settings_->unlocked_damp.Get() : 1.0;
 }
 
 Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysicalMemory& memory,
@@ -276,11 +285,13 @@ void XenosGraphicsDriverBase::EnableReadPointerWriteBack(u32 ptr, u32 block_size
 
 FrameStatus XenosGraphicsDriverBase::WaitForFrame(u32 timeout_ms) {
   std::unique_lock lock(frame_mutex_);
-  frame_signal_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                         [this] { return swap_count_ != swap_seen_; });
+  frame_signal_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this] {
+    return swap_count_ != swap_seen_ || predicted_present_count_ != predicted_present_seen_;
+  });
   FrameStatus status;
   status.new_frame = swap_count_ != swap_seen_;
   swap_seen_ = swap_count_;
+  predicted_present_seen_ = predicted_present_count_;
   return status;
 }
 
@@ -288,6 +299,14 @@ void XenosGraphicsDriverBase::NotifySwap() {
   {
     std::lock_guard lock(frame_mutex_);
     ++swap_count_;
+  }
+  frame_signal_.notify_all();
+}
+
+void XenosGraphicsDriverBase::NotifyPredictedPresent() {
+  {
+    std::lock_guard lock(frame_mutex_);
+    ++predicted_present_count_;
   }
   frame_signal_.notify_all();
 }
@@ -302,6 +321,7 @@ void XenosGraphicsDriverBase::DispatchInterruptCallback(u32 source, u32 cpu) {
 }
 
 void XenosGraphicsDriverBase::MarkVblank() {
+  if (unlocked::Instrumented()) unlocked::StoreVblankStamp();  // unlocked: late_ms's guest vblank (design 7)
   if (IsLagMarksEnabled()) {
     lag_last_vblank_qpc_.store(static_cast<i64>(Clock::GetHostTickCount()),
                                std::memory_order_relaxed);

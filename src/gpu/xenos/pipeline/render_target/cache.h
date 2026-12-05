@@ -36,7 +36,12 @@
 
 namespace rex::gpu {
 
+namespace d3d12::unlocked {  // unlocked
+struct RtcAccess;            // unlocked: src/gpu/xenos/d3d12/unlocked_frames.cpp maps RT handles through it (Q3)
+}  // namespace d3d12::unlocked  // unlocked
+
 class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+  friend struct d3d12::unlocked::RtcAccess;  // unlocked: render_targets_
  public:
   /** Output merger emulation path. */
   enum class Path : u8 {

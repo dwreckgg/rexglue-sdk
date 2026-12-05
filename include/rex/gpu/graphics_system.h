@@ -48,6 +48,15 @@ class REX_GPU_API GraphicsSettings final : public SettingOwner {
   REX_SETTING(i32, anisotropic_override, 3,
               "Anisotropic filtering, -1 for the title's choice, 0 for off, 1 to 5 for 1x to 16x",
               Range{-1, 5});
+  REX_SETTING(i32, unlocked_frame_rate, 60,
+              "Unlocked frame rate: 60 = off; 120 / 240 / 0 (unlocked) = predicted frames between "
+              "60 Hz ticks (adaptive budget guard prevents slowing the 60 Hz tick). Read once at "
+              "start.",
+              kInitOnly);
+  REX_SETTING(f64, unlocked_damp, 1.0,
+              "Unlocked frame rate, dev only: damping of reversing draws, 0..1. Read once at "
+              "start.",
+              kInitOnly);
 };
 
 /**

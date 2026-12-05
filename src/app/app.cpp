@@ -26,6 +26,7 @@
 #include <rex/app_info.h>
 #include <rex/init.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/gpu/unlocked/scene.h>  // unlocked
 #include <rex/hid/input_system.h>
 #include <rex/ui/ui_system.h>
 #include <rex/string/text.h>
@@ -546,6 +547,9 @@ int App::Shutdown() {
     state.ui_control->SetResizeHandler({});
     state.ui_control->BeginStop();
   }
+  // unlocked (Task 4 B3a): the unlocked unit's exit line, before OnStop/OnShutdown arms any watchdog.
+  // It never waits: an atomic store, and at rate 60 one log line and a log flush.
+  rex::gpu::unlocked::NoteShutdownStarting();
   OnStop();
   if (state.on_init_done) {
     OnShutdown();

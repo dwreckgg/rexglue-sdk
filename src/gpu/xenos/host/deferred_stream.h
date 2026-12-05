@@ -46,6 +46,8 @@ class DeferredStream {
 
   size_t Size() const { return stream_.size(); }
 
+  const std::vector<uintmax_t>& Vector() const { return stream_; }
+
   /**
    * Appends a header and room for its arguments.
    *

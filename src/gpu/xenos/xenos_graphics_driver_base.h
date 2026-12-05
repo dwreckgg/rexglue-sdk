@@ -122,6 +122,8 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
 
   /** Reports a finished swap to WaitForFrame. Command processor thread only. */
   void NotifySwap();
+  /** Wakes WaitForFrame for a predicted intermediate frame without bumping the real swap count. */
+  void NotifyPredictedPresent();
 
   xenos::RegisterFile* GetRegisterFile() { return &register_file_; }
   CommandProcessor* GetCommandProcessor() const { return command_processor_.get(); }
@@ -155,6 +157,9 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
    * @return The anisotropic filtering level, or a negative value to follow the title.
    */
   i32 GetAnisotropicOverride() const;
+
+  i32 GetUnlockedFrameRate() const;
+  f64 GetUnlockedDamp() const;
 
   virtual void ClearCaches();
   virtual void InvalidateGPUMemory();
@@ -209,6 +214,8 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   std::condition_variable frame_signal_;
   u64 swap_count_ = 0;
   u64 swap_seen_ = 0;
+  u64 predicted_present_count_ = 0;
+  u64 predicted_present_seen_ = 0;
 
   // Lag-trace present mark ring and per-driver state (single-producer presenter, single-consumer drainer).
   static constexpr u32 kLagMarkCount = 4096;

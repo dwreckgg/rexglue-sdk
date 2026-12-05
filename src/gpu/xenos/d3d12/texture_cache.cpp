@@ -1288,7 +1288,9 @@ void D3D12TextureCache::CreateCurrentScaledResolveRangeUintPow2UAV(
 ID3D12Resource* D3D12TextureCache::RequestSwapTexture(D3D12_SHADER_RESOURCE_VIEW_DESC& srv_desc_out,
                                                       xenos::TextureFormat& format_out,
                                                       u32* width_unscaled_out,
-                                                      u32* height_unscaled_out) {
+                                                      u32* height_unscaled_out,
+                                                      u32* guest_base_address_out,
+                                                      u32* guest_base_size_out) {
   xenos::TextureFetch fetch = command_processor_.GetSwapTextureFetch();
   TextureKey key;
   GetTextureKeyFromFetchConstant(fetch, key, nullptr);
@@ -1321,6 +1323,12 @@ ID3D12Resource* D3D12TextureCache::RequestSwapTexture(D3D12_SHADER_RESOURCE_VIEW
   }
   if (height_unscaled_out) {
     *height_unscaled_out = key.GetHeight();
+  }
+  if (guest_base_address_out) {
+    *guest_base_address_out = key.base_page << 12;
+  }
+  if (guest_base_size_out) {
+    *guest_base_size_out = texture->GetGuestBaseSize();
   }
   format_out = key.format;
   return texture_resource;

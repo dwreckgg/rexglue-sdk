@@ -25,6 +25,9 @@
 namespace rex::gpu::d3d12 {
 
 class D3D12CommandProcessor;
+namespace unlocked {  // unlocked
+struct ListAccess;    // unlocked: src/gpu/xenos/d3d12/unlocked_frames.cpp walks a kept stream's commands through it
+}  // namespace unlocked  // unlocked
 
 class DeferredCommandList {
  public:
@@ -34,6 +37,9 @@ class DeferredCommandList {
   void Reset();
   void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1);
   size_t GetCommandStreamSize() const { return command_stream_.Size(); }
+
+  const std::vector<uintmax_t>& unlocked_command_stream() const { return command_stream_.Vector(); }  // unlocked: Keep
+  friend struct unlocked::ListAccess;  // unlocked: the private Command kinds and argument structs
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
                                                   D3D12_CLEAR_FLAGS clear_flags, FLOAT depth,
