@@ -2191,7 +2191,38 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
     }
   }
 
-  if (!parent_heap_->ProtectLocked(parent_address, size, protect, old_protect)) {
+  // Even when write-watched view pages require BaseHeap::ProtectLocked, parent_heap_ stays host-RW
+  // under cheap_physical_protect and does not need a redundant VirtualProtect/TLB shootdown.
+  bool skip_parent_protect = false;
+  if (CheapPhysicalProtectEnabled() && !old_protect && to_read_write && any_watched &&
+      page_size_ >= memory_->system_page_size_ &&
+      parent_heap_->page_size_ >= memory_->system_page_size_) {
+    std::lock_guard<std::recursive_mutex> parent_lock(parent_heap_->heap_mutex_);
+    const u32 new_access_rank = PageAccessRank(ToPageAccess(protect));
+    bool parent_ready = true;
+    for (u32 p = parent_start_page; p <= parent_end_page; ++p) {
+      const PageEntry& entry = parent_heap_->page_table_[p];
+      const bool cur_rw = IsProtectClassReadWrite(entry.current_protect);
+      const bool kept_writable = (entry.reserved & kHostKeptWritableBit) != 0;
+      if ((!cur_rw && !IsProtectClassRead(entry.current_protect)) ||
+          (!kept_writable && PageAccessRank(ToPageAccess(entry.current_protect)) < new_access_rank) ||
+          (!cur_rw && !kept_writable)) {
+        parent_ready = false;
+        break;
+      }
+    }
+    if (parent_ready) {
+      for (u32 p = parent_start_page; p <= parent_end_page; ++p) {
+        PageEntry entry = parent_heap_->page_table_[p];
+        entry.reserved &= ~kHostKeptWritableBit;
+        entry.current_protect = protect;
+        StorePageEntry(parent_heap_->page_table_[p], entry);
+      }
+      skip_parent_protect = true;
+    }
+  }
+
+  if (!skip_parent_protect && !parent_heap_->ProtectLocked(parent_address, size, protect, old_protect)) {
     DeferLog(rex::log::Level::kError, "PhysicalHeap::Protect failed due to parent heap failure");
     return false;
   }

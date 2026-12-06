@@ -10,6 +10,7 @@
 
 #include "rex_test.h"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -83,6 +84,40 @@ REX_TEST_CASE_METHOD(Fixture, "Enabling the read pointer write back stores the r
     }
   }
   CHECK(stored);
+  driver.DetachTitle();
+  driver.Shutdown();
+}
+
+REX_TEST_CASE_METHOD(Fixture, "WaitForGuestWriteProgress does not lose concurrent NoteGuestWrite wakeups",
+                     "[gpu]") {
+  rex::test::FakeTitleContext title(rex::test::GetTestMemory());
+  rex::test::FakeDriverContext context;
+  rex::gpu::null::NullXenosGraphicsDriver driver;
+  REQUIRE(driver.Initialize(context));
+  REQUIRE(driver.AttachTitle(rex::TitleInfo{}, title, title, title));
+
+  constexpr int kRounds = 400;
+  std::atomic<bool> stop{false};
+  std::atomic<int> timeouts{0};
+  // Drive rapid guest writes via EnableReadPointerWriteBack / WriteRegister on another thread,
+  // or directly test WaitForGuestWriteProgress via driver's title control interface.
+  // Trigger guest writes from the CP thread by toggling read-pointer writeback.
+  std::thread waiter([&] {
+    for (int i = 0; i < kRounds && !stop.load(std::memory_order_relaxed); ++i) {
+      const rex::u32 seen = driver.GetGuestWriteProgress();
+      if (!driver.WaitForGuestWriteProgress(seen, 50000 /* 50 ms */)) {
+        timeouts.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  for (int i = 0; i < kRounds * 4; ++i) {
+    driver.EnableReadPointerWriteBack(0x100, 6);
+    std::this_thread::yield();
+  }
+  stop.store(true, std::memory_order_relaxed);
+  waiter.join();
+  CHECK(timeouts.load() == 0);
+
   driver.DetachTitle();
   driver.Shutdown();
 }

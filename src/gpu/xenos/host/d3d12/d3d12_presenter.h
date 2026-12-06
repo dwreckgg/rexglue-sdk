@@ -207,6 +207,8 @@ class D3D12Presenter final : public Presenter {
     u32 swap_chain_width = 0;
     u32 swap_chain_height = 0;
     bool swap_chain_allows_tearing = false;
+    bool swap_chain_waitable = false;
+    HANDLE swap_chain_waitable_object = nullptr;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kSwapChainBufferCount> swap_chain_buffers;
   };

@@ -43,8 +43,6 @@ u32 XAudioGetSpeakerConfig_entry(MappedU32 config_ptr) {
 u32 XAudioGetVoiceCategoryVolumeChangeMask_entry(MappedVoid driver_ptr, MappedU32 out_ptr) {
   REX_ASSERT((driver_ptr.GetGuestAddress() & 0xFFFF0000) == 0x41550000);
 
-  rex::kernel::KernelThread::SleepFor(std::chrono::microseconds(1));
-
   *out_ptr = 0;
   return X_ERROR_SUCCESS;
 }

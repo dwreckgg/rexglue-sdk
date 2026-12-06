@@ -388,6 +388,7 @@ struct PassObjects {
   ComPtr<ID3D12GraphicsCommandList> present_lists[neutral::kMaxExtraPasses];
   uint64_t present_fences[neutral::kMaxExtraPasses] = {};
   HANDLE wait_timer = nullptr;
+  HANDLE fence_event = nullptr;
   UnitBuffer save_resolve, start_resolve, save_texture, start_texture, save_edram, readback;
   UnitBuffer save_scaled, start_scaled, save_downscale;  // Task 5b: the scaled class (i) and (ii)
   std::vector<RtCopy> rt_copies;
@@ -2004,6 +2005,14 @@ HANDLE EnsureWaitTimer() {
   return o.wait_timer;
 }
 
+HANDLE EnsureFenceEvent() {
+  PassObjects& o = St().obj;
+  if (!o.fence_event) {
+    o.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  }
+  return o.fence_event;
+}
+
 // AtExit only (M2): one wait on the unit's fence for the last value it signalled (the exit wait), then every object
 // goes. When the process is ended by the app's shutdown watchdog before ShutdownContext runs (B3a's reading of the
 // teardown), AtExit never runs and nothing is released: accepted (the process is gone).
@@ -2049,6 +2058,10 @@ bool ReleaseObjects() {
   if (o.wait_timer) {
     CloseHandle(o.wait_timer);
     o.wait_timer = nullptr;
+  }
+  if (o.fence_event) {
+    CloseHandle(o.fence_event);
+    o.fence_event = nullptr;
   }
   o = PassObjects();
   return true;
@@ -4558,10 +4571,26 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
       ++s.pending.next_idx;
       continue;
     }
-    // kWait: sleep on both wake_handle and high-res timer until target (or +0.5 ms if waiting for GPU fence).
+    // kWait: sleep on wake_handle, high-res timer, and (when waiting on the GPU fence past target) a D3D12
+    // fence completion event so predicted presents wake immediately on GPU completion instead of 0.5 ms polling.
     const int64_t target = neutral::SlotTarget(s.pending.ref_qpc, idx, s.pending.count, limits);
     const int64_t latest = neutral::SlotLatest(s.pending.ref_qpc, idx, s.pending.count, limits);
-    int64_t wake_at = (now < target) ? target : std::min(now + poll_step_qpc, latest + 1);
+    HANDLE fence_ev = nullptr;
+    int64_t wake_at = target;
+    if (now >= target) {
+      ID3D12Fence* fence = s.pass_fence_object;
+      HANDLE ev = fence ? EnsureFenceEvent() : nullptr;
+      if (ev) {
+        ResetEvent(ev);
+        if (SUCCEEDED(fence->SetEventOnCompletion(s.pending.fences[idx], ev))) {
+          fence_ev = ev;
+          wake_at = latest + 1;
+        }
+      }
+      if (!fence_ev) {
+        wake_at = std::min(now + poll_step_qpc, latest + 1);
+      }
+    }
     if (wake_at > timeout_end_qpc) wake_at = timeout_end_qpc;
     const int64_t delta_qpc = std::max<int64_t>(1, wake_at - now);
     const int64_t rem_ms_i = ((timeout_end_qpc - now) * 1000 + qpc_freq - 1) / qpc_freq;
@@ -4571,8 +4600,9 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
       const int64_t delta_100ns = std::max<int64_t>(1, (delta_qpc * 10000000ll) / qpc_freq);
       due.QuadPart = -delta_100ns;
       SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-      HANDLE handles[2] = {wake_handle, timer};
-      const DWORD r = WaitForMultipleObjects(2, handles, FALSE, rem_ms);
+      HANDLE handles[3] = {wake_handle, timer, fence_ev};
+      const DWORD handle_count = fence_ev ? 3u : 2u;
+      const DWORD r = WaitForMultipleObjects(handle_count, handles, FALSE, rem_ms);
       CancelWaitableTimer(timer);
       if (r == WAIT_OBJECT_0) {
         // Guest vblank woke the GPU thread: return immediately (zero added lag). Any remaining slot due before
@@ -4581,6 +4611,14 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
         return;
       }
       if (r == WAIT_TIMEOUT) {
+        return;
+      }
+    } else if (fence_ev) {
+      const DWORD sleep_ms = std::min<DWORD>(rem_ms, std::max<DWORD>(1u, DWORD((delta_qpc * 1000) / qpc_freq)));
+      HANDLE handles[2] = {wake_handle, fence_ev};
+      const DWORD r = WaitForMultipleObjects(2, handles, FALSE, sleep_ms);
+      if (r == WAIT_OBJECT_0) {
+        DrainDuePresents(cp);
         return;
       }
     } else {

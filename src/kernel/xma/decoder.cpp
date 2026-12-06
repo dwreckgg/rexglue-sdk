@@ -261,26 +261,20 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
 
   if (r >= XMARegister::Context0Kick && r <= XMARegister::Context9Kick) {
     // XMAEnableContext writes the kick registers.
+    // Decode inline in a single pass per context (no race window between Enable and Work,
+    // and no redundant wakeup of WorkerThreadMain to sweep 320 idle contexts).
     u32 base_context_id = (r - XMARegister::Context0Kick) * 32;
-    u32 kicked_value = value;
     for (int i = 0; value && i < 32; ++i, value >>= 1) {
       if (value & 1) {
         u32 context_id = base_context_id + i;
         auto& context = contexts_[context_id];
         context.Enable();
-      }
-    }
-    // Decode inline, a worker sweep would stall the audio thread 50 to 100ms in kick bursts.
-    for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
-      if (kicked_value & 1) {
-        u32 context_id = base_context_id + i;
-        auto& context = contexts_[context_id];
         if (context.Work()) {
           context.SignalWorkDone();
+          REX_PERF_INC("xma_frames_decoded");
         }
       }
     }
-    work_event_->Set();
   } else if (r >= XMARegister::Context0Lock && r <= XMARegister::Context9Lock) {
     // XMADisableContext writes the lock registers.
     u32 base_context_id = (r - XMARegister::Context0Lock) * 32;

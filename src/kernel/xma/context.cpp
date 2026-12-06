@@ -42,6 +42,9 @@ XMAContext::XMAContext()
     : work_completion_event_(rex::platform::Event::CreateAutoResetEvent(false)) {}
 
 XMAContext::~XMAContext() {
+  if (av_packet_) {
+    av_packet_free(&av_packet_);
+  }
   if (av_context_) {
     avcodec_free_context(&av_context_);
   }
@@ -117,18 +120,20 @@ bool XMAContext::Work() {
     return true;
   }
 
+  bool wrote_any = false;
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
     Decode(&data);
-    Consume(&output_rb, &data);
+    wrote_any |= (Consume(&output_rb, &data) > 0);
 
-    if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
+    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0) ||
+        data.error_status == 4) {
       break;
     }
   }
 
   data.output_buffer_write_offset = output_rb.GetWriteOffset() / kOutputBytesPerBlock;
 
-  if (output_rb.IsEmpty()) {
+  if (wrote_any && output_rb.IsEmpty()) {
     data.output_buffer_valid = 0;
   }
 
@@ -380,14 +385,13 @@ void XMAContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   fresh.input_buffer_read_offset = data.input_buffer_read_offset;
   fresh.error_status = data.error_status;
   fresh.current_buffer = data.current_buffer;
-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
 
   fresh.Store(context_ptr);
 }
 
-void XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
+u8 XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
   if (!current_frame_remaining_subframes_) {
-    return;
+    return 0;
   }
 
   const u8 effective_sdc =
@@ -411,6 +415,7 @@ void XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
 
   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write + headroom;
   current_frame_remaining_subframes_ = plan.remaining;
+  return plan.write;
 }
 
 int XMAContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
@@ -487,8 +492,6 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   }
 
   u8* current_input_buffer = GetCurrentInputBuffer(data);
-
-  input_buffer_.fill(0);
 
   const bool is_loop_end_frame = IsAtLoopEnd(*data);
 
@@ -572,6 +575,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
 
+  bool split_frame = false;
   if (packet_info.IsLastFrameInPacket()) {
     if (stream.GetBitsRemaining() < packet_info.current_frame_size) {
       const u8* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
@@ -581,21 +585,25 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
       }
       std::memcpy(input_buffer_.data() + kBytesPerPacketData, next_packet + kBytesPerPacketHeader,
                   kBytesPerPacketData);
+      split_frame = true;
     }
   }
 
   std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
 
-  stream =
-      memory::BitStream(input_buffer_.data(), size_t{kBitsPerPacket - kBitsPerPacketHeader} * 2);
+  stream = memory::BitStream(
+      input_buffer_.data(),
+      size_t{kBitsPerPacket - kBitsPerPacketHeader} * (split_frame ? 2 : 1));
   stream.SetOffset(relative_offset - kBitsPerPacketHeader);
 
-  xma_frame_.fill(0);
+  // Zero only the header + copied frame bytes + FFmpeg padding tail instead of the full 4 KiB buffer.
+  const size_t xma_zero_bytes = std::min(
+      xma_frame_.size(),
+      size_t{2} + ((size_t{packet_info.current_frame_size} + 7) / 8) + AV_INPUT_BUFFER_PADDING_SIZE);
+  std::memset(xma_frame_.data(), 0, xma_zero_bytes);
 
   const u32 padding_start =
       static_cast<u8>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size));
-
-  raw_frame_.fill(0);
 
   PrepareDecoder(data->sample_rate, static_cast<bool>(data->is_stereo));
   PreparePacket(packet_info.current_frame_size, padding_start);

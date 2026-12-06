@@ -170,9 +170,7 @@ void CommandProcessor::SetReadbackResolveOverride(std::string_view mode) {
 void CommandProcessor::NoteGuestWrite() {
   guest_write_progress_.fetch_add(1, std::memory_order_seq_cst);
   if (guest_write_waiters_.load(std::memory_order_seq_cst) > 0) {
-    {
-      std::unique_lock<std::mutex> lock(guest_write_mutex_, std::try_to_lock);
-    }
+    std::lock_guard<std::mutex> lock(guest_write_mutex_);
     guest_write_cv_.notify_all();
   }
 }
@@ -1145,6 +1143,17 @@ bool CommandProcessor::PresentBeforeVblankWait(memory::RingBuffer peek, i64 lag_
       const u32 p = peek.ReadAndSwap<u32>();
       if (p == 0 || (p >> 30) == 0x02) {
         continue;
+      }
+      if ((p >> 30) == 0x03 && !(p & 1)) {
+        const u32 op = (p >> 8) & 0x7F;
+        if (op == PM4_NOP || op == PM4_MEM_WRITE) {
+          const u32 skip_words = ((p >> 16) & 0x3FFF) + 1;
+          if (peek.GetReadCount() < skip_words * sizeof(u32)) {
+            return false;
+          }
+          peek.AdvanceRead(skip_words * sizeof(u32));
+          continue;
+        }
       }
       *out_packet = p;
       return true;

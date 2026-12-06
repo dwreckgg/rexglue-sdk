@@ -314,17 +314,11 @@ struct FPSCRRegister {
     SetCSR(csr);
   }
 
-  /** Turns on flush to zero mode and writes csr to the host without checking its current state. */
-  void EnableFlushModeUnconditional() noexcept {
-    csr |= kFlushMask;
-    SetCSR(csr);
-  }
+  /** Turns on flush to zero mode, avoiding redundant host CSR writes when already enabled. */
+  void EnableFlushModeUnconditional() noexcept { EnableFlushMode(); }
 
-  /** Turns off flush to zero mode and writes csr to the host without checking its current state. */
-  void DisableFlushModeUnconditional() noexcept {
-    csr &= ~kFlushMask;
-    SetCSR(csr);
-  }
+  /** Turns off flush to zero mode, avoiding redundant host CSR writes when already disabled. */
+  void DisableFlushModeUnconditional() noexcept { DisableFlushMode(); }
 
   /** Turns on flush to zero mode, writing csr to the host only when the mode was off. */
   void EnableFlushMode() noexcept {

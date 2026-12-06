@@ -67,3 +67,28 @@ REX_TEST_CASE("SetFlushMode does not write the host word when the mode is alread
   fpscr.SetFlushMode(true);
   CHECK(fpscr.csr == stale);
 }
+
+REX_TEST_CASE("Unconditional flush mode helpers skip redundant host CSR writes when mode matches",
+              "[ppc][fpscr]") {
+  const RestoreCSR restore;
+  rex::ppc::FPSCRRegister fpscr{};
+  fpscr.csr = fpscr.GetCSR() & ~static_cast<u32>(rex::ppc::FPSCRRegister::kFlushMask);
+  fpscr.SetCSR(fpscr.csr);
+  const u32 host_off = fpscr.GetCSR();
+  const u32 stale_off = fpscr.csr ^ rex::ppc::FPSCRRegister::Platform::kExceptionMask;
+  fpscr.csr = stale_off;
+  fpscr.DisableFlushModeUnconditional();
+  CHECK(fpscr.csr == stale_off);
+  CHECK(fpscr.GetCSR() == host_off);
+
+  fpscr.EnableFlushModeUnconditional();
+  CHECK((fpscr.GetCSR() & rex::ppc::FPSCRRegister::kFlushMask) ==
+        rex::ppc::FPSCRRegister::kFlushMask);
+  fpscr.csr = fpscr.GetCSR();
+  const u32 host_on = fpscr.GetCSR();
+  const u32 stale_on = fpscr.csr ^ rex::ppc::FPSCRRegister::Platform::kExceptionMask;
+  fpscr.csr = stale_on;
+  fpscr.EnableFlushModeUnconditional();
+  CHECK(fpscr.csr == stale_on);
+  CHECK(fpscr.GetCSR() == host_on);
+}

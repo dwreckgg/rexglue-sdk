@@ -147,3 +147,12 @@ REX_TEST_CASE("a label reached by a back edge in another mode is not assumed to 
   const std::string code = EmitFunction("join_loop", {kFadd, kFadd, kVaddfp, kBneBackTwo, kBlr});
   CHECK(Count(code, kDisable) == 2);
 }
+
+REX_TEST_CASE("bitwise FP double loads and stores do not emit flush mode transitions",
+              "[codegen][flush]") {
+  constexpr u32 kLfd = 0xC8230000;   // lfd f1, 0(r3)
+  constexpr u32 kStfd = 0xD8230008;  // stfd f1, 8(r3)
+  const std::string code = EmitFunction("lfd_stfd_between_vmx", {kVaddfp, kLfd, kStfd, kVsubfp, kBlr});
+  CHECK(Count(code, "DisableFlushMode") == 0);
+  CHECK(Count(code, kSet) == 1);
+}

@@ -236,6 +236,14 @@ class XMAContext {
     }
   }
 
+ protected:
+  void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
+                          u8* context_ptr);
+
+  /** Decoded output frame, up to two channels. */
+  std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame_;
+  u8 current_frame_remaining_subframes_ = 0;
+
  private:
   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
   static int GetSampleRate(int id);
@@ -256,7 +264,7 @@ class XMAContext {
    * @param data The context data.
    */
   void Decode(XMA_CONTEXT_DATA* data);
-  void Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
+  u8 Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
   void ClearLocked(XMA_CONTEXT_DATA* data);
   /**
@@ -269,9 +277,6 @@ class XMAContext {
   int PrepareDecoder(int sample_rate, bool is_two_channel);
   void PreparePacket(u32 frame_size, u32 frame_padding);
   bool DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet, AVFrame* av_frame) const;
-
-  void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
-                          u8* context_ptr);
 
   /**
    * Converts decoded float samples to byte swapped int16, interleaving two channels.
@@ -301,11 +306,8 @@ class XMAContext {
   std::array<u8, size_t{kBytesPerPacketData} * 2> input_buffer_;
   /** First byte holds the bit offset */
   std::array<u8, 1 + 4096> xma_frame_;
-  /** Decoded output frame, up to two channels. */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame_;
 
   i32 remaining_subframe_blocks_in_output_buffer_ = 0;
-  u8 current_frame_remaining_subframes_ = 0;
 
   /** Block-quantised loop seam sequencer (accounts for the 192-sample decoder lag). */
   XmaLoopSeam loop_seam_;
