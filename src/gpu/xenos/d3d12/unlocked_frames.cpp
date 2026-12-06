@@ -1061,7 +1061,7 @@ struct CpAccess {
         break;
     }
     e.damp = Latch().damp;
-    e.present_vsync = cp.graphics_system_ && cp.graphics_system_->IsVSyncEnabled();
+    e.present_vsync = cp.graphics_system_ && cp.graphics_system_->IsPresentVSyncEnabled();
     e.present_before_vblank_wait = cp.GetXenosSettings().present_before_vblank_wait.Get();
     return e;
   }

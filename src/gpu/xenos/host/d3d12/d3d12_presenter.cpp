@@ -65,14 +65,24 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
   u32 new_swap_chain_height =
       std::min(new_surface_height, static_cast<u32>(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION));
 
+  const bool want_waitable =
+      GetPaintConnectionVsync() && (rex::gpu::unlocked::ActiveRate() == 60);
+
   if (paint_context_.swap_chain) {
     if (was_paintable && paint_context_.swap_chain_width == new_swap_chain_width &&
-        paint_context_.swap_chain_height == new_swap_chain_height) {
+        paint_context_.swap_chain_height == new_swap_chain_height &&
+        paint_context_.swap_chain_waitable == want_waitable) {
       is_vsync_implicit_out = IsVsyncImplicit(
           ChoosePresentSync(GetPaintConnectionVsync(), paint_context_.swap_chain_allows_tearing));
       return SurfacePaintConnectResult::kSuccessUnchanged;
     }
     paint_context_.AwaitSwapChainUsageCompletion();
+    if (paint_context_.swap_chain_waitable != want_waitable) {
+      paint_context_.DestroySwapChain();
+    }
+  }
+
+  if (paint_context_.swap_chain) {
     // ResizeBuffers cannot toggle the tearing flag, so reuse the value from swap chain creation.
     for (Microsoft::WRL::ComPtr<ID3D12Resource>& swap_chain_buffer_ref :
          paint_context_.swap_chain_buffers) {
@@ -125,7 +135,8 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
             : DXGI_SCALING_STRETCH;
     swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     swap_chain_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    swap_chain_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    swap_chain_desc.Flags =
+        want_waitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
     if (provider_.GetSettings().allow_tearing.Get() && dxgi_supports_tearing_) {
       swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     }

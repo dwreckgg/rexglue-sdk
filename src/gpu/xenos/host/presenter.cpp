@@ -165,7 +165,8 @@ void Presenter::PaintFromUIThread(bool force_paint) {
       SetPaintModeFromUIThread(PaintMode::kUIThreadOnRequest);
     }
     if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable &&
-        IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsVSyncEnabled())) {
+        IsPaintConnectionVsyncStale(surface_paint_connection_vsync_,
+                                    driver_.IsPresentVSyncEnabled())) {
       surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
     }
     if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
@@ -616,7 +617,7 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
     } else {
       bool is_reconnect = IsConnectedSurfacePaintConnectionState(surface_paint_connection_state_);
       bool is_vsync_implicit = false;
-      surface_paint_connection_vsync_ = driver_.IsVSyncEnabled();
+      surface_paint_connection_vsync_ = driver_.IsPresentVSyncEnabled();
       SurfacePaintConnectResult connect_result = ConnectOrReconnectPaintingToSurfaceFromUIThread(
           *surface_, surface_width, surface_height,
           surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable,
@@ -731,7 +732,8 @@ bool Presenter::IsSurfaceOnMonitorFromUIThread() const {
 Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   REX_ASSERT(!(execute_ui_drawers && !is_in_ui_thread_paint_));
   REX_ASSERT(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
-  if (IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsVSyncEnabled())) {
+  if (IsPaintConnectionVsyncStale(surface_paint_connection_vsync_,
+                                  driver_.IsPresentVSyncEnabled())) {
     surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
     return PaintResult::kNotPresentedConnectionOutdated;
   }

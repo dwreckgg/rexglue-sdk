@@ -133,11 +133,18 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   void DispatchInterruptCallback(u32 source, u32 cpu);
 
   /**
-   * Reads gpu.vsync.
+   * Reads gpu.vsync (guest vblank pacing, 60 Hz by default).
    *
-   * @return True when presents and the vblank wait for the display refresh.
+   * @return True when the guest vblank clock paces at the title's refresh rate.
    */
   bool IsVSyncEnabled() const;
+
+  /**
+   * Reads gpu.present_vsync (host display swap chain VSync).
+   *
+   * @return True when host presentation waits for the display refresh.
+   */
+  bool IsPresentVSyncEnabled() const;
 
   /**
    * Reads gpu.resolution_scale_x.
