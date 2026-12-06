@@ -51,7 +51,8 @@ Result<GuestStack> AllocateGuestStack(GuestAddressSpace& memory, u32 size, u32 t
   }
   const u32 top = alloc_base + alloc_size;
   memory.Fill(alloc_base + kGuestStackPageSize, committed_size - tls_size, 0xBE);
-  return GuestStack{alloc_base, top - tls_size - size, top - tls_size};
+  return GuestStack{alloc_base, top - tls_size - size, top - tls_size,
+                    alloc_base + kGuestStackPageSize, top};
 }
 
 void FreeGuestStack(GuestAddressSpace& memory, u32 alloc_base) {

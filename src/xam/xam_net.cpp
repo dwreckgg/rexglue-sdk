@@ -379,8 +379,8 @@ u32 NetDll_WSARecvFrom_entry([[maybe_unused]] u32 caller, u32 socket_handle,
   const u32 buf_len = buffers->len;
 
   ReceiveResult result;
+  rex::savestate::BeforeHostWrite(buf, buf_len);
   if (!overlapped) {
-    rex::savestate::BeforeHostWrite(buf, buf_len);
     result.received = socket->RecvFrom(buf, buf_len, 0, &result.from, &result.from_len);
     if (result.received == -1) {
       SetCallError(*socket);

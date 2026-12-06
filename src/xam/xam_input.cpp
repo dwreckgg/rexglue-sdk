@@ -162,12 +162,12 @@ u32 GetKeystroke(u32& user, u32 flags, GuestPtrT<X_INPUT_KEYSTROKE> keystroke) {
     return kernel::X_ERROR_BAD_ARGUMENTS;
   }
   X_INPUT_KEYSTROKE* out = keystroke;
+  rex::savestate::BeforeHostWrite(out, sizeof(*out));
   rex::hid::IInputSystem* input = GetInput();
   if (!input) {
     *out = {};
     return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
   }
-  rex::savestate::BeforeHostWrite(out, sizeof(*out));
   return TakeInputKeystroke(*input, user, flags, *out);
 }
 

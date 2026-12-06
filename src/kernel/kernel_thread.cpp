@@ -97,7 +97,7 @@ KernelThread::~KernelThread() {
   if (rex::savestate::Enabled()) {
     rex::savestate::NoteThreadEnded(&savestate_record_, thread_id_,
                                     guest_thread_ ? creation_params_.start_address : 0,
-                                    stack_limit_, stack_base_);
+                                    stack_committed_lo_, stack_committed_hi_);
   }
   if (host_slot_ && !host_slot_->IsEntered()) {
     host_slot_->Leave();
@@ -356,6 +356,8 @@ void KernelThread::FreeStack() {
   stack_alloc_base_ = 0;
   stack_base_ = 0;
   stack_limit_ = 0;
+  stack_committed_lo_ = 0;
+  stack_committed_hi_ = 0;
 }
 
 /**
@@ -386,6 +388,8 @@ X_STATUS KernelThread::Create() {
   stack_alloc_base_ = stack->alloc_base;
   stack_limit_ = stack->limit;
   stack_base_ = stack->base;
+  stack_committed_lo_ = stack->committed_lo;
+  stack_committed_hi_ = stack->committed_hi;
 
   scratch_size_ = 4 * 16;
   scratch_address_ = GetAddressSpace()->SystemHeapAlloc(scratch_size_);
@@ -521,11 +525,14 @@ X_STATUS KernelThread::Create() {
   }
 
   const u32 ss_start = guest_thread_ ? creation_params_.start_address : 0;
-  savestate_record_.kind = rex::savestate::KindOfStart(ss_start);
-  savestate_record_.kind_name = rex::savestate::KindNameOfStart(ss_start);
+  if (guest_thread_ || savestate_record_.kind == 0) {
+    savestate_record_.kind = rex::savestate::KindOfStart(ss_start);
+    savestate_record_.kind_name = rex::savestate::KindNameOfStart(ss_start);
+  }
   if (rex::savestate::Enabled()) {
     rex::savestate::Count(rex::savestate::Counter::kThrNew);
-    rex::savestate::NoteThreadCreated(thread_id_, ss_start, stack_limit_, stack_base_);
+    rex::savestate::NoteThreadCreated(thread_id_, ss_start, stack_committed_lo_,
+                                      stack_committed_hi_);
   }
 
   SetActiveCPU(cpu_index);
@@ -613,6 +620,8 @@ void KernelThread::Finish(int exit_code) {
   GetGuestObject<X_KTHREAD>()->terminated = 1;
   RundownAPCs();
   WriteExitState(static_cast<u32>(exit_code));
+  const u32 ss_lo = stack_committed_lo_;
+  const u32 ss_hi = stack_committed_hi_;
   FreeStack();
   if (main_fiber_) {
     main_fiber_->Destroy();
@@ -621,7 +630,7 @@ void KernelThread::Finish(int exit_code) {
   if (rex::savestate::Enabled()) {
     rex::savestate::NoteThreadEnded(&savestate_record_, thread_id_,
                                     guest_thread_ ? creation_params_.start_address : 0,
-                                    stack_limit_, stack_base_);
+                                    ss_lo, ss_hi);
   }
   ReleaseSelf();
 }

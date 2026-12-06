@@ -289,6 +289,8 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   u32 GetStackLimit() const { return stack_limit_; }
   u32 GetStackBase() const { return stack_base_; }
+  u32 GetStackCommittedLo() const { return stack_committed_lo_; }
+  u32 GetStackCommittedHi() const { return stack_committed_hi_; }
   rex::savestate::ThreadRecord* GetSavestateRecord() { return &savestate_record_; }
   const rex::savestate::ThreadRecord* GetSavestateRecord() const { return &savestate_record_; }
 
@@ -316,6 +318,8 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   /** Highest stack address, where the TLS block starts, stored in the PCR and the X_KTHREAD. */
   u32 stack_base_ = 0;
   u32 stack_limit_ = 0;
+  u32 stack_committed_lo_ = 0;
+  u32 stack_committed_hi_ = 0;
   bool guest_thread_ = false;
   bool main_thread_ = false;
   std::atomic<bool> running_{false};

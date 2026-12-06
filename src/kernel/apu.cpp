@@ -126,6 +126,8 @@ Result<void> APU::Setup() {
     return 0;
   });
   thread->SetName("Audio Worker");
+  thread->GetSavestateRecord()->kind = 2;
+  thread->GetSavestateRecord()->kind_name = rex::savestate::kNameAudioWorker;
   auto launched = runtime_.GetThreadRegistry().Launch(std::move(thread));
   if (!launched) {
     worker_running_ = false;

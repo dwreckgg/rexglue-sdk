@@ -86,6 +86,7 @@ class PendingScribble : public NonCopyable {
   ~PendingScribble() {
     for (const auto& [host, size] : ranges_) {
       if (host) {
+        rex::savestate::BeforeHostWrite(host, size);
         std::memset(host, 0xCD, size);
       }
     }
@@ -2020,6 +2021,7 @@ void PhysicalHeap::Initialize(kernel::GuestAddressSpace* memory, u8* membase, He
 
 bool PhysicalHeap::Alloc(u32 size, u32 alignment, u32 allocation_type, u32 protect, bool top_down,
                          u32* out_address) {
+  rex::savestate::HeapPass ss_pass;
   *out_address = 0;
 
   // Always top down. The parent heap is bottom up, so this avoids collisions.
@@ -2056,6 +2058,7 @@ bool PhysicalHeap::Alloc(u32 size, u32 alignment, u32 allocation_type, u32 prote
   scribble.Add(*parent_heap_, parent_address, size);
   scribble.Add(*this, address, size);
   *out_address = address;
+  ss_pass.Count(rex::savestate::Counter::kPaAlloc);
   return true;
 }
 

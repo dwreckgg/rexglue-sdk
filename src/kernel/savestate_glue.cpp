@@ -29,6 +29,9 @@ using rex::kernel::KernelThread;
 using rex::kernel::TitleState;
 
 constinit std::atomic<TitleState*> g_state{nullptr};
+constinit std::atomic<uint64_t> g_discard_frames_final{0};
+constinit std::atomic<uint64_t> g_discard_draws_final{0};
+constinit std::atomic<uint64_t> g_discard_waits_final{0};
 
 bool SeamProtectOnRelease() {
   return rex::kernel::GetRuntimeSettings().protect_on_release.Get();
@@ -95,6 +98,9 @@ bool EnableFor(rex::kernel::TitleRuntime& runtime) {
   if (!Enable(setup)) {
     return false;
   }
+  g_discard_frames_final.store(0, std::memory_order_relaxed);
+  g_discard_draws_final.store(0, std::memory_order_relaxed);
+  g_discard_waits_final.store(0, std::memory_order_relaxed);
   g_state.store(&state, std::memory_order_release);
   return true;
 }
@@ -154,21 +160,26 @@ void EndGpuDiscard() {
 }
 
 GpuDiscardStats GetGpuDiscardStats() {
-  if (!Enabled()) {
-    return {};
-  }
   if (TitleState* const state = g_state.load(std::memory_order_acquire)) {
     if (rex::gpu::IGraphicsControl* const graphics = state->GetGraphicsControl()) {
       return graphics->GetGpuDiscardStats();
     }
   }
-  return {};
+  return GpuDiscardStats{
+      g_discard_frames_final.load(std::memory_order_relaxed),
+      g_discard_draws_final.load(std::memory_order_relaxed),
+      g_discard_waits_final.load(std::memory_order_relaxed),
+  };
 }
 
 void Disable() {
   detail::DisableCore(&LogDisableError);
   if (TitleState* const state = g_state.exchange(nullptr, std::memory_order_acq_rel)) {
     if (rex::gpu::IGraphicsControl* const graphics = state->GetGraphicsControl()) {
+      const GpuDiscardStats final_stats = graphics->GetGpuDiscardStats();
+      g_discard_frames_final.store(final_stats.frames, std::memory_order_relaxed);
+      g_discard_draws_final.store(final_stats.draws, std::memory_order_relaxed);
+      g_discard_waits_final.store(final_stats.waits, std::memory_order_relaxed);
       graphics->ResetGpuDiscard();
     }
   }

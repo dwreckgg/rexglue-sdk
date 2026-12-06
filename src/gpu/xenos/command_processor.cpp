@@ -438,7 +438,8 @@ void CommandProcessor::WorkerThreadMain() {
     RunPendingFns();
 
     u32 write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
-    if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
+    if (write_ptr_index == 0xBAADF00D || primary_buffer_size_ == 0 ||
+        read_ptr_index_ == write_ptr_index) {
       REX_PROFILE_SCOPE_TEXT("gpu", "rex::gpu::CommandProcessor::Stall");
       // Briefly spin with PAUSE to catch back-to-back kicks without a kernel transition, then park.
       PrepareForWait();
@@ -446,7 +447,8 @@ void CommandProcessor::WorkerThreadMain() {
       u32 spin_count = 0;
       while (worker_running_.load(std::memory_order_acquire) &&
              cp_drain::PendingEmpty(pending_count_) &&
-             (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
+             (write_ptr_index == 0xBAADF00D || primary_buffer_size_ == 0 ||
+              read_ptr_index_ == write_ptr_index)) {
         if (spin_count < kIdlePauseSpins) {
           CpuPause();
           ++spin_count;
@@ -457,7 +459,8 @@ void CommandProcessor::WorkerThreadMain() {
         write_ptr_index = write_ptr_index_.load(std::memory_order_seq_cst);
         if (!worker_running_.load(std::memory_order_seq_cst) ||
             pending_count_.load(std::memory_order_seq_cst) != 0 ||
-            (write_ptr_index != 0xBAADF00D && read_ptr_index_ != write_ptr_index)) {
+            (write_ptr_index != 0xBAADF00D && primary_buffer_size_ != 0 &&
+             read_ptr_index_ != write_ptr_index)) {
           worker_waiting_.store(false, std::memory_order_release);
           break;
         }
@@ -472,7 +475,7 @@ void CommandProcessor::WorkerThreadMain() {
       }
       ReturnFromWait();
       if (!worker_running_.load(std::memory_order_acquire) ||
-          !cp_drain::PendingEmpty(pending_count_)) {
+          !cp_drain::PendingEmpty(pending_count_) || primary_buffer_size_ == 0) {
         continue;
       }
     }

@@ -380,6 +380,8 @@ void Dispatcher::Start() {
     return 0;
   });
   thread->SetName("Kernel Dispatch");
+  thread->GetSavestateRecord()->kind = 3;
+  thread->GetSavestateRecord()->kind_name = rex::savestate::kNameKernelDispatch;
   Result<X_HANDLE> launched = runtime_.GetThreadRegistry().Launch(std::move(thread));
   if (!launched) {
     dispatch_thread_running_ = false;

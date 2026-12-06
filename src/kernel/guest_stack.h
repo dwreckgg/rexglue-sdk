@@ -36,6 +36,9 @@ struct GuestStack {
   u32 limit = 0;
   /** Highest stack address, where the TLS block starts. */
   u32 base = 0;
+  /** Page-aligned committed range [committed_lo, committed_hi) covering stack and TLS. */
+  u32 committed_lo = 0;
+  u32 committed_hi = 0;
 };
 
 /**
