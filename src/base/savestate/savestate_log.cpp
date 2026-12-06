@@ -101,6 +101,7 @@ constinit std::unique_ptr<uint64_t[]> g_logset;      // the pages armed and logg
 constinit std::unique_ptr<uint64_t[]> g_scratch;     // the next logset, built by Boundary and Load
 constinit std::unique_ptr<uint64_t[]> g_seen;        // Load's pages done
 constinit std::shared_ptr<const Bits> g_snapshot;    // a copy of g_watched, null when stale
+constinit const uint64_t* g_logset_snapshot = nullptr;   // non-null when g_logset equals this single immutable snapshot
 constinit Seams g_seams = {};
 // T9 (ruling K5): the two record seams as SetSeams last stored them, for savestate_threads.cpp, which reads them
 // without the log lock (a wait enter or leave, the kind reader inside the miss).
@@ -464,19 +465,47 @@ void DropMasksOutside() {
 }
 
 // Byte i of a page is saved when bit (i & 7) of mask[i >> 3] is set (G2-I).
+// Word-stride fast path: 512 mask bytes (each covers 8 bytes): 0x00 skips 8 bytes, 0xFF uses uint64_t.
 bool MaskedEqual(const uint8_t* live, const uint8_t* copy, const uint8_t* mask) {
-  for (uint32_t i = 0; i < kPageSize; i++) {
-    if (((mask[i >> 3] >> (i & 7)) & 1) && live[i] != copy[i]) {
-      return false;
+  for (uint32_t b = 0; b < kPageSize / 8; b++) {
+    const uint8_t m = mask[b];
+    if (m == 0) {
+      continue;
+    }
+    const uint32_t base = b << 3;
+    if (m == 0xFFu) {
+      uint64_t a = 0, c = 0;
+      std::memcpy(&a, live + base, 8);
+      std::memcpy(&c, copy + base, 8);
+      if (a != c) {
+        return false;
+      }
+      continue;
+    }
+    for (uint32_t bit = 0; bit < 8; bit++) {
+      if ((m & (1u << bit)) && live[base + bit] != copy[base + bit]) {
+        return false;
+      }
     }
   }
   return true;
 }
 
 void MaskedCopy(uint8_t* live, const uint8_t* copy, const uint8_t* mask) {
-  for (uint32_t i = 0; i < kPageSize; i++) {
-    if ((mask[i >> 3] >> (i & 7)) & 1) {
-      live[i] = copy[i];
+  for (uint32_t b = 0; b < kPageSize / 8; b++) {
+    const uint8_t m = mask[b];
+    if (m == 0) {
+      continue;
+    }
+    const uint32_t base = b << 3;
+    if (m == 0xFFu) {
+      std::memcpy(live + base, copy + base, 8);
+      continue;
+    }
+    for (uint32_t bit = 0; bit < 8; bit++) {
+      if (m & (1u << bit)) {
+        live[base + bit] = copy[base + bit];
+      }
     }
   }
 }
@@ -701,6 +730,7 @@ void Start(uint32_t window) {
   g_window = window;
   g_has_open = false;
   g_kept = 0;
+  g_logset_snapshot = nullptr;
   g_started = true;
 }
 
@@ -732,6 +762,7 @@ void Stop() {
   if (g_logset) {
     std::memset(g_logset.get(), 0, kWords * sizeof(uint64_t));
   }
+  g_logset_snapshot = nullptr;
   DropMasksOutside();  // T11s: the logged set is empty; a watched page keeps its mask, as it keeps its watch
   g_seen.reset();
   g_started = false;
@@ -758,9 +789,35 @@ void Boundary(uint32_t frame) {
     keep_old = std::min(g_kept, g_window - 1);
   }
   const uint32_t first_old = frame - keep_old;
-  UnionListed(first_old, keep_old, listed.get());
-  Rearm(closing);
-  DropMasksOutside();  // T11s (TS2): the mask of a page that left the logged set goes with it
+  bool all_same_snapshot = listed != nullptr;
+  for (uint32_t i = 0; all_same_snapshot && i < keep_old; i++) {
+    if (Ring(first_old + i).listed.get() != listed.get()) {
+      all_same_snapshot = false;
+    }
+  }
+  if (closing && keep_old > 0 && all_same_snapshot && g_logset_snapshot == listed.get()) {
+    // Fast path: g_watched and every kept frame share the exact same immutable snapshot as g_logset,
+    // so next == now (0 joins, 0 leaves, 0 masks dropped). Re-arm only pages copied by `closing`.
+    const uint64_t* const cur = g_logset.get();
+    if (closing->overflow.load(std::memory_order_acquire) != 0) {
+      for (uint32_t w = 0; w < kWords; w++) {
+        for (uint64_t bits = cur[w]; bits; bits &= bits - 1) {
+          SetPageArmed(w * 64 + uint32_t(__builtin_ctzll(bits)), true);
+        }
+      }
+    } else {
+      ForEachCopy(*closing, [&](uint32_t key, const uint8_t*) {
+        if (Has(cur, key)) {
+          SetPageArmed(key, true);
+        }
+      });
+    }
+  } else {
+    UnionListed(first_old, keep_old, listed.get());
+    Rearm(closing);
+    g_logset_snapshot = all_same_snapshot ? listed.get() : nullptr;
+    DropMasksOutside();  // T11s (TS2): the mask of a page that left the logged set goes with it
+  }
   // Drop the frames that are no longer kept, then open the new one (its ring slot may be a dropped frame's).
   if (g_has_open) {
     for (uint32_t i = 0; i < g_kept; i++) {
@@ -905,6 +962,7 @@ LoadResult Load(uint32_t frame) {
     }
     UnionListed(frame - (keep - 1), keep, nullptr);
     Rearm(&Ring(g_open));
+    g_logset_snapshot = nullptr;
     DropMasksOutside();  // T11s: a page the load took out of the logged set (watched after Boundary(frame))
     for (uint32_t f = frame + 1; f - 1 != g_open; f++) {
       Retire(Ring(f));

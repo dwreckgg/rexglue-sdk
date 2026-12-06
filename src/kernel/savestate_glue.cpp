@@ -208,6 +208,35 @@ bool CopyThreadNv(uint32_t thread_id, uint8_t* out) {
   return ok;
 }
 
+void CopyThreadsNvBatch(const uint32_t* thread_ids, uint8_t* const* outs, bool* oks, size_t count) {
+  if (!thread_ids || !outs || !oks || count == 0) {
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    oks[i] = false;
+  }
+  TitleState* const state = ActiveState();
+  if (!state) {
+    return;
+  }
+  state->GetThreadRegistryImpl().ForEachLocked([&](KernelThread* thread) {
+    if (!thread || !thread->GetThreadState() || !thread->GetThreadState()->GetContext()) {
+      return;
+    }
+    const uint32_t tid = thread->GetThreadID();
+    for (size_t i = 0; i < count; ++i) {
+      if (thread_ids[i] != tid || !outs[i]) {
+        continue;
+      }
+      const ThreadRecord rec = ReadThreadRecord(*thread->GetSavestateRecord());
+      if (NvAllowed(rec.kind)) {
+        CopyNvSet(*thread->GetThreadState()->GetContext(), outs[i]);
+        oks[i] = true;
+      }
+    }
+  });
+}
+
 bool WriteThreadNv(uint32_t thread_id, const uint8_t* in) {
   if (!in || !CutHeldByCaller()) {
     return false;
@@ -265,6 +294,59 @@ size_t ThreadCensus(ThreadRow* out, size_t capacity, size_t* ended_left_out) {
     *ended_left_out = ended;
   }
   return listed;
+}
+
+size_t ThreadCensusNoHash(ThreadRow* out, size_t capacity, size_t* ended_left_out) {
+  size_t listed = 0;
+  size_t ended = 0;
+  TitleState* const state = ActiveState();
+  if (!state) {
+    if (ended_left_out) {
+      *ended_left_out = 0;
+    }
+    return 0;
+  }
+  state->GetThreadRegistryImpl().ForEachLocked([&](KernelThread* thread) {
+    if (!thread) {
+      return;
+    }
+    const uint32_t start = thread->IsGuestThread() ? thread->GetCreationParams()->start_address : 0;
+    CensusAdd(thread->GetThreadID(), start, thread->GetGuestObject(), *thread->GetSavestateRecord(),
+              out, capacity, &listed, &ended);
+  });
+  if (ended_left_out) {
+    *ended_left_out = ended;
+  }
+  return listed;
+}
+
+void FillThreadHashes(ThreadRow* rows, size_t count) {
+  if (!rows || count == 0) {
+    return;
+  }
+  TitleState* const state = ActiveState();
+  if (!state) {
+    return;
+  }
+  state->GetThreadRegistryImpl().ForEachLocked([&](KernelThread* thread) {
+    if (!thread) {
+      return;
+    }
+    const uint32_t tid = thread->GetThreadID();
+    for (size_t i = 0; i < count; ++i) {
+      if (rows[i].id != tid) {
+        continue;
+      }
+      // Kind 1 and idle host kind 2 rows copy their full NV set directly (nv_restore = true) and
+      // skip ctx_hash in SitesDiffer; skip hashing them here unless needed.
+      const bool host_idle_kind2 =
+          rows[i].kind == 2 && rows[i].start == 0 && rows[i].site == 0 && rows[i].lr == 0;
+      if (rows[i].kind == 1 || host_idle_kind2) {
+        continue;
+      }
+      rows[i].ctx_hash = ContextHashOf(thread, rows[i].kind);
+    }
+  });
 }
 
 }  // namespace rex::savestate

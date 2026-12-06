@@ -28,6 +28,8 @@ REX_KERNEL_API bool InvalidateGpu(uint32_t guest_address, uint32_t length);
 
 // Copies / writes the non-volatile PPC register set (kNvSetBytes) for parked thread `thread_id`.
 REX_KERNEL_API bool CopyThreadNv(uint32_t thread_id, uint8_t* out);
+REX_KERNEL_API void CopyThreadsNvBatch(const uint32_t* thread_ids, uint8_t* const* outs,
+                                       bool* oks, size_t count);
 REX_KERNEL_API bool WriteThreadNv(uint32_t thread_id, const uint8_t* in);
 
 // Registers a free-running guest memory range (e.g. KeTimeStampBundle uptime) for the judge.
@@ -36,6 +38,11 @@ REX_KERNEL_API void NoteFreeRunning(uint32_t guest_address, uint32_t bytes, cons
 // Enumerates live kernel threads into `out` (up to `capacity`), optionally reporting ended count.
 REX_KERNEL_API size_t ThreadCensus(ThreadRow* out, size_t capacity,
                                    size_t* ended_left_out = nullptr);
+// Fast census for park polling: enumerates rows without hashing NV register contexts.
+REX_KERNEL_API size_t ThreadCensusNoHash(ThreadRow* out, size_t capacity,
+                                         size_t* ended_left_out = nullptr);
+// Computes ctx_hash once after parking for rows whose NV set will not be restored directly.
+REX_KERNEL_API void FillThreadHashes(ThreadRow* rows, size_t count);
 
 // Drains the command processor ring buffer and awaits submitted host GPU work (M3 pre-swap wait
 // release active while draining).
