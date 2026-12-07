@@ -293,6 +293,17 @@ void RenderTargetCache::InitializeCommon() {
   ownership_ranges_.emplace(std::piecewise_construct, std::forward_as_tuple(static_cast<u32>(0)),
                             std::forward_as_tuple(xenos::kEDRAMTileCount, RenderTargetKey(),
                                                   RenderTargetKey(), RenderTargetKey()));
+  if (settings_.draw_resolution_scale_threshold.Get() > 0) {
+    if (GetPath() != Path::kHostRenderTargets) {
+      REXGPU_WARN(
+          "draw_resolution_scale_threshold is only supported by the host render target path - "
+          "ignoring");
+    } else if (!IsDrawResolutionScaled()) {
+      REXGPU_WARN(
+          "draw_resolution_scale_threshold has no effect without gpu.resolution_scale_x/y above 1 "
+          "- ignoring");
+    }
+  }
 }
 
 void RenderTargetCache::DestroyAllRenderTargets() noexcept {
@@ -339,6 +350,27 @@ void RenderTargetCache::BeginFrame() {
   ResetAccumulatedRenderTargets();
 }
 
+bool RenderTargetCache::IsScaleNativeForPitch(u32 pitch_tiles_at_32bpp,
+                                              xenos::MSAASamples msaa_samples) const {
+  const i32 threshold_i = settings_.draw_resolution_scale_threshold.Get();
+  if (threshold_i <= 0 || !IsDrawResolutionScaled() || GetPath() != Path::kHostRenderTargets) {
+    return false;
+  }
+  const u32 pitch_pixels_tile_aligned = RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, msaa_samples);
+  return pitch_pixels_tile_aligned != 0 &&
+         pitch_pixels_tile_aligned <= static_cast<u32>(threshold_i);
+}
+
+bool RenderTargetCache::IsDrawScaleNative() const {
+  auto rb_surface_info = GetRegisterFile().Get<xenos::reg::RB_SURFACE_INFO>();
+  u32 msaa_samples_x_log2 = static_cast<u32>(rb_surface_info.msaa_samples >= xenos::MSAASamples::k4X);
+  u32 pitch_tiles_at_32bpp =
+      ((rb_surface_info.surface_pitch << msaa_samples_x_log2) +
+       (xenos::kEDRAMTileWidthSamples - 1)) /
+      xenos::kEDRAMTileWidthSamples;
+  return IsScaleNativeForPitch(pitch_tiles_at_32bpp, rb_surface_info.msaa_samples);
+}
+
 bool RenderTargetCache::Update(bool is_rasterization_done,
                                xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
                                u32 normalized_color_mask, const Shader& vertex_shader) {
@@ -367,10 +399,11 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   u32 pitch_tiles_at_32bpp =
       ((pitch_pixels << msaa_samples_x_log2) + (xenos::kEDRAMTileWidthSamples - 1)) /
       xenos::kEDRAMTileWidthSamples;
+  bool scale_native = IsScaleNativeForPitch(pitch_tiles_at_32bpp, msaa_samples);
   if (!interlock_barrier_only) {
     u32 pitch_pixels_tile_aligned_scaled = pitch_tiles_at_32bpp *
                                            (xenos::kEDRAMTileWidthSamples >> msaa_samples_x_log2) *
-                                           GetDrawResolutionScaleX();
+                                           (scale_native ? 1 : GetDrawResolutionScaleX());
     u32 max_render_target_width = GetMaxRenderTargetWidth();
     if (pitch_pixels_tile_aligned_scaled > max_render_target_width) {
       REXGPU_FAIL(false,
@@ -518,6 +551,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     rt_key.msaa_samples = msaa_samples;
     rt_key.is_depth = rt_bit_index == 0;
     rt_key.resource_format = resource_formats[rt_bit_index];
+    rt_key.scale_native = static_cast<u32>(scale_native);
     if (!interlock_barrier_only) {
       RenderTarget* render_target = GetOrCreateRenderTarget(rt_key);
       if (!render_target) {
@@ -774,6 +808,25 @@ void RenderTargetCache::GetResolveCopyDispatchesToDump(
   }
 }
 
+bool RenderTargetCache::IsResolveSourceNativeOnly(u32 base, u32 row_length, u32 rows,
+                                                  u32 pitch) const {
+  if (!IsDrawResolutionScaled() || GetPath() != Path::kHostRenderTargets) {
+    return false;
+  }
+  std::vector<ResolveCopyDumpRectangle> rectangles;
+  GetResolveCopyRectanglesToDump(base, row_length, rows, pitch, rectangles);
+  if (rectangles.empty()) {
+    return false;
+  }
+  for (const ResolveCopyDumpRectangle& rectangle : rectangles) {
+    REX_ASSERT(rectangle.render_target != nullptr);
+    if (!rectangle.render_target->GetKey().scale_native) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     const draw_state::ResolveRequest& resolve_info, Transfer::Rectangle& clear_rectangle_out,
     RenderTarget*& depth_render_target_out, std::vector<Transfer>& depth_transfers_out,
@@ -818,7 +871,8 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
                 xenos::kTexture2DCubeMaxWidthHeight);
   }
   u32 pitch_pixels = pitch_tiles_at_32bpp * (xenos::kEDRAMTileWidthSamples >> msaa_samples_x_log2);
-  u32 pitch_pixels_scaled = pitch_pixels * GetDrawResolutionScaleX();
+  bool scale_native = IsScaleNativeForPitch(pitch_tiles_at_32bpp, msaa_samples);
+  u32 pitch_pixels_scaled = pitch_pixels * (scale_native ? 1 : GetDrawResolutionScaleX());
   u32 max_render_target_width = GetMaxRenderTargetWidth();
   if (pitch_pixels_scaled > max_render_target_width) {
     REXGPU_FAIL(false,
@@ -909,6 +963,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     depth_render_target_key.msaa_samples = msaa_samples;
     depth_render_target_key.is_depth = 1;
     depth_render_target_key.resource_format = resolve_info.depth_edram_info.format;
+    depth_render_target_key.scale_native = static_cast<u32>(scale_native);
     depth_render_target = GetOrCreateRenderTarget(depth_render_target_key);
     if (!depth_render_target) {
       depth_render_target_key = RenderTargetKey();
@@ -924,6 +979,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     color_render_target_key.is_depth = 0;
     color_render_target_key.resource_format = static_cast<u32>(GetColorResourceFormat(
         static_cast<xenos::ColorRenderTargetFormat>(resolve_info.color_edram_info.format)));
+    color_render_target_key.scale_native = static_cast<u32>(scale_native);
     color_render_target = GetOrCreateRenderTarget(color_render_target_key);
     if (!color_render_target) {
       color_render_target_key = RenderTargetKey();
@@ -1006,7 +1062,8 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
   if (length_tiles == 0) {
     return false;
   }
-  bool host_depth_encoding_different = dest.is_depth && GetPath() == Path::kHostRenderTargets &&
+  bool host_depth_encoding_different = dest.is_depth && !dest.scale_native &&
+                                       GetPath() == Path::kHostRenderTargets &&
                                        IsHostDepthEncodingDifferent(dest.GetDepthFormat());
   auto would_require_transfers_in_extent = [&](u32 extent_start, u32 extent_end) -> bool {
     auto it = ownership_ranges_.lower_bound(extent_start);
@@ -1058,7 +1115,8 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, u32 start_tiles_ba
   }
   u32 dest_pitch_tiles = dest.GetPitchTiles();
   bool dest_is_64bpp = dest.Is64bpp();
-  bool host_depth_encoding_different = dest.is_depth && GetPath() == Path::kHostRenderTargets &&
+  bool host_depth_encoding_different = dest.is_depth && !dest.scale_native &&
+                                       GetPath() == Path::kHostRenderTargets &&
                                        IsHostDepthEncodingDifferent(dest.GetDepthFormat());
   auto change_ownership_in_extent = [&](u32 extent_start, u32 extent_end) {
     auto it = ownership_ranges_.lower_bound(extent_start);

@@ -71,6 +71,10 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, half_pixel_offset, true, "Enable half pixel offset");
   REX_SETTING(bool, resolve_resolution_scale_fill_half_pixel_offset, true,
               "Fill half pixel offset during resolution scale resolve");
+  REX_SETTING(i32, draw_resolution_scale_threshold, 0,
+              "Surface pitch in pixels at or below which host render targets stay at native 1x1 "
+              "resolution instead of scaling with gpu.resolution_scale_x/y. 0 disables it",
+              Range{0, 8192});
   REX_SETTING(bool, execute_unclipped_draw_vs_on_cpu, true,
               "Execute the unclipped draw vertex shader on the CPU");
   REX_SETTING(bool, execute_unclipped_draw_vs_on_cpu_with_scissor, false,

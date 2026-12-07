@@ -69,7 +69,7 @@ class DXBCShaderTranslator : public ShaderTranslator {
      * Layout version in 0xYYYYMMDD form, increased on incompatible changes to invalidate pipeline
      * storage.
      */
-    static constexpr u32 kVersion = 0x20261127;
+    static constexpr u32 kVersion = 0x20261207;
 
     // NOLINTNEXTLINE(performance-enum-size): packed key bit field, MSVC packs per type
     enum class DepthStencilMode : u32 {
@@ -120,6 +120,8 @@ class DXBCShaderTranslator : public ShaderTranslator {
       u32 dynamic_addressable_register_count : 8;
       /** Used without ROV only. */
       DepthStencilMode depth_stencil_mode : 2;
+      /** 1 when draw stays at native 1x1 resolution due to draw_resolution_scale_threshold. */
+      u32 resolution_scale_native : 1;
     } pixel;
 
     explicit Modification(u64 modification_value = 0) : value(modification_value) {
@@ -998,6 +1000,17 @@ class DXBCShaderTranslator : public ShaderTranslator {
 
   u32 draw_resolution_scale_x_;
   u32 draw_resolution_scale_y_;
+
+  u32 GetCurrentDrawResolutionScaleX() const {
+    return IsPixelShader() && GetDXBCShaderModification().pixel.resolution_scale_native
+               ? 1
+               : draw_resolution_scale_x_;
+  }
+  u32 GetCurrentDrawResolutionScaleY() const {
+    return IsPixelShader() && GetDXBCShaderModification().pixel.resolution_scale_native
+               ? 1
+               : draw_resolution_scale_y_;
+  }
 
   bool is_depth_only_pixel_shader_ = false;
 

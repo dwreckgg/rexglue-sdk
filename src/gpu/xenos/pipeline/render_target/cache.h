@@ -121,6 +121,10 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
   bool IsDrawResolutionScaled() const {
     return GetDrawResolutionScaleX() > 1 || GetDrawResolutionScaleY() > 1;
   }
+  bool IsScaleNativeForPitch(u32 pitch_tiles_at_32bpp, xenos::MSAASamples msaa_samples) const;
+  bool IsDrawScaleNative() const;
+  u32 GetDrawScaleX() const { return IsDrawScaleNative() ? 1 : GetDrawResolutionScaleX(); }
+  u32 GetDrawScaleY() const { return IsDrawScaleNative() ? 1 : GetDrawResolutionScaleY(); }
 
   /** Destroys the render targets that no EDRAM ownership range references. */
   virtual void ClearCache();
@@ -187,6 +191,8 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
       u32 is_depth : 1;
       u32 resource_format
           : xenos::kRenderTargetFormatBits; /**< Ignores blending precision and sRGB. */
+      /** 1 if kept at native 1x1 resolution due to draw_resolution_scale_threshold. */
+      u32 scale_native : 1;
     };
 
     RenderTargetKey() : key(0) { REX_STATIC_ASSERT_SIZE(*this, sizeof(key)); }
@@ -227,10 +233,18 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
     u32 GetWidth() const { return GetWidth(pitch_tiles_at_32bpp, msaa_samples); }
 
     std::string GetDebugName() const {
-      return std::format("RT @ {}t, <{}t>, {}xMSAA, {}", base_tiles, GetPitchTiles(),
-                         static_cast<u32>(1) << static_cast<u32>(msaa_samples), GetFormatName());
+      return std::format("RT @ {}t, <{}t>, {}xMSAA, {}{}", base_tiles, GetPitchTiles(),
+                         static_cast<u32>(1) << static_cast<u32>(msaa_samples), GetFormatName(),
+                         scale_native ? ", native" : "");
     }
   };
+
+  u32 GetKeyScaleX(RenderTargetKey key) const {
+    return key.scale_native ? 1 : GetDrawResolutionScaleX();
+  }
+  u32 GetKeyScaleY(RenderTargetKey key) const {
+    return key.scale_native ? 1 : GetDrawResolutionScaleY();
+  }
 
   class RenderTarget : public rex::NonCopyable {
    public:
@@ -470,6 +484,7 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
   void GetResolveCopyDispatchesToDump(u32 base, u32 row_length, u32 rows, u32 pitch,
                                       std::vector<ResolveCopyDumpRectangle>& rectangles_out,
                                       std::vector<ResolveCopyDispatch>& dispatches_out) const;
+  bool IsResolveSourceNativeOnly(u32 base, u32 row_length, u32 rows, u32 pitch) const;
 
   /**
    * Prepares the render targets and transfers for clearing in a resolve. resolve_info comes from

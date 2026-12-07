@@ -2345,8 +2345,8 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
     current_external_pipeline_ = nullptr;
   }
 
-  u32 draw_resolution_scale_x = texture_cache_->GetDrawResolutionScaleX();
-  u32 draw_resolution_scale_y = texture_cache_->GetDrawResolutionScaleY();
+  u32 draw_resolution_scale_x = render_target_cache_->GetDrawScaleX();
+  u32 draw_resolution_scale_y = render_target_cache_->GetDrawScaleY();
 
   bool convert_z_to_float24 =
       host_render_targets_used && render_target_cache_->IsDepthFloat24ConvertedInPixelShader();
@@ -2364,7 +2364,8 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
               sizeof(viewport_key.vport_regs));
   viewport_key.flags = (static_cast<u32>(convert_z_to_float24) << 0) |
                        (static_cast<u32>(host_render_targets_used) << 1) |
-                       (static_cast<u32>(ps_writes_depth) << 2);
+                       (static_cast<u32>(ps_writes_depth) << 2) |
+                       (draw_resolution_scale_x << 3) | (draw_resolution_scale_y << 6);
 
   draw_state::HostViewport viewport_info;
   if (viewport_cache_valid_ && viewport_key == previous_viewport_key_) {
@@ -2808,8 +2809,9 @@ bool D3D12CommandProcessor::IssueCopy() {
 
 bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
   u32 written_address, written_length;
+  bool is_scaled = false;
   if (!render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
-                                     written_address, written_length)) {
+                                     written_address, written_length, &is_scaled)) {
     return false;
   }
 
@@ -2821,7 +2823,6 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
     return true;
   }
 
-  bool is_scaled = texture_cache_->IsDrawResolutionScaled();
   u64 resolve_key = BuildReadbackResolveKey(written_address, written_length);
   ReadbackBuffer& rb = readback_buffers_[resolve_key];
   rb.last_used_frame = frame_current_;
@@ -3548,8 +3549,8 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
 
   bool edram_rov_used =
       render_target_cache_->GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
-  u32 draw_resolution_scale_x = texture_cache_->GetDrawResolutionScaleX();
-  u32 draw_resolution_scale_y = texture_cache_->GetDrawResolutionScaleY();
+  u32 draw_resolution_scale_x = render_target_cache_->GetDrawScaleX();
+  u32 draw_resolution_scale_y = render_target_cache_->GetDrawScaleY();
 
   // Fully overlapping render targets are not excluded, dynamic control flow may pick one of them.
   xenos::reg::RB_COLOR_INFO color_infos[4];

@@ -744,6 +744,8 @@ SPIRVShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
   }
 
   if (render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
+    modification.pixel.resolution_scale_native =
+        static_cast<u32>(render_target_cache_.IsDrawScaleNative());
     using DepthStencilMode = SPIRVShaderTranslator::Modification::DepthStencilMode;
     if (render_target_cache_.IsDepthFloat24ConvertedInPixelShader() &&
         normalized_depth_control.z_enable &&

@@ -224,6 +224,7 @@ class PipelineCache {
     u32 depth_write : 1;
     u32 stencil_enable : 1;
     u32 stencil_read_mask : 8;
+    u32 resolution_scale_native : 1;
 
     u32 stencil_write_mask : 8;
     xenos::StencilOp stencil_front_fail_op : 3;
@@ -239,7 +240,7 @@ class PipelineCache {
 
     bool operator==(const PipelineDescription&) const = default;
 
-    static constexpr u32 kVersion = 0x20210425;
+    static constexpr u32 kVersion = 0x20261207;
   });
 
   REX_PACKED_STRUCT(PipelineStoredDescription, {

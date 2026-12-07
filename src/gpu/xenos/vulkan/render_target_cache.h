@@ -105,7 +105,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    */
   bool Resolve(IPhysicalMemory& memory, VulkanSharedMemory& shared_memory,
                VulkanTextureCache& texture_cache, u32& written_address_out,
-               u32& written_length_out);
+               u32& written_length_out, bool* written_scaled_out = nullptr);
 
   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
               u32 normalized_color_mask, const Shader& vertex_shader) override;
@@ -260,6 +260,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       kResolveCopyShaders[static_cast<size_t>(draw_state::ResolveCopyShaderIndex::kCount)];
   std::array<VkPipeline, static_cast<size_t>(draw_state::ResolveCopyShaderIndex::kCount)>
       resolve_copy_pipelines_{};
+  VkPipelineLayout resolve_copy_native_pipeline_layout_ = VK_NULL_HANDLE;
+  std::array<VkPipeline, static_cast<size_t>(draw_state::ResolveCopyShaderIndex::kCount)>
+      resolve_copy_native_pipelines_{};
 
   /** On the fragment shader interlock path it only passes parameters to pipeline setup. */
   RenderPassKey last_update_render_pass_key_;
@@ -515,6 +518,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
        */
       xenos::MSAASamples host_depth_source_msaa_samples : xenos::kMSAASamplesBits;
       u32 source_resource_format : xenos::kRenderTargetFormatBits;
+      u32 dest_scale_native : 1;
+      u32 source_scale_native : 1;
 
       static_assert(static_cast<size_t>(TransferMode::kCount) <= (static_cast<size_t>(1) << 4));
       /**
@@ -620,6 +625,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
        * Depth buffers have an additional stencil SRV.
        */
       u32 is_depth : 1;
+      u32 source_scale_native : 1;
+      u32 native_layout : 1;
     };
 
     DumpPipelineKey() : key(0) { REX_STATIC_ASSERT_SIZE(*this, sizeof(key)); }
@@ -791,7 +798,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkPipeline GetDirectResolvePipeline(DirectResolvePipelineKey key);
   bool TryDirectResolve(const draw_state::ResolveRequest& resolve_info,
                         draw_state::ResolveCopyShaderIndex copy_shader,
-                        bool draw_resolution_scaled);
+                        bool draw_resolution_scaled, bool native_layout);
 
   /**
    * Writes the host render target contents inside the dump rectangles to edram_buffer_.
@@ -801,7 +808,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    * @param dump_pitch Row pitch in tiles.
    * @return True on success.
    */
-  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
+  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch,
+                         bool native_layout);
 
   bool gamma_render_target_as_unorm16_ = false;
 

@@ -89,7 +89,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
    * @param written_length_out Receives the length of the written range.
    */
   bool Resolve(IPhysicalMemory& memory, D3D12SharedMemory& shared_memory,
-               D3D12TextureCache& texture_cache, u32& written_address_out, u32& written_length_out);
+               D3D12TextureCache& texture_cache, u32& written_address_out, u32& written_length_out,
+               bool* written_scaled_out = nullptr);
 
   bool IsGammaRenderTargetAsUnorm16() const { return gamma_render_target_as_unorm16_; }
 
@@ -186,6 +187,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       kResolveCopyShaders[static_cast<size_t>(draw_state::ResolveCopyShaderIndex::kCount)];
   ID3D12PipelineState*
       resolve_copy_pipelines_[static_cast<size_t>(draw_state::ResolveCopyShaderIndex::kCount)] = {};
+  ID3D12RootSignature* resolve_copy_native_root_signature_ = nullptr;
+  ID3D12PipelineState*
+      resolve_copy_native_pipelines_[static_cast<size_t>(draw_state::ResolveCopyShaderIndex::kCount)] =
+          {};
 
   class D3D12RenderTarget final : public RenderTarget {
    public:
@@ -385,6 +390,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
        * source does.
        */
       u32 host_depth_source_is_copy : 1;
+      u32 dest_scale_native : 1;
+      u32 source_scale_native : 1;
 
       // Last because it affects the root signature, extended by a stencil SRV for depth.
       static_assert(static_cast<size_t>(TransferMode::kCount) <= (static_cast<size_t>(1) << 3));
@@ -465,6 +472,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       u32 resource_format : 4;
       // Last because it affects the root signature, extended by a stencil SRV for depth.
       u32 is_depth : 1;
+      u32 source_scale_native : 1;
+      u32 native_layout : 1;
     };
 
     DumpPipelineKey() : key(0) { REX_STATIC_ASSERT_SIZE(*this, sizeof(key)); }
@@ -631,7 +640,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   ID3D12PipelineState* GetOrCreateDirectResolvePipeline(DirectResolvePipelineKey key);
   bool TryResolveCopyDirectly(const draw_state::ResolveRequest& resolve_info,
                               draw_state::ResolveCopyShaderIndex copy_shader,
-                              bool draw_resolution_scaled);
+                              bool draw_resolution_scaled, bool native_layout);
 
   /**
    * Writes host render target contents within the rectangles from
@@ -639,7 +648,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
    *
    * @param dump_base The first tile.
    */
-  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
+  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch,
+                         bool native_layout);
 
   bool use_stencil_reference_output_ = false;
 

@@ -77,7 +77,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
   virtual void BeginSubmission(u64 new_submission_index);
   virtual void BeginFrame();
 
-  void MarkRangeAsResolved(u32 start_unscaled, u32 length_unscaled);
+  void MarkRangeAsResolved(u32 start_unscaled, u32 length_unscaled, bool resolution_scaled);
   /** Allocates the memory backing the range in the scaled resolve address space. */
   virtual bool CommitScaledResolveMemory(u32 /*start_unscaled*/, u32 /*length_unscaled*/,
                                          u32 /*length_scaled_alignment_log2*/ = 0) {

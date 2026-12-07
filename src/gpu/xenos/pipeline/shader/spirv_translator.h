@@ -32,7 +32,7 @@ class SPIRVShaderTranslator : public ShaderTranslator {
  public:
   union Modification {
     /** Pipeline storage version, incremented when the layout changes incompatibly. */
-    static constexpr u32 kVersion = 13;
+    static constexpr u32 kVersion = 14;
 
     // NOLINTNEXTLINE(performance-enum-size): packed key bit field, MSVC packs per type
     enum class DepthStencilMode : u32 {
@@ -78,6 +78,8 @@ class SPIRVShaderTranslator : public ShaderTranslator {
       /** Set for point primitives and clear for others when param_gen_enable is set. */
       u32 param_gen_point : 1;
       DepthStencilMode depth_stencil_mode : 3;
+      /** 1 when draw stays at native 1x1 resolution due to draw_resolution_scale_threshold. */
+      u32 resolution_scale_native : 1;
     } pixel;
     u64 value = 0;
 
@@ -988,6 +990,17 @@ class SPIRVShaderTranslator : public ShaderTranslator {
   bool edram_fragment_shader_interlock_;
   u32 draw_resolution_scale_x_;
   u32 draw_resolution_scale_y_;
+
+  u32 GetCurrentDrawResolutionScaleX() const {
+    return IsPixelShader() && GetSPIRVShaderModification().pixel.resolution_scale_native
+               ? 1
+               : draw_resolution_scale_x_;
+  }
+  u32 GetCurrentDrawResolutionScaleY() const {
+    return IsPixelShader() && GetSPIRVShaderModification().pixel.resolution_scale_native
+               ? 1
+               : draw_resolution_scale_y_;
+  }
 
   bool is_depth_only_fragment_shader_ = false;
 

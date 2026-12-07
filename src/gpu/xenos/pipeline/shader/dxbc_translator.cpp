@@ -507,12 +507,13 @@ void DXBCShaderTranslator::StartPixelShader() {
         uses_register_dynamic_addressing ? PushSystemTemp() : param_gen_interpolator;
     in_position_used_ |= 0b0011;
     a_.OpRoundNI(dxbc::Dest::R(param_gen_temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_));
-    u32 resolution_scaled_axes = static_cast<u32>(draw_resolution_scale_x_ > 1) |
-                                 (static_cast<u32>(draw_resolution_scale_y_ > 1) << 1);
+    u32 resolution_scaled_axes = static_cast<u32>(GetCurrentDrawResolutionScaleX() > 1) |
+                                 (static_cast<u32>(GetCurrentDrawResolutionScaleY() > 1) << 1);
     if (resolution_scaled_axes) {
       a_.OpMul(dxbc::Dest::R(param_gen_temp, resolution_scaled_axes), dxbc::Src::R(param_gen_temp),
-               dxbc::Src::LF(1.0f / static_cast<f32>(draw_resolution_scale_x_),
-                             1.0f / static_cast<f32>(draw_resolution_scale_y_), 1.0f, 1.0f));
+               dxbc::Src::LF(1.0f / static_cast<f32>(GetCurrentDrawResolutionScaleX()),
+                             1.0f / static_cast<f32>(GetCurrentDrawResolutionScaleY()), 1.0f,
+                             1.0f));
     }
     if (shader_modification.pixel.param_gen_point) {
       a_.OpMov(dxbc::Dest::R(param_gen_temp, 0b0001),
@@ -553,8 +554,8 @@ void DXBCShaderTranslator::StartPixelShader() {
         dxbc::Dest::R(system_temp_memexport_enabled_and_em_written_, 0b0001));
     dxbc::Src memexport_enabled_src(
         dxbc::Src::R(system_temp_memexport_enabled_and_em_written_, dxbc::Src::kXXXX));
-    u32 resolution_scaled_axes = static_cast<u32>(draw_resolution_scale_x_ > 1) |
-                                 (static_cast<u32>(draw_resolution_scale_y_ > 1) << 1);
+    u32 resolution_scaled_axes = static_cast<u32>(GetCurrentDrawResolutionScaleX() > 1) |
+                                 (static_cast<u32>(GetCurrentDrawResolutionScaleY() > 1) << 1);
     if (resolution_scaled_axes) {
       u32 memexport_condition_temp = PushSystemTemp();
       in_position_used_ |= resolution_scaled_axes;
@@ -562,10 +563,12 @@ void DXBCShaderTranslator::StartPixelShader() {
                 dxbc::Src::V1D(in_reg_ps_position_));
       a_.OpUDiv(dxbc::Dest::Null(), dxbc::Dest::R(memexport_condition_temp, resolution_scaled_axes),
                 dxbc::Src::R(memexport_condition_temp),
-                dxbc::Src::LU(draw_resolution_scale_x_, draw_resolution_scale_y_, 0, 0));
+                dxbc::Src::LU(GetCurrentDrawResolutionScaleX(), GetCurrentDrawResolutionScaleY(), 0,
+                              0));
       a_.OpIEq(dxbc::Dest::R(memexport_condition_temp, resolution_scaled_axes),
                dxbc::Src::R(memexport_condition_temp),
-               dxbc::Src::LU(draw_resolution_scale_x_ >> 1, draw_resolution_scale_y_ >> 1, 0, 0));
+               dxbc::Src::LU(GetCurrentDrawResolutionScaleX() >> 1,
+                             GetCurrentDrawResolutionScaleY() >> 1, 0, 0));
       for (u32 i = 0; i < 2; ++i) {
         if (!(resolution_scaled_axes & (1 << i))) {
           continue;

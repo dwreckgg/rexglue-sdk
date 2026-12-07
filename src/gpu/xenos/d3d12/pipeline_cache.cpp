@@ -807,6 +807,8 @@ DXBCShaderTranslator::Modification PipelineCache::GetCurrentPixelShaderModificat
   }
 
   if (render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
+    modification.pixel.resolution_scale_native =
+        static_cast<u32>(render_target_cache_.IsDrawScaleNative());
     using DepthStencilMode = DXBCShaderTranslator::Modification::DepthStencilMode;
     if (render_target_cache_.IsDepthFloat24ConvertedInPixelShader() &&
         normalized_depth_control.z_enable &&
@@ -1313,6 +1315,8 @@ bool PipelineCache::GetCurrentStateDescription(
         regs.Get<xenos::reg::RB_DEPTH_INFO>().depth_format, polygon_offset);
     description_out.depth_bias_slope_scaled =
         polygon_offset_scale * xenos::kPolygonOffsetScaleSubpixelUnit;
+    description_out.resolution_scale_native =
+        static_cast<u32>(render_target_cache_.IsDrawScaleNative());
   }
   if (tessellated && command_processor_.GetD3D12Settings().tessellation_wireframe.Get()) {
     description_out.fill_mode_wireframe = 1;
@@ -2565,10 +2569,13 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
   state_desc.RasterizerState.DepthBias = description.depth_bias;
   state_desc.RasterizerState.DepthBiasClamp = 0.0f;
   // Non square resolution scaling takes the larger scale, as too much bias beats Z fighting.
+  // Native draws (draw_resolution_scale_threshold) keep the guest bias unscaled.
   state_desc.RasterizerState.SlopeScaledDepthBias =
       description.depth_bias_slope_scaled *
-      static_cast<f32>(std::max(render_target_cache_.GetDrawResolutionScaleX(),
-                                render_target_cache_.GetDrawResolutionScaleY()));
+      (description.resolution_scale_native
+           ? 1.0f
+           : static_cast<f32>(std::max(render_target_cache_.GetDrawResolutionScaleX(),
+                                       render_target_cache_.GetDrawResolutionScaleY())));
   state_desc.RasterizerState.DepthClipEnable = description.depth_clip ? TRUE : FALSE;
   u32 msaa_sample_count = static_cast<u32>(1) << static_cast<u32>(description.host_msaa_samples);
   if (edram_rov_used) {

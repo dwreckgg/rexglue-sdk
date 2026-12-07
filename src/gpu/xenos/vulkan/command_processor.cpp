@@ -3731,8 +3731,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
 
   bool host_render_targets_used =
       render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
-  u32 draw_resolution_scale_x = texture_cache_->GetDrawResolutionScaleX();
-  u32 draw_resolution_scale_y = texture_cache_->GetDrawResolutionScaleY();
+  u32 draw_resolution_scale_x = render_target_cache_->GetDrawScaleX();
+  u32 draw_resolution_scale_y = render_target_cache_->GetDrawScaleY();
 
   draw_state::HostViewport viewport_info;
   // maxViewportDimensions alone suffices since viewportBoundsRange[1] is at least twice as large.
@@ -4197,8 +4197,9 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
   const VkDevice device = vulkan_device->GetDevice();
 
   u32 written_address, written_length;
+  bool is_scaled = false;
   if (!render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
-                                     written_address, written_length)) {
+                                     written_address, written_length, &is_scaled)) {
     return false;
   }
 
@@ -4263,7 +4264,6 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
     return true;
   };
 
-  bool is_scaled = texture_cache_->IsDrawResolutionScaled();
   u64 resolve_key = BuildReadbackResolveKey(written_address, written_length);
   ReadbackBuffer& readback = readback_buffers_[resolve_key];
   readback.last_used_frame = frame_current_;
@@ -5612,8 +5612,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
 
   bool edram_fragment_shader_interlock =
       render_target_cache_->GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
-  u32 draw_resolution_scale_x = texture_cache_->GetDrawResolutionScaleX();
-  u32 draw_resolution_scale_y = texture_cache_->GetDrawResolutionScaleY();
+  u32 draw_resolution_scale_x = render_target_cache_->GetDrawScaleX();
+  u32 draw_resolution_scale_y = render_target_cache_->GetDrawScaleY();
 
   // Overlapping render targets stay because shaders may pick one with dynamic control flow.
   xenos::reg::RB_COLOR_INFO color_infos[xenos::kMaxColorRenderTargets];

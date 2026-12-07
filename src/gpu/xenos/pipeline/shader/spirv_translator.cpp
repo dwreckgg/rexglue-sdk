@@ -2646,8 +2646,9 @@ void SPIRVShaderTranslator::StartFragmentShaderBeforeMain() {
                                     GetCurrentShader().IsColorTargetWritten(0) &&
                                     !IsExecutionModeEarlyFragmentTests();
 
-  bool memexport_resolution_scaled = GetCurrentShader().GetMemExportEMWritten() &&
-                                     (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
+  bool memexport_resolution_scaled =
+      GetCurrentShader().GetMemExportEMWritten() &&
+      (GetCurrentDrawResolutionScaleX() > 1 || GetCurrentDrawResolutionScaleY() > 1);
   if (edram_fragment_shader_interlock_ || param_gen_needed || memexport_resolution_scaled ||
       float24_depth_from_fragment_coordinates || alpha_to_coverage_possible) {
     input_fragment_coordinates_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput,
@@ -2818,8 +2819,8 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
   }
 
   if (GetCurrentShader().GetMemExportEMWritten()) {
-    u32 resolution_scaled_axes = static_cast<u32>(draw_resolution_scale_x_ > 1) |
-                                 (static_cast<u32>(draw_resolution_scale_y_ > 1) << 1);
+    u32 resolution_scaled_axes = static_cast<u32>(GetCurrentDrawResolutionScaleX() > 1) |
+                                 (static_cast<u32>(GetCurrentDrawResolutionScaleY() > 1) << 1);
     if (resolution_scaled_axes) {
       REX_ASSERT(input_fragment_coordinates_ != spv::NoResult);
       spv::Id memexport_allowed = spv::NoResult;
@@ -2833,14 +2834,13 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
             builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                         id_vector_temp_),
             spv::NoPrecision);
+        u32 axis_scale = i ? GetCurrentDrawResolutionScaleY() : GetCurrentDrawResolutionScaleX();
         spv::Id position_mod = builder_->createBinOp(
             spv::OpUMod, type_uint,
             builder_->createUnaryOp(spv::OpConvertFToU, type_uint, position),
-            builder_->makeUintConstant(i ? draw_resolution_scale_y_ : draw_resolution_scale_x_));
-        spv::Id position_is_center =
-            builder_->createBinOp(spv::OpIEqual, type_bool, position_mod,
-                                  builder_->makeUintConstant(i ? (draw_resolution_scale_y_ >> 1)
-                                                               : (draw_resolution_scale_x_ >> 1)));
+            builder_->makeUintConstant(axis_scale));
+        spv::Id position_is_center = builder_->createBinOp(
+            spv::OpIEqual, type_bool, position_mod, builder_->makeUintConstant(axis_scale >> 1));
         memexport_allowed = memexport_allowed != spv::NoResult
                                 ? builder_->createBinOp(spv::OpLogicalAnd, type_bool,
                                                         memexport_allowed, position_is_center)
@@ -2911,10 +2911,10 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
             builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                         id_vector_temp_),
             spv::NoPrecision));
-    if (draw_resolution_scale_x_ > 1) {
+    if (GetCurrentDrawResolutionScaleX() > 1) {
       param_gen_x = builder_->CreateNoContractionBinOp(
           spv::OpFMul, type_float, param_gen_x,
-          builder_->makeFloatConstant(1.0f / static_cast<f32>(draw_resolution_scale_x_)));
+          builder_->makeFloatConstant(1.0f / static_cast<f32>(GetCurrentDrawResolutionScaleX())));
     }
     param_gen_x = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
                                                    GLSLstd450FAbs, param_gen_x);
@@ -2945,10 +2945,10 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
             builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                         id_vector_temp_),
             spv::NoPrecision));
-    if (draw_resolution_scale_y_ > 1) {
+    if (GetCurrentDrawResolutionScaleY() > 1) {
       param_gen_y = builder_->CreateNoContractionBinOp(
           spv::OpFMul, type_float, param_gen_y,
-          builder_->makeFloatConstant(1.0f / static_cast<f32>(draw_resolution_scale_y_)));
+          builder_->makeFloatConstant(1.0f / static_cast<f32>(GetCurrentDrawResolutionScaleY())));
     }
     param_gen_y = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
                                                    GLSLstd450FAbs, param_gen_y);
