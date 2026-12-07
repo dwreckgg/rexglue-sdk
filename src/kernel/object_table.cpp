@@ -39,6 +39,12 @@ namespace rex::kernel {
 
 namespace {
 
+// Stamped into guest-owned X_DISPATCH_HEADER::wait_list_flink when a host KernelObject is bound
+// to a guest address. If the title frees and re-initializes the guest header in place (e.g. XACT
+// allocating/reusing inline X_KEVENT structs without calling KeInitializeEvent), wait_list_flink
+// is overwritten with the self-linked list head, invalidating the stale cached host object.
+constexpr u32 kGuestHeaderSentinel = 0x584F424Au;
+
 bool TypeMatchesHeader(ObjectType type, u32 header_type) {
   switch (type) {
     case ObjectType::kEvent:
@@ -481,7 +487,8 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
       const bool current = object->owns_guest_block
                                ? object->reinit_requests.load(std::memory_order_acquire) ==
                                      object->reinit_done.load(std::memory_order_acquire)
-                               : TypeMatchesHeader(object->GetType(), header->type);
+                               : (TypeMatchesHeader(object->GetType(), header->type) &&
+                                  header->wait_list_flink == kGuestHeaderSentinel);
       if (current) {
         object->pins.Pin();
         return ObjectPin(object, 0);
@@ -498,7 +505,8 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
     std::shared_lock table_lock(mutex_);
     if (auto block = block_objects_.find(address); block != block_objects_.end()) {
       if (block->second->owns_guest_block ||
-          TypeMatchesHeader(block->second->GetType(), header->type)) {
+          (TypeMatchesHeader(block->second->GetType(), header->type) &&
+           header->wait_list_flink == kGuestHeaderSentinel)) {
         block->second->pins.Pin();
         hit = block->second;
       } else {
@@ -525,6 +533,7 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
   if (!object) {
     return {};
   }
+  header->wait_list_flink = kGuestHeaderSentinel;
   std::unique_lock table_lock(mutex_);
   KernelObject* raw = Register(std::move(object), AddOptions{{}, ObjectBlock{address}});
   raw->header_hold = true;

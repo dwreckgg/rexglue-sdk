@@ -390,3 +390,43 @@ REX_TEST_CASE("ObjectTable replaces the object of a header initialized again wit
     CHECK(AddEvent(table) == first + 4);
   });
 }
+
+// Red when a guest frees and re-initializes an inline X_KEVENT in place (like XACT does without
+// calling KeInitializeEvent) and ResolveObject returns the stale signaled host EventObject.
+REX_TEST_CASE("ObjectTable replaces a signaled inline guest event reinitialized in place",
+              "[kernel][object_table]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto* memory = StateOf(c.GetRuntime()).GetAddressSpace();
+    ObjectTable table(memory);
+    const rex::u32 addr = c.Alloc(0x10);
+    auto* hdr = memory->TranslateVirtual<rex::kernel::X_DISPATCH_HEADER*>(addr);
+
+    auto init_inline = [&]() {
+      hdr->type = 0;  // manual-reset event
+      hdr->signal_state = 0;
+      hdr->wait_list_flink = addr + 8;
+      hdr->wait_list_blink = addr + 8;
+    };
+
+    init_inline();
+    {
+      auto ev = rex::kernel::Pinned<EventObject>(table.ResolveObject(addr, -1));
+      REQUIRE(static_cast<bool>(ev));
+      ev->Set();
+      rex::u32 state = 0;
+      ev->Query(nullptr, &state);
+      CHECK(state == 1);
+    }
+
+    // Re-initialize the same 16-byte address inline in guest memory (unsignaled).
+    init_inline();
+    {
+      auto ev = rex::kernel::Pinned<EventObject>(table.ResolveObject(addr, -1));
+      REQUIRE(static_cast<bool>(ev));
+      rex::u32 state = 1;
+      ev->Query(nullptr, &state);
+      CHECK(state == 0);
+    }
+  });
+}
