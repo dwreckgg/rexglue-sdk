@@ -361,6 +361,14 @@ PacketFrame XMAContext::GetPacketInfo(u8* packet, u32 frame_offset) {
       }
       packet_info.frame_count = xma2_frame_count;
     }
+  } else if (packet_info.current_frame_size == 0 &&
+             stream.GetBitsRemaining() < kBitsPerFrameHeader &&
+             stream.GetOffsetBits() == frame_offset) {
+    // XMA1 packet where the 15-bit frame header itself spans into the next packet:
+    // mark it as the last frame in this packet so Decode() reads from both packets
+    // and advances to the next packet instead of wrapping back into this packet.
+    packet_info.current_frame = packet_info.frame_count;
+    packet_info.frame_count++;
   }
   return packet_info;
 }
@@ -540,6 +548,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   const u32 packet_to_skip = skip_count + 1;
   const u32 next_packet_index = packet_index + packet_to_skip;
 
+  bool split_frame = false;
   if (packet_info.current_frame_size == 0) {
     const u8* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
     if (!next_packet) {
@@ -560,6 +569,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
       return;
     }
     packet_info.current_frame_size = static_cast<u32>(frame_size);
+    split_frame = true;
   }
 
   memory::BitStream stream(current_input_buffer,
@@ -575,8 +585,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
 
-  bool split_frame = false;
-  if (packet_info.IsLastFrameInPacket()) {
+  if (!split_frame && packet_info.IsLastFrameInPacket()) {
     if (stream.GetBitsRemaining() < packet_info.current_frame_size) {
       const u8* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
       if (!next_packet) {
