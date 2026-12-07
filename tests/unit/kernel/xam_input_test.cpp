@@ -122,7 +122,7 @@ REX_TEST_CASE("a keystroke query without the gamepad bit leaves a pad key queued
     rex::xam::X_INPUT_KEYSTROKE out{};
     out.virtual_key = 0x1234;
     CHECK(rex::xam::TakeInputKeystroke(input, user, rex::xam::kXInputFlagKeyboard, out) ==
-          rex::kernel::X_ERROR_EMPTY);
+          rex::kernel::X_ERROR_DEVICE_NOT_CONNECTED);
     CHECK(out.virtual_key == 0);
     CHECK(rex::xam::TakeInputKeystroke(input, user, rex::xam::kXInputFlagGamepad, out) ==
           rex::kernel::X_ERROR_SUCCESS);

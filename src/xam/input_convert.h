@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <rex/hid/input_system.h>
 #include <rex/xam/input.h>
 #include <rex/result.h>
@@ -106,8 +108,18 @@ inline rex::kernel::X_RESULT TakeInputKeystroke(rex::hid::IInputSystem& input, u
   }
   const u32 first = any_user ? 0 : query;
   const u32 last = any_user ? rex::hid::IInputSystem::kMaxUsers : query + 1;
+  const bool want_gamepad = (flags & rex::xam::kXInputFlagGamepad) != 0;
+  const bool want_keyboard = (flags & rex::xam::kXInputFlagKeyboard) != 0;
+  const auto& settings = input.GetSettings();
+  const bool keyboard_attached = want_keyboard && settings.mnk_passthrough.Get();
+  const u32 keyboard_slot = static_cast<u32>(
+      std::clamp(settings.mnk_user_index.Get(), 0,
+                 static_cast<i32>(rex::hid::IInputSystem::kMaxUsers - 1)));
   for (u32 candidate = first; candidate < last; ++candidate) {
-    if (input.GetState(candidate)) {
+    if (want_gamepad && input.GetState(candidate)) {
+      return rex::kernel::X_ERROR_EMPTY;
+    }
+    if (keyboard_attached && candidate == keyboard_slot && input.GetState(candidate)) {
       return rex::kernel::X_ERROR_EMPTY;
     }
   }
