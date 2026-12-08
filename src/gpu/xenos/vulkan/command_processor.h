@@ -447,7 +447,26 @@ class VulkanCommandProcessor : public CommandProcessor {
     CheckSubmissionFenceAndDeviceLoss(GetCurrentSubmission());
     return !submission_open_ && submissions_in_flight_fences_.empty();
   }
-  bool AwaitHostQueueIdle() override { return AwaitAllQueueOperationsCompletion(); }
+  bool AwaitHostQueueIdle() override {
+    static const bool kForceHostQueueDrain = []() {
+#if defined(_WIN32)
+      char* buf = nullptr;
+      size_t len = 0;
+      const bool set = (_dupenv_s(&buf, &len, "DOA4_RB_DRAIN_HOST_QUEUE") == 0 && buf != nullptr && buf[0] == '1');
+      std::free(buf);
+      return set;
+#else
+      const char* e = std::getenv("DOA4_RB_DRAIN_HOST_QUEUE");
+      return e && e[0] == '1';
+#endif
+    }();
+    if (kForceHostQueueDrain) {
+      return AwaitAllQueueOperationsCompletion();
+    }
+    // All guest-RAM reads (UploadRanges memcpy) and writes execute synchronously on the
+    // CommandProcessor CPU thread while consuming the ring; skip GPU hardware fence stall on rollback.
+    return true;
+  }
   /** Reports whether a submission can end immediately at the primary buffer end. */
   bool CanEndSubmissionImmediately() const;
 

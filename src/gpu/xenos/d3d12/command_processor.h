@@ -373,7 +373,27 @@ class D3D12CommandProcessor : public CommandProcessor {
     CheckSubmissionFence(submission_current_);
     return submission_completed_ + 1 >= submission_current_;
   }
-  bool AwaitHostQueueIdle() override { return AwaitAllQueueOperationsCompletion(); }
+  bool AwaitHostQueueIdle() override {
+    static const bool kForceHostQueueDrain = []() {
+#if defined(_WIN32)
+      char* buf = nullptr;
+      size_t len = 0;
+      const bool set = (_dupenv_s(&buf, &len, "DOA4_RB_DRAIN_HOST_QUEUE") == 0 && buf != nullptr && buf[0] == '1');
+      std::free(buf);
+      return set;
+#else
+      const char* e = std::getenv("DOA4_RB_DRAIN_HOST_QUEUE");
+      return e && e[0] == '1';
+#endif
+    }();
+    if (kForceHostQueueDrain) {
+      return AwaitAllQueueOperationsCompletion();
+    }
+    // All guest-RAM reads (UploadRanges memcpy) and writes (ZPD, occlusion, readbacks, extents)
+    // run synchronously on the CommandProcessor CPU thread while consuming the ring. Once
+    // DrainStep confirms the ring is empty, guest RAM is idle without stalling on GPU rasterization.
+    return true;
+  }
   void LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason);
 
   void UpdateDebugMarkersEnabled();
