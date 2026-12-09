@@ -757,8 +757,10 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
     }
   }
 
+  result_out.guest_index_shared_memory_bytes = 0;
   if (cacheable.index_buffer_type == ProcessedIndexBufferType::kGuestDMA ||
       cacheable.index_buffer_type == ProcessedIndexBufferType::kHostBuiltinForDMA) {
+    result_out.guest_index_shared_memory_bytes = guest_index_buffer_needed_bytes;
     if (!shared_memory_.RequestRange(guest_index_base, guest_index_buffer_needed_bytes)) {
       REXGPU_FAIL(false,
                   "PrimitiveProcessor: Failed to request index buffer 0x{:08X}, 0x{:X} "

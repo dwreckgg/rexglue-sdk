@@ -233,6 +233,12 @@ class D3D12CommandProcessor : public CommandProcessor {
     kCount,
   };
   void GpuTimingZone(GpuZone zone);
+  /** Returns the zone that commands recorded now belong to. */
+  GpuZone GetGpuTimingZone() const {
+    return gpu_timing_slot_ && gpu_timing_slot_->count
+               ? static_cast<GpuZone>(gpu_timing_slot_->zone[gpu_timing_slot_->count - 1])
+               : GpuZone::kSetup;
+  }
   bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;
 
  protected:
@@ -739,6 +745,19 @@ class D3D12CommandProcessor : public CommandProcessor {
   D3D_PRIMITIVE_TOPOLOGY primitive_topology_;
 
   std::vector<draw_state::MemExportRange> memexport_ranges_;
+
+  /**
+   * Notes the shared memory ranges that the draw recorded next reads, for upload hoisting. Every
+   * vertex buffer of the shader must be in sync.
+   */
+  void NoteDrawSharedMemoryReads(const Shader::ConstantRegisterMap& vertex_constant_map,
+                                 const PrimitiveProcessor::ProcessingResult& primitives);
+  /**
+   * Fetch constants whose vertex buffers are noted in upload segment noted_vertex_buffers_segment_
+   * already. Cleared wherever a vertex buffer is requested again.
+   */
+  u64 noted_vertex_buffers_[2] = {};
+  u64 noted_vertex_buffers_segment_ = 0;
 
   // Lightweight D3D12 GPU timestamp and command-thread CPU timing telemetry.
   static constexpr u32 kGpuTimingSlots = 32;

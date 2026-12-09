@@ -43,6 +43,7 @@ class DeferredStream {
   void Clear() { stream_.clear(); }
 
   const uintmax_t* Data() const { return stream_.data(); }
+  uintmax_t* Data() { return stream_.data(); }
 
   size_t Size() const { return stream_.size(); }
 

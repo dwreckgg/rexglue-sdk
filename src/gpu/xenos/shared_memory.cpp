@@ -399,8 +399,8 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
     return true;
   }
 
-  std::vector<std::pair<u32, u32>> merged_ranges;
-  merged_ranges.reserve(count);
+  std::vector<std::pair<u32, u32>>& merged_ranges = merged_ranges_;
+  merged_ranges.clear();
   for (size_t i = 0; i < count; ++i) {
     u32 start = ranges[i].first;
     u32 length = ranges[i].second;

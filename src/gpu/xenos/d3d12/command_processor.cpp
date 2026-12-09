@@ -2449,6 +2449,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
                                 bin_select_, uploaded_pages);
       }
       vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+      noted_vertex_buffers_[vfetch_index >> 6] &= ~vfetch_bit;
     }
   }
 
@@ -2545,6 +2546,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
       shared_memory_->UseForWriting();
     } else {
       shared_memory_->UseForReading();
+      NoteDrawSharedMemoryReads(constant_map_vertex, primitive_processing_result);
     }
     SubmitBarriers();
     REX_PERF_INC("draw_calls");
@@ -2602,6 +2604,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
       shared_memory_->UseForWriting();
     } else {
       shared_memory_->UseForReading();
+      NoteDrawSharedMemoryReads(constant_map_vertex, primitive_processing_result);
     }
     SubmitBarriers();
     REX_PERF_INC("draw_calls");
@@ -2610,6 +2613,16 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
     if (scratch_index_buffer != nullptr) {
       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    }
+  }
+
+  if (pixel_shader != nullptr) {
+    // Vertex fetches of pixel shaders are not requested above, so their ranges are not noted.
+    const u32(&pixel_vertex_fetch_bitmap)[96 / 32] =
+        pixel_shader->GetConstantRegisterMap().vertex_fetch_bitmap;
+    if (pixel_vertex_fetch_bitmap[0] | pixel_vertex_fetch_bitmap[1] |
+        pixel_vertex_fetch_bitmap[2]) {
+      shared_memory_->NoteUntrackedRead();
     }
   }
 
@@ -2640,6 +2653,33 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   }
 
   return true;
+}
+
+void D3D12CommandProcessor::NoteDrawSharedMemoryReads(
+    const Shader::ConstantRegisterMap& vertex_constant_map,
+    const PrimitiveProcessor::ProcessingResult& primitives) {
+  const u64 segment = shared_memory_->GetOpenUploadSegment();
+  if (!segment) {
+    return;
+  }
+  if (noted_vertex_buffers_segment_ != segment) {
+    noted_vertex_buffers_segment_ = segment;
+    noted_vertex_buffers_[0] = 0;
+    noted_vertex_buffers_[1] = 0;
+  }
+  shared_memory_->NoteRead(primitives.guest_index_base, primitives.guest_index_shared_memory_bytes);
+  const u32(&bitmap)[96 / 32] = vertex_constant_map.vertex_fetch_bitmap;
+  const u64 used[2] = {bitmap[0] | (static_cast<u64>(bitmap[1]) << 32), bitmap[2]};
+  for (u32 i = 0; i < 2; ++i) {
+    u64 remaining = used[i] & ~noted_vertex_buffers_[i];
+    noted_vertex_buffers_[i] |= remaining;
+    u32 j;
+    while (rex::bit_scan_forward(remaining, &j)) {
+      remaining &= remaining - 1;
+      const xenos::VertexFetch vfetch_constant = register_file_->GetVertexFetch(i * 64 + j);
+      shared_memory_->NoteRead(vfetch_constant.address << 2, vfetch_constant.size << 2);
+    }
+  }
 }
 
 bool D3D12CommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
@@ -3321,6 +3361,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
 
     // Resources with queued barriers may be destroyed between frames, so submit barriers now.
     SubmitBarriers();
+    shared_memory_->EndSubmission();
     GpuTimingEndSubmission();
     if (unlocked::Enabled() || unlocked::Instrumented()) {  // unlocked
       unlocked::OnEndSubmission(deferred_command_list_, is_swap);  // unlocked
@@ -3361,6 +3402,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
   }
 
   if (is_closing_frame) {
+    shared_memory_->EndFrame();
     if (GetXenosSettings().clear_memory_page_state.Get() && shared_memory_) {
       shared_memory_->SetSystemPageFlagsValidWithGPUDataWritten();
     }

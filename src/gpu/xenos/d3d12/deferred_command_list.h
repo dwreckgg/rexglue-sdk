@@ -108,6 +108,38 @@ class DeferredCommandList {
     args.num_bytes = num_bytes;
   }
 
+  /**
+   * Places a batch of copies to dst_buffer here, with one transition to the copy destination state
+   * before them and one to state_after behind them. AddSegmentCopy adds copies to the latest batch,
+   * also after later commands were written, until EndSegmentCopies or Reset.
+   *
+   * @param state_before State of the buffer at this place in the stream.
+   */
+  void BeginSegmentCopies(ID3D12Resource* dst_buffer, D3D12_RESOURCE_STATES state_before,
+                          D3D12_RESOURCE_STATES state_after) {
+    auto& args = *reinterpret_cast<SegmentCopiesArguments*>(
+        WriteCommand(Command::kSegmentCopies, sizeof(SegmentCopiesArguments)));
+    args.dst_buffer = dst_buffer;
+    args.state_before = state_before;
+    args.state_after = state_after;
+    args.first_copy = segment_copies_.size();
+    args.copy_count = 0;
+    segment_copies_arguments_ =
+        static_cast<size_t>(reinterpret_cast<uintmax_t*>(&args) - command_stream_.Data());
+  }
+
+  void AddSegmentCopy(UINT64 dst_offset, ID3D12Resource* src_buffer, UINT64 src_offset,
+                      UINT64 num_bytes) {
+    REX_ASSERT(HasOpenSegmentCopies());
+    segment_copies_.push_back({src_buffer, dst_offset, src_offset, num_bytes});
+    ++reinterpret_cast<SegmentCopiesArguments*>(command_stream_.Data() + segment_copies_arguments_)
+          ->copy_count;
+  }
+
+  void EndSegmentCopies() { segment_copies_arguments_ = SIZE_MAX; }
+
+  bool HasOpenSegmentCopies() const { return segment_copies_arguments_ != SIZE_MAX; }
+
   void D3DCopyResource(ID3D12Resource* dst_resource, ID3D12Resource* src_resource) {
     auto& args = *reinterpret_cast<D3DCopyResourceArguments*>(
         WriteCommand(Command::kD3DCopyResource, sizeof(D3DCopyResourceArguments)));
@@ -516,6 +548,8 @@ class DeferredCommandList {
     kBeginDebugMarker,
     kEndDebugMarker,
     kInsertDebugMarker,
+    // After the kinds unlocked_frames.cpp knows: it refuses a stream that holds this one.
+    kSegmentCopies,
   };
 
   using Stream = gpu::DeferredStream<Command>;
@@ -551,6 +585,22 @@ class DeferredCommandList {
     ID3D12Resource* dst_buffer;
     UINT64 dst_offset;
     ID3D12Resource* src_buffer;
+    UINT64 src_offset;
+    UINT64 num_bytes;
+  };
+
+  struct SegmentCopiesArguments {
+    ID3D12Resource* dst_buffer;
+    D3D12_RESOURCE_STATES state_before;
+    D3D12_RESOURCE_STATES state_after;
+    /** The batch in segment_copies_. */
+    size_t first_copy;
+    size_t copy_count;
+  };
+
+  struct SegmentCopy {
+    ID3D12Resource* src_buffer;
+    UINT64 dst_offset;
     UINT64 src_offset;
     UINT64 num_bytes;
   };
@@ -663,6 +713,11 @@ class DeferredCommandList {
 
   /** uintmax_t gives all structures uint64_t and pointer alignment. */
   Stream command_stream_;
+
+  /** Copies of every batch in the stream, batch after batch. */
+  std::vector<SegmentCopy> segment_copies_;
+  /** Element offset of the open batch's arguments, SIZE_MAX when none is open. */
+  size_t segment_copies_arguments_ = SIZE_MAX;
 };
 
 }  // namespace rex::gpu::d3d12

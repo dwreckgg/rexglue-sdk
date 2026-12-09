@@ -9,19 +9,34 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <rex/assert.h>
 #include "gpu/xenos/d3d12/command_processor.h"
 #include "gpu/xenos/d3d12/shared_memory.h"
+#include "gpu/xenos/d3d12/unlocked_frames.h"
 #include "gpu/xenos/physical_memory.h"
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include "gpu/xenos/host/d3d12/d3d12_objects.h"
 
 namespace rex::gpu::d3d12 {
+
+namespace {
+
+bool EnvEquals(const char* name, std::string_view value) {
+  char* text = nullptr;
+  size_t length = 0;
+  const bool equal = _dupenv_s(&text, &length, name) == 0 && text && value == text;
+  std::free(text);
+  return equal;
+}
+
+}  // namespace
 
 D3D12SharedMemory::D3D12SharedMemory(D3D12CommandProcessor& command_processor,
                                      IPhysicalMemory& memory, IPhysicalWriteWatch& watch)
@@ -33,6 +48,14 @@ D3D12SharedMemory::~D3D12SharedMemory() {
 
 bool D3D12SharedMemory::Initialize() {
   InitializeCommon();
+
+  upload_segment_.Initialize(kBufferSize >> GetPageSizeLog2());
+  // The unlocked frame rate replays kept command streams, which must hold plain copies. Both of its
+  // switches are latched before the shared memory is created.
+  upload_hoisting_ = !EnvEquals("DOA4_GX_HOIST", "0") && !unlocked::Enabled() &&
+                     !unlocked::Instrumented();
+  upload_hoisting_stats_ = EnvEquals("DOA4_GX_HOIST_STATS", "1");
+  REXGPU_INFO("gx hoist: {}", upload_hoisting_ ? "on" : "off");
 
   const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
@@ -138,6 +161,11 @@ bool D3D12SharedMemory::Initialize() {
 }
 
 void D3D12SharedMemory::Shutdown(bool from_destructor) {
+  if (upload_hoisting_stats_) {
+    LogUploadHoisting(UploadHoistingCounts{}, " (at shutdown)");
+    upload_hoisting_stats_ = false;
+  }
+
   upload_buffer_pool_.reset();
 
   gpu::d3d12::objects::ReleaseAndNull(buffer_descriptor_heap_);
@@ -171,7 +199,86 @@ void D3D12SharedMemory::BeginSubmission() {
   buffer_uav_writes_commit_needed_ = false;
 }
 
+void D3D12SharedMemory::PrepareUploadSegment(
+    const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  if (upload_segment_.is_open() && !command_list.HasOpenSegmentCopies()) {
+    // The command list was reset without EndSubmission.
+    CloseUploadSegment(UploadSegment::CloseReason::kSubmissionEnd);
+  }
+  for (const auto& [page_first, page_count] : upload_page_ranges) {
+    UploadSegment::CloseReason reason;
+    if (upload_segment_.is_open() && upload_segment_.Conflicts(page_first, page_count, reason)) {
+      CloseUploadSegment(reason);
+      break;
+    }
+  }
+  if (!upload_segment_.is_open()) {
+    const D3D12CommandProcessor::GpuZone zone = command_processor_.GetGpuTimingZone();
+    command_processor_.GpuTimingZone(D3D12CommandProcessor::GpuZone::kUploads);
+    // Puts the buffer in buffer_state_ at this place in the stream.
+    command_processor_.SubmitBarriers();
+    command_list.BeginSegmentCopies(buffer_, buffer_state_, kReadState);
+    buffer_state_ = kReadState;
+    buffer_uav_writes_commit_needed_ = false;
+    upload_segment_.Open();
+    // The commands of the segment are not uploads.
+    command_processor_.GpuTimingZone(zone);
+  }
+  for (const auto& [page_first, page_count] : upload_page_ranges) {
+    upload_segment_.NoteCopy(page_first, page_count);
+  }
+}
+
+void D3D12SharedMemory::CloseUploadSegment(UploadSegment::CloseReason reason) {
+  if (!upload_segment_.is_open()) {
+    return;
+  }
+  upload_segment_.Close(reason);
+  command_processor_.GetDeferredCommandList().EndSegmentCopies();
+}
+
+void D3D12SharedMemory::EndFrame() {
+  ++upload_hoisting_counts_.frames;
+  if (upload_hoisting_stats_ &&
+      upload_hoisting_counts_.frames - upload_hoisting_counts_logged_.frames >= 600) {
+    LogUploadHoisting(upload_hoisting_counts_logged_, "");
+  }
+}
+
+void D3D12SharedMemory::LogUploadHoisting(const UploadHoistingCounts& since, const char* suffix) {
+  UploadHoistingCounts now = upload_hoisting_counts_;
+  now.segments = upload_segment_.serial();
+  for (size_t i = 0; i < std::size(now.closes); ++i) {
+    now.closes[i] = upload_segment_.close_count(static_cast<UploadSegment::CloseReason>(i));
+  }
+  const u64 frames = now.frames - since.frames;
+  const f64 per_frame = frames ? 1.0 / static_cast<f64>(frames) : 0.0;
+  const u64 segments = now.segments - since.segments;
+  const u64 copies = now.copies - since.copies;
+  auto closes = [&](UploadSegment::CloseReason reason) {
+    const size_t i = static_cast<size_t>(reason);
+    return static_cast<f64>(now.closes[i] - since.closes[i]) * per_frame;
+  };
+  REXGPU_INFO(
+      "gx hoist: frames={} uploads={:.1f} copies={:.1f} segments={:.1f} per frame, "
+      "copies_per_segment={:.2f} | closes per frame: read_page={:.1f} copied_page={:.1f} "
+      "gpu_access={:.1f} untracked_read={:.1f} submission_end={:.1f}{}",
+      frames, static_cast<f64>(now.uploads - since.uploads) * per_frame,
+      static_cast<f64>(copies) * per_frame, static_cast<f64>(segments) * per_frame,
+      segments ? static_cast<f64>(copies) / static_cast<f64>(segments) : 0.0,
+      closes(UploadSegment::CloseReason::kReadPage), closes(UploadSegment::CloseReason::kCopiedPage),
+      closes(UploadSegment::CloseReason::kGpuAccess),
+      closes(UploadSegment::CloseReason::kUntrackedRead),
+      closes(UploadSegment::CloseReason::kSubmissionEnd), suffix);
+  upload_hoisting_counts_logged_ = now;
+}
+
 void D3D12SharedMemory::CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATES new_state) {
+  if (new_state != kReadState) {
+    // The GPU writes the buffer next, or copies from it: later uploads stay behind that.
+    CloseUploadSegment(UploadSegment::CloseReason::kGpuAccess);
+  }
   if (buffer_state_ == new_state) {
     if (new_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && buffer_uav_writes_commit_needed_) {
       command_processor_.PushUAVBarrier(buffer_);
@@ -297,9 +404,14 @@ bool D3D12SharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upl
   if (upload_page_ranges.empty()) {
     return true;
   }
-  command_processor_.GpuTimingZone(D3D12CommandProcessor::GpuZone::kUploads);
-  CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
-  command_processor_.SubmitBarriers();
+  ++upload_hoisting_counts_.uploads;
+  if (upload_hoisting_) {
+    PrepareUploadSegment(upload_page_ranges);
+  } else {
+    command_processor_.GpuTimingZone(D3D12CommandProcessor::GpuZone::kUploads);
+    CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
+    command_processor_.SubmitBarriers();
+  }
   auto& command_list = command_processor_.GetDeferredCommandList();
   for (auto upload_range : upload_page_ranges) {
     u32 upload_range_start = upload_range.first;
@@ -328,9 +440,16 @@ bool D3D12SharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upl
       SpliceSubmitSnapshot(upload_range_start << GetPageSizeLog2(),
                            static_cast<u32>(upload_buffer_size), upload_buffer_mapping,
                            upload_source);
-      command_list.D3DCopyBufferRegion(buffer_, upload_range_start << GetPageSizeLog2(),
-                                       upload_buffer, static_cast<UINT64>(upload_buffer_offset),
-                                       static_cast<UINT64>(upload_buffer_size));
+      ++upload_hoisting_counts_.copies;
+      if (upload_hoisting_) {
+        command_list.AddSegmentCopy(upload_range_start << GetPageSizeLog2(), upload_buffer,
+                                    static_cast<UINT64>(upload_buffer_offset),
+                                    static_cast<UINT64>(upload_buffer_size));
+      } else {
+        command_list.D3DCopyBufferRegion(buffer_, upload_range_start << GetPageSizeLog2(),
+                                         upload_buffer, static_cast<UINT64>(upload_buffer_offset),
+                                         static_cast<UINT64>(upload_buffer_size));
+      }
       u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
       upload_range_start += upload_buffer_pages;
       upload_range_length -= upload_buffer_pages;

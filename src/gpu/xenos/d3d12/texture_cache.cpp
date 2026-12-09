@@ -1621,6 +1621,12 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture, 
   if (!texture_resolution_scaled) {
     D3D12SharedMemory& d3d12_shared_memory = static_cast<D3D12SharedMemory&>(GetSharedMemory());
     d3d12_shared_memory.UseForReading();
+    if (load_base) {
+      d3d12_shared_memory.NoteRead(texture_key.base_page << 12, d3d12_texture.GetGuestBaseSize());
+    }
+    if (load_mips) {
+      d3d12_shared_memory.NoteRead(texture_key.mip_page << 12, d3d12_texture.GetGuestMipsSize());
+    }
     gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptor_unscaled_source;
     if (bindless_resources_used_) {
       descriptor_unscaled_source = command_processor_.GetSharedMemoryUintPow2BindlessSRVHandlePair(

@@ -1015,6 +1015,8 @@ struct ListAccess {
         case C::kEndDebugMarker:
         case C::kInsertDebugMarker:
           break;
+        case C::kSegmentCopies:
+          return false;  // unlocked: upload hoisting is off with the unlocked rate; kKinds refuses it above too
       }
       p += header.arguments_size_elements;
       left -= header.arguments_size_elements;

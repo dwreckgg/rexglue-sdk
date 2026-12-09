@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "gpu/xenos/shared_memory.h"
+#include "gpu/xenos/upload_segment.h"
 #include <rex/memory.h>
 #include "gpu/xenos/host/d3d12/d3d12_api.h"
 #include "gpu/xenos/host/d3d12/d3d12_upload_buffer_pool.h"
@@ -44,13 +45,36 @@ class D3D12SharedMemory : public SharedMemory {
 
   // RequestRange can leave the buffer in copy destination state, so it precedes UseFor*.
 
-  /** Makes the buffer usable for vertices, indices and texture untiling. */
-  void UseForReading() {
-    // Vertex fetch is also allowed in pixel shaders.
-    CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_INDEX_BUFFER |
-                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  /**
+   * Makes the buffer usable for vertices, indices and texture untiling. The commands that read it
+   * are noted with NoteRead or NoteUntrackedRead when they are recorded.
+   */
+  void UseForReading() { CommitUAVWritesAndTransitionBuffer(kReadState); }
+
+  // Upload hoisting: the copies of uploads go to one batch at the start of the open upload segment,
+  // so draws between them need no transitions. The bytes are still captured when the range is
+  // requested. Reads that a later upload must not be moved before are noted here.
+
+  /** Number of the open upload segment, 0 when there is none to note reads for. */
+  u64 GetOpenUploadSegment() const {
+    return upload_segment_.is_open() ? upload_segment_.serial() : 0;
   }
+  /** Notes a range read by a command that is recorded next, after all its RequestRange calls. */
+  void NoteRead(u32 start, u32 length) {
+    if (!length || !upload_segment_.is_open()) {
+      return;
+    }
+    const u32 page_first = start >> GetPageSizeLog2();
+    const u32 page_last = (start + (length - 1)) >> GetPageSizeLog2();
+    upload_segment_.NoteRead(page_first, page_last - page_first + 1);
+  }
+  /** Notes that the command just recorded read ranges that are not known. */
+  void NoteUntrackedRead() { CloseUploadSegment(UploadSegment::CloseReason::kUntrackedRead); }
+  /** Must be called before the deferred command list is executed. */
+  void EndSubmission() { CloseUploadSegment(UploadSegment::CloseReason::kSubmissionEnd); }
+  /** Counts a frame for the upload hoisting statistics, and logs them every 600 frames. */
+  void EndFrame();
+
   /** Makes the buffer usable for texture tiling after a resolve. */
   void UseForWriting() {
     CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -85,6 +109,11 @@ class D3D12SharedMemory : public SharedMemory {
   bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) override;
 
  private:
+  /** Vertex fetch is also allowed in pixel shaders. */
+  static constexpr D3D12_RESOURCE_STATES kReadState =
+      D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
   D3D12CommandProcessor& command_processor_;
 
   /** The 512 MB tiled buffer. */
@@ -94,6 +123,25 @@ class D3D12SharedMemory : public SharedMemory {
   D3D12_RESOURCE_STATES buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
   bool buffer_uav_writes_commit_needed_ = false;
   void CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATES new_state);
+
+  /** An open segment means that buffer_state_ is kReadState since the segment's batch. */
+  UploadSegment upload_segment_;
+  bool upload_hoisting_ = false;
+  bool upload_hoisting_stats_ = false;
+  struct UploadHoistingCounts {
+    u64 frames = 0;
+    u64 uploads = 0;
+    u64 copies = 0;
+    u64 segments = 0;
+    u64 closes[static_cast<size_t>(UploadSegment::CloseReason::kCount)] = {};
+  };
+  UploadHoistingCounts upload_hoisting_counts_;
+  UploadHoistingCounts upload_hoisting_counts_logged_;
+  /** Makes the open segment one whose batch the pages can join, opening a new one if needed. */
+  void PrepareUploadSegment(const std::vector<std::pair<u32, u32>>& upload_page_ranges);
+  void CloseUploadSegment(UploadSegment::CloseReason reason);
+  /** Logs the counts since the given ones. */
+  void LogUploadHoisting(const UploadHoistingCounts& since, const char* suffix);
 
   /** Views in the non shader visible descriptor heap, copied for binding. */
   enum class BufferDescriptorIndex : u8 {

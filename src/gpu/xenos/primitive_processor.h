@@ -108,6 +108,11 @@ class REX_GPU_XENOS_API PrimitiveProcessor : public rex::NonCopyable,
     u32 line_loop_closing_index;
     ProcessedIndexBufferType index_buffer_type;
     u32 guest_index_base;
+    /**
+     * Bytes from guest_index_base that the draw reads from the shared memory, as the index buffer or
+     * in the vertex shader. 0 when it reads no guest indices.
+     */
+    u32 guest_index_shared_memory_bytes;
     xenos::IndexFormat host_index_format;
     xenos::Endian host_shader_index_endian;
     /**

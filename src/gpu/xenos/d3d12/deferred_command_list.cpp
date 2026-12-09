@@ -25,6 +25,8 @@ DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_pr
 
 void DeferredCommandList::Reset() {
   command_stream_.Clear();
+  segment_copies_.clear();
+  segment_copies_arguments_ = SIZE_MAX;
 }
 
 void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
@@ -66,6 +68,34 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
         auto& args = *reinterpret_cast<const D3DCopyBufferRegionArguments*>(stream);
         command_list->CopyBufferRegion(args.dst_buffer, args.dst_offset, args.src_buffer,
                                        args.src_offset, args.num_bytes);
+      } break;
+      case Command::kSegmentCopies: {
+        auto& args = *reinterpret_cast<const SegmentCopiesArguments*>(stream);
+        auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+          if (before == after) {
+            return;
+          }
+          D3D12_RESOURCE_BARRIER barrier;
+          barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+          barrier.Transition.pResource = args.dst_buffer;
+          barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+          barrier.Transition.StateBefore = before;
+          barrier.Transition.StateAfter = after;
+          command_list->ResourceBarrier(1, &barrier);
+        };
+        if (!args.copy_count) {
+          // The upload failed. The recorded commands still expect state_after.
+          transition(args.state_before, args.state_after);
+          break;
+        }
+        transition(args.state_before, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (size_t i = 0; i < args.copy_count; ++i) {
+          const SegmentCopy& copy = segment_copies_[args.first_copy + i];
+          command_list->CopyBufferRegion(args.dst_buffer, copy.dst_offset, copy.src_buffer,
+                                         copy.src_offset, copy.num_bytes);
+        }
+        transition(D3D12_RESOURCE_STATE_COPY_DEST, args.state_after);
       } break;
       case Command::kD3DCopyResource: {
         auto& args = *reinterpret_cast<const D3DCopyResourceArguments*>(stream);
