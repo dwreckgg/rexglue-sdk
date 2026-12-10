@@ -35,6 +35,7 @@ add_executable(
   gpu/imgui_overlay_test.cpp
   gpu/xenos_base_test.cpp
   gpu/guest_shader_cache_test.cpp
+  gpu/soft_watch_test.cpp
   gpu/headless_test.cpp
   gpu/draw_state_test.cpp
   gpu/dxbc_operand_test.cpp

@@ -107,6 +107,10 @@ void SharedMemory::ShutdownCommon() {
   upload_prefetch_recording_ = false;
   submit_snapshot_scratch_.clear();
   submit_snapshot_scratch_.shrink_to_fit();
+  soft_watch_ = false;
+  for (std::vector<u64>& pages : soft_pages_) {
+    pages.clear();
+  }
   num_system_page_flags_ = 0;
   dirty_blocks_ = 0;
 }
@@ -355,6 +359,85 @@ void SharedMemory::EndWatchAheadFrame() {
   std::ranges::fill(uploaded_pages_[0], u64{0});
 }
 
+void SharedMemory::SetSoftWatch(bool enabled) {
+  soft_watch_ = enabled;
+  soft_watch_frames_ = 0;
+  auto lock = AcquireLock();
+  for (std::vector<u64>& pages : soft_pages_) {
+    pages.assign(enabled ? num_system_page_flags_ : 0, 0);
+  }
+}
+
+void SharedMemory::NoteSoftWatches() {
+  if (soft_ranges_.empty()) {
+    return;
+  }
+  auto lock = AcquireLock();
+  for (const PhysicalRange& range : soft_ranges_) {
+    const u32 page_last = (range.address + range.length - 1) >> page_size_log2_;
+    for (u32 page = range.address >> page_size_log2_; page <= page_last; ++page) {
+      const u32 word = page >> 6;
+      const u64 bit = u64{1} << (page & 63);
+      if ((soft_pages_[0][word] | soft_pages_[1][word]) & bit) {
+        continue;
+      }
+      soft_pages_[0][word] |= bit;
+      // The block joins the frame end refresh of its other pages, as after a write.
+      dirty_blocks_ |= (word >> 6) < 32 ? u32{1} << (word >> 6) : UINT32_MAX;
+    }
+  }
+}
+
+void SharedMemory::ForgetSoftWatches() {
+  auto lock = AcquireLock();
+  for (const PhysicalRange& range : watch_ranges_) {
+    const u32 page_last = (range.address + range.length - 1) >> page_size_log2_;
+    for (u32 page = range.address >> page_size_log2_; page <= page_last; ++page) {
+      soft_pages_[0][page >> 6] &= ~(u64{1} << (page & 63));
+      soft_pages_[1][page >> 6] &= ~(u64{1} << (page & 63));
+    }
+  }
+}
+
+void SharedMemory::EndSoftWatchFrame() {
+  if (!soft_watch_) {
+    return;
+  }
+  const bool age = ++soft_watch_frames_ % kSoftWatchFrames == 0;
+  watch_ranges_.clear();
+  {
+    auto lock = AcquireLock();
+    for (u32 i = 0; i < num_system_page_flags_; ++i) {
+      const u64 soft = soft_pages_[0][i] | soft_pages_[1][i];
+      if (!soft) {
+        continue;
+      }
+      // Atomic for AreRangesValidUnlocked, as in OnPhysicalWrite.
+      std::atomic_ref(system_page_flags_valid_[i])
+          .store(system_page_flags_valid_[i] &
+                     ~(soft & ~system_page_flags_valid_and_gpu_written_[i]),
+                 std::memory_order_relaxed);
+      for (u64 old = age ? soft_pages_[1][i] : 0; old; old &= old - 1) {
+        const u32 address =
+            ((i << 6) + static_cast<u32>(std::countr_zero(old))) << page_size_log2_;
+        if (!watch_ranges_.empty() &&
+            watch_ranges_.back().address + watch_ranges_.back().length == address) {
+          watch_ranges_.back().length += u32{1} << page_size_log2_;
+        } else {
+          watch_ranges_.push_back({address, u32{1} << page_size_log2_});
+        }
+      }
+    }
+    if (age) {
+      soft_pages_[1].swap(soft_pages_[0]);
+      std::ranges::fill(soft_pages_[0], u64{0});
+    }
+  }
+  if (!watch_ranges_.empty() && write_listener_registered_) {
+    write_watch_.WatchPhysicalWrites(std::span<const PhysicalRange>(watch_ranges_));
+  }
+}
+
 void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
   if (length == 0 || start >= kBufferSize) {
     return;
@@ -414,8 +497,20 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
     }
   }
 
-  if (write_listener_registered_) {
-    write_watch_.WatchPhysicalWrites(std::span<const PhysicalRange>(watch_ranges_));
+  if (!write_listener_registered_) {
+    return;
+  }
+  const std::span<const PhysicalRange> ranges(watch_ranges_);
+  if (!soft_watch_) {
+    write_watch_.WatchPhysicalWrites(ranges);
+  } else if (written_by_gpu || hard_watch_only_) {
+    // The frame end refresh keeps pages written by the GPU and does not reach converted data.
+    write_watch_.WatchPhysicalWrites(ranges);
+    ForgetSoftWatches();
+  } else {
+    soft_ranges_.clear();
+    write_watch_.WatchPhysicalWritesSoft(ranges, soft_ranges_);
+    NoteSoftWatches();
   }
 }
 
@@ -498,6 +593,41 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   }
 
   return UploadMergedRanges(merged_ranges.data(), merged_ranges.size(), count, uploaded_pages);
+}
+
+bool SharedMemory::RequestRangesForConversion(const std::pair<u32, u32>* ranges, size_t count) {
+  if (!soft_watch_) {
+    return RequestRanges(ranges, count);
+  }
+  // Pages that are valid already get no new watch below. Their soft watch ends before the request,
+  // so that no write is missed between the copy and the hard watch.
+  watch_ranges_.clear();
+  {
+    auto lock = AcquireLock();
+    for (size_t i = 0; i < count; ++i) {
+      if (!ranges[i].second || ranges[i].first >= kBufferSize) {
+        continue;
+      }
+      const u32 last = std::min(ranges[i].second, kBufferSize - ranges[i].first) - 1;
+      const u32 page_last = (ranges[i].first + last) >> page_size_log2_;
+      for (u32 page = ranges[i].first >> page_size_log2_; page <= page_last; ++page) {
+        if (((soft_pages_[0][page >> 6] | soft_pages_[1][page >> 6]) >> (page & 63)) & 1) {
+          watch_ranges_.push_back({page << page_size_log2_, u32{1} << page_size_log2_});
+        }
+      }
+    }
+  }
+  if (!watch_ranges_.empty() && write_listener_registered_) {
+    // One call each: the ranges of a request are in no order.
+    for (const PhysicalRange& range : watch_ranges_) {
+      write_watch_.WatchPhysicalWrites(range);
+    }
+    ForgetSoftWatches();
+  }
+  hard_watch_only_ = true;
+  const bool requested = RequestRanges(ranges, count);
+  hard_watch_only_ = false;
+  return requested;
 }
 
 bool SharedMemory::AreRangesValidUnlocked(const std::pair<u32, u32>* ranges, size_t count) const {
@@ -874,6 +1004,10 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
     std::atomic_ref(system_page_flags_valid_[i])
         .store(system_page_flags_valid_[i] & ~invalidate_bits, std::memory_order_relaxed);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+    if (!soft_pages_[0].empty()) {
+      soft_pages_[0][i] &= ~invalidate_bits;
+      soft_pages_[1][i] &= ~invalidate_bits;
+    }
     if ((i >> 6) < 32) {
       dirty_blocks_ |= (u32{1} << (i >> 6));
     } else {

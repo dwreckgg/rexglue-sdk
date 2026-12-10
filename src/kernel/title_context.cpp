@@ -179,6 +179,16 @@ void TitleContext::WatchPhysicalWrites(std::span<const PhysicalRange> ranges) {
   StateOf(runtime_).GetAddressSpace()->WatchPhysicalMemoryWrites(ranges);
 }
 
+void TitleContext::WatchPhysicalWritesSoft(std::span<const PhysicalRange> ranges,
+                                           std::vector<PhysicalRange>& soft_ranges) {
+  for (const PhysicalRange& range : ranges) {
+    if (!InPhysical(range.address, range.length)) {
+      return;
+    }
+  }
+  StateOf(runtime_).GetAddressSpace()->WatchPhysicalMemoryWrites(ranges, &soft_ranges);
+}
+
 bool TitleContext::ArePhysicalWritesWatched(PhysicalRange range) {
   return InPhysical(range.address, range.length) &&
          StateOf(runtime_).GetAddressSpace()->ArePhysicalMemoryWritesWatched(range);

@@ -15,6 +15,7 @@
 #include <span>
 #include <stop_token>
 #include <string_view>
+#include <vector>
 
 #include <rex/platform.h>
 #include <rex/result.h>
@@ -128,9 +129,24 @@ class IPhysicalWriteWatch {
   }
 
   /**
+   * Watches several ranges like WatchPhysicalWrites, but lets the watch skip the host protection of
+   * a page the title marks read only between its own rewrites (a soft watch). The title's next
+   * protection change that makes the page writable reaches the listeners as usual. A write without
+   * one does not, so a caller refreshes what it copied from the returned pages on its own.
+   *
+   * @param ranges The ranges in ascending order, apart from each other.
+   * @param soft_ranges Receives every part of the ranges that has only a soft watch, page granular
+   *                    and in no particular order. Nothing is added when all watches are hard.
+   */
+  virtual void WatchPhysicalWritesSoft(std::span<const PhysicalRange> ranges,
+                                       std::vector<PhysicalRange>& /*soft_ranges*/) {
+    WatchPhysicalWrites(ranges);
+  }
+
+  /**
    * Reports whether a write by the title to any page of the range reaches the listeners. A watch
    * leaves out the pages the title cannot write at that time, and the title can make them writable
-   * later without a notification.
+   * later without a notification. A soft watch does not count.
    *
    * @return True when each page is watched wherever the title can reach it.
    */

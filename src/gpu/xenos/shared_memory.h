@@ -98,6 +98,12 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   bool RequestRanges(const std::pair<u32, u32>* ranges, size_t count,
                      u32* uploaded_pages = nullptr);
   bool RequestRange(u32 start, u32 length, u32* uploaded_pages = nullptr);
+  /**
+   * RequestRanges for data that is converted once and kept until its watch fires, such as a texture.
+   * The frame end refresh of soft watched pages does not reach such a copy, so the pages get hard
+   * watches.
+   */
+  bool RequestRangesForConversion(const std::pair<u32, u32>* ranges, size_t count);
 
   /**
    * Submit snapshot (include/rex/gpu/submit_snapshot.h, gpu.xenos.gpu_submit_snapshot): the GPU
@@ -208,6 +214,24 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   void EndWatchAheadFrame();
 
   /**
+   * Soft watch: lets uploaded pages that the title itself toggles between read only and writable be
+   * watched without a host protection call (IPhysicalWriteWatch::WatchPhysicalWritesSoft). The
+   * title's protection change invalidates them as before. For a write without one there is
+   * EndSoftWatchFrame. Pages written by the GPU and those of RequestRangesForConversion always have
+   * hard watches. GPU thread only.
+   */
+  void SetSoftWatch(bool enabled);
+  /**
+   * At each frame end, when soft watch is on: soft watched pages become invalid, so a draw of the
+   * next frame copies them again. That is the refresh that every page got before it was limited to
+   * the 16 MB blocks with a write, for exactly the pages whose writes may go unseen. A page that the
+   * title left alone for kSoftWatchFrames to twice as many frames gets a hard watch. GPU thread
+   * only.
+   */
+  void EndSoftWatchFrame();
+  static constexpr u32 kSoftWatchFrames = 8;
+
+  /**
    * Uploads a range of host pages, only when the sparse host GPU memory allocation succeeded. The
    * ranges are page granular and sorted by address.
    *
@@ -264,6 +288,15 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   /** Scratch of MarkRangeValid. */
   std::vector<PhysicalRange> watch_ranges_;
 
+  bool soft_watch_ = false;
+  bool hard_watch_only_ = false;
+  u32 soft_watch_frames_ = 0;
+  /** Scratch of MarkRangeValid and EndSoftWatchFrame. */
+  std::vector<PhysicalRange> soft_ranges_;
+  /** Sets or clears the soft watch bits of soft_ranges_ or watch_ranges_. */
+  void NoteSoftWatches();
+  void ForgetSoftWatches();
+
   /** Scratch of RequestRanges. */
   std::vector<std::pair<u32, u32>> merged_ranges_;
 
@@ -301,6 +334,11 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   u32 num_system_page_flags_ = 0;
   /** Bitmask of 64-word (16 MB on 4 KB pages) blocks touched by GPU writes or CPU write watches. */
   u32 dirty_blocks_ = 0;
+  /**
+   * Pages with a soft watch, those set in the last kSoftWatchFrames frames and the older ones. A bit
+   * may stay behind when the title writes the page at that moment, which only costs an upload.
+   */
+  std::array<std::vector<u64>, 2> soft_pages_;
 
   struct GlobalWatch {
     GlobalWatchCallback callback;

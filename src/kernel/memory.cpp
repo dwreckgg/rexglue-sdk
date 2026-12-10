@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -144,6 +145,110 @@ void DeferLog(rex::log::Level level, std::format_string<Args...> fmt, Args&&... 
 
 std::atomic<u32> g_recovered_protect_count{0};
 std::atomic<u32> g_recovered_protect_address{0};
+
+/** Reads a switch from the environment: "0..." is off, any other text is on. */
+bool EnvironmentSwitch(const char* name, bool unset) {
+#if defined(_WIN32)
+  char* text = nullptr;
+  size_t length = 0;
+  const bool found = _dupenv_s(&text, &length, name) == 0 && text && text[0];
+  const bool on = found ? text[0] != '0' : unset;
+  std::free(text);
+  return on;
+#else
+  const char* text = std::getenv(name);
+  return text && text[0] ? text[0] != '0' : unset;
+#endif
+}
+
+/**
+ * The table only path of PhysicalHeap::Protect: a title that toggles a physical buffer between read
+ * only and read/write changes the guest page table, and the host pages stay writable. On unless
+ * REX_CHEAP_PHYSICAL_PROTECT is 0. Soft watches need it.
+ */
+bool CheapPhysicalProtectEnabled() {
+  static const bool enabled = EnvironmentSwitch("REX_CHEAP_PHYSICAL_PROTECT", true);
+  return enabled;
+}
+
+/** Compares a page at the end of its soft watch with its contents at the start. For diagnosis. */
+bool SoftWatchVerifyEnabled() {
+  static const bool enabled = EnvironmentSwitch("DOA4_SOFT_WATCH_VERIFY", false);
+  return enabled;
+}
+
+/** Counts and times the physical protection calls and logs them. For measurements. */
+bool WatchStatsEnabled() {
+  static const bool enabled =
+      EnvironmentSwitch("DOA4_PROTECT_STATS", false) || SoftWatchVerifyEnabled();
+  return enabled;
+}
+
+/** Only counted with WatchStatsEnabled, all under the watch lock but for relaxed reads. */
+struct WatchStats {
+  std::atomic<u64> protect_calls{0};
+  std::atomic<u64> protect_table_only{0};
+  std::atomic<u64> protect_host_calls{0};
+  std::atomic<u64> protect_ns{0};
+  std::atomic<u64> watch_calls{0};
+  std::atomic<u64> watch_host_calls{0};
+  std::atomic<u64> watch_ns{0};
+  std::atomic<u64> unwatch_host_calls{0};
+  std::atomic<u64> write_faults{0};
+  std::atomic<u64> soft_pages{0};
+  std::atomic<u64> hard_pages{0};
+  std::atomic<u64> soft_to_hard_pages{0};
+  std::atomic<u64> soft_fired_pages{0};
+  std::atomic<u64> hard_fired_pages{0};
+  std::atomic<u64> verified_pages{0};
+  std::atomic<u64> stray_pages{0};
+  std::atomic<u64> changed_by_other{0};
+};
+WatchStats g_watch_stats;
+
+void CountWatch(std::atomic<u64>& counter, u64 count = 1) {
+  if (WatchStatsEnabled()) {
+    counter.fetch_add(count, std::memory_order_relaxed);
+  }
+}
+
+class WatchStatsTimer : public NonCopyable {
+ public:
+  WatchStatsTimer(std::atomic<u64>& calls, std::atomic<u64>& ns) : ns_(ns) {
+    if (WatchStatsEnabled()) {
+      calls.fetch_add(1, std::memory_order_relaxed);
+      start_ = std::chrono::steady_clock::now();
+    }
+  }
+  ~WatchStatsTimer() {
+    if (WatchStatsEnabled()) {
+      ns_.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - start_)
+                                         .count()),
+                    std::memory_order_relaxed);
+    }
+  }
+
+ private:
+  std::atomic<u64>& ns_;
+  std::chrono::steady_clock::time_point start_;
+};
+
+void LogWatchStats() {
+  const auto get = [](const std::atomic<u64>& counter) {
+    return counter.load(std::memory_order_relaxed);
+  };
+  const WatchStats& s = g_watch_stats;
+  DeferLog(rex::log::Level::kInfo,
+           "physical protect: calls={} table_only={} host_calls={} ns={} | watch: calls={} "
+           "host_calls={} ns={} | unwatch host_calls={} faults={} | pages armed soft={} hard={} "
+           "soft_to_hard={} fired soft={} hard={} | verify: pages={} stray={} changed_by_other={}",
+           get(s.protect_calls), get(s.protect_table_only), get(s.protect_host_calls),
+           get(s.protect_ns), get(s.watch_calls), get(s.watch_host_calls), get(s.watch_ns),
+           get(s.unwatch_host_calls), get(s.write_faults), get(s.soft_pages), get(s.hard_pages),
+           get(s.soft_to_hard_pages), get(s.soft_fired_pages), get(s.hard_fired_pages),
+           get(s.verified_pages), get(s.stray_pages), get(s.changed_by_other));
+}
 
 u32 DescribeCrashAddress(u64 host_address, std::span<char> out) {
   constexpr u64 kGuestAddressSpace = u64{1} << 32;
@@ -646,6 +751,7 @@ bool GuestAddressSpace::AccessViolationCallback(void* host_address, bool is_writ
   // A length of 1 never crosses a page boundary.
   auto physical_heap = static_cast<PhysicalHeap*>(heap);
   if (physical_heap->TriggerCallbacksLocked(virtual_address, 1, is_write, false)) {
+    CountWatch(g_watch_stats.write_faults);
     return true;
   }
   lock.unlock();
@@ -706,11 +812,17 @@ void GuestAddressSpace::EnablePhysicalMemoryAccessCallbacks(
   WatchPhysicalMemoryWrites({&range, 1});
 }
 
-void GuestAddressSpace::WatchPhysicalMemoryWrites(std::span<const PhysicalRange> ranges) {
+void GuestAddressSpace::WatchPhysicalMemoryWrites(std::span<const PhysicalRange> ranges,
+                                                  std::vector<PhysicalRange>* soft_ranges) {
   const DeferredLogScope deferred_logs;
   std::lock_guard lock(watch_mutex_);
+  const WatchStatsTimer timer(g_watch_stats.watch_calls, g_watch_stats.watch_ns);
+  // Without the table only path each title lock makes its host call anyway.
+  if (!CheapPhysicalProtectEnabled()) {
+    soft_ranges = nullptr;
+  }
   for (PhysicalHeap* heap : {&heaps_.va0000000, &heaps_.vc0000000, &heaps_.ve0000000}) {
-    heap->WatchWritesLocked(ranges);
+    heap->WatchWritesLocked(ranges, soft_ranges);
   }
 }
 
@@ -949,23 +1061,6 @@ static rex::memory::PageAccess HostAccessFor(const BaseHeap& heap, u32 protect) 
 }
 
 constexpr u32 kHostKeptWritableBit = 1u;
-
-bool CheapPhysicalProtectEnabled() {
-  static const bool enabled = [] {
-#if defined(_WIN32)
-    char* env = nullptr;
-    size_t len = 0;
-    const bool off = (_dupenv_s(&env, &len, "REX_CHEAP_PHYSICAL_PROTECT") == 0) && env &&
-                     env[0] == '0';
-    std::free(env);
-    return !off;
-#else
-    const char* env = std::getenv("REX_CHEAP_PHYSICAL_PROTECT");
-    return !env || !env[0] || env[0] != '0';
-#endif
-  }();
-  return enabled;
-}
 
 bool IsProtectClassRead(u32 protect) {
   return (protect & kernel::kMemoryProtectRead) && !(protect & kernel::kMemoryProtectWrite) &&
@@ -1988,11 +2083,11 @@ bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 all
   PendingScribble scribble(allocation_type, protect);
   const DeferredLogScope deferred_logs;
   auto reconcile_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // The parent heap allocation gives a physical address in the first 512MB.
   u32 parent_base_address = GetPhysicalAddress(base_address);
-  std::lock_guard<std::recursive_mutex> parent_lock(parent_heap_->heap_mutex_);
+  std::unique_lock<std::recursive_mutex> parent_lock(parent_heap_->heap_mutex_);
   const u32 parent_size =
       parent_base_address % alignment == 0 ? rex::RoundUpPow2(size, alignment) : size;
   const u32 parent_first =
@@ -2034,7 +2129,86 @@ bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 all
   scribble.Add(*parent_heap_, parent_base_address, size);
   scribble.Add(*this, address, size);
 
+  // A commit over committed pages can make a watched page writable. The watch lock comes first.
+  parent_lock.unlock();
+  heap_lock.unlock();
+  if (reconcile_lock) {
+    reconcile_lock.unlock();
+  }
+  FireSoftWatchesAfterAlloc(address, size, protect);
   return true;
+}
+
+void PhysicalHeap::FireSoftWatchesAfterAlloc(u32 address, u32 size, u32 protect) {
+  if (!(protect & kernel::kMemoryProtectWrite)) {
+    return;
+  }
+  std::lock_guard lock(memory_->watch_mutex_);
+  const u32 start_page = (address - heap_base_) >> page_size_shift_;
+  const u32 end_page = (address - heap_base_ + size - 1) >> page_size_shift_;
+  if (AnyPageWatchedLocked(start_page, end_page, false)) {
+    TriggerCallbacksLocked(address, size, true, true);
+  }
+}
+
+bool PhysicalHeap::AnyPageWatchedLocked(u32 start_page_number, u32 end_page_number,
+                                        bool hard) const {
+  const u64 first_byte =
+      (static_cast<u64>(start_page_number) << page_size_shift_) + GetHostAddressOffset();
+  const u64 last_byte =
+      ((static_cast<u64>(end_page_number) + 1) << page_size_shift_) - 1 + GetHostAddressOffset();
+  const u32 first = static_cast<u32>(first_byte / system_page_size_);
+  const u32 last = std::min(static_cast<u32>(last_byte / system_page_size_), system_page_count_ - 1);
+  for (u32 i = first >> 6; i <= last >> 6; ++i) {
+    const SystemPageFlagsBlock& block = system_page_flags_[i];
+    u64 pages = hard ? block.host_protected : block.notify_on_invalidation & ~block.host_protected;
+    if (i == first >> 6) {
+      pages &= UINT64_MAX << (first & 63);
+    }
+    if (i == last >> 6) {
+      pages &= UINT64_MAX >> (63 - (last & 63));
+    }
+    if (pages) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace {
+
+u64 HashHostPage(const u8* page, u32 size) {
+  u64 hash = 0xCBF29CE484222325;
+  for (u32 i = 0; i < size; i += sizeof(u64)) {
+    u64 word;
+    std::memcpy(&word, page + i, sizeof(word));
+    hash = std::rotl((hash ^ word) * 0x9E3779B97F4A7C15, 29);
+  }
+  return hash;
+}
+
+}  // namespace
+
+void PhysicalHeap::NoteSoftWatchContents(u32 system_page) {
+  soft_watch_hashes_.resize(system_page_count_);
+  soft_watch_hashes_[system_page] =
+      HashHostPage(membase_ + heap_base_ + static_cast<size_t>(system_page) * system_page_size_,
+                   system_page_size_);
+}
+
+void PhysicalHeap::CheckSoftWatchContents(u32 system_page, bool by_protect) {
+  CountWatch(g_watch_stats.verified_pages);
+  if (soft_watch_hashes_[system_page] ==
+      HashHostPage(membase_ + heap_base_ + static_cast<size_t>(system_page) * system_page_size_,
+                   system_page_size_)) {
+    return;
+  }
+  CountWatch(by_protect ? g_watch_stats.stray_pages : g_watch_stats.changed_by_other);
+  if (by_protect && g_watch_stats.stray_pages.load(std::memory_order_relaxed) <= 16) {
+    DeferLog(rex::log::Level::kWarn,
+             "soft watch: heap {:08X} system page {:X} was written without a protection change",
+             heap_base_, system_page);
+  }
 }
 
 bool PhysicalHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 alignment,
@@ -2116,9 +2290,20 @@ bool PhysicalHeap::Release(u32 base_address, u32* out_region_size) {
   return BaseHeap::ReleaseLocked(base_address, out_region_size);
 }
 
+/**
+ * The whole change runs under the watch lock. The listeners' own state is guarded by that lock, so
+ * the callbacks cannot run outside of it, and no watch can be set between the callbacks and the new
+ * table entry. The time it is held comes from the host protection calls, which the table only path
+ * and soft watches leave out.
+ */
 bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect) {
   const DeferredLogScope deferred_logs;
+  const WatchStatsTimer timer(g_watch_stats.protect_calls, g_watch_stats.protect_ns);
   std::lock_guard lock(memory_->watch_mutex_);
+  if (WatchStatsEnabled() &&
+      g_watch_stats.protect_calls.load(std::memory_order_relaxed) % 65536 == 0) {
+    LogWatchStats();
+  }
 
   u32 parent_start_page;
   u32 parent_end_page;
@@ -2141,39 +2326,34 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
 
   // Only invalidate when making writable again, not when marking a range immutable.
   bool any_watched = false;
+  bool any_hard_watched = false;
   if (protect & kernel::kMemoryProtectWrite) {
-    any_watched = TriggerCallbacksLocked(address, size, true, true, false);
+    u32 fire_address = address;
+    u32 fire_size = size;
+    // The table entry of a guest page covers all of its system pages. A soft watch must not outlive
+    // the missing write bit, so the rest of the first and last guest page is fired too.
+    if (AnyPageWatchedLocked(view_start_page, view_end_page, false)) {
+      fire_address = heap_base_ + (view_start_page << page_size_shift_);
+      fire_size = (view_end_page - view_start_page + 1) << page_size_shift_;
+    }
+    any_watched =
+        TriggerCallbacksLocked(fire_address, fire_size, true, true, false, &any_hard_watched);
   }
 
   // cheap_physical_protect: skip redundant host VirtualProtect when toggling physical pages
-  // between read-only and read/write and no page in the range is write-watched or would loosen
-  // host protection beyond what the host already grants.
+  // between read-only and read/write and no page in the range is hard-watched (its host page is
+  // read only) or would loosen host protection beyond what the host already grants.
   const bool to_read_write = IsProtectClassReadWrite(protect);
   const bool to_read = !to_read_write && IsProtectClassRead(protect);
   if (CheapPhysicalProtectEnabled() && !old_protect &&
       page_size_ >= memory_->system_page_size_ &&
       parent_heap_->page_size_ >= memory_->system_page_size_ &&
-      ((to_read_write && !any_watched) || to_read)) {
+      ((to_read_write && !any_hard_watched) || to_read)) {
     std::lock_guard<std::recursive_mutex> view_lock(heap_mutex_);
     std::lock_guard<std::recursive_mutex> parent_lock(parent_heap_->heap_mutex_);
 
-    bool can_skip_host_protect = true;
-    if (!to_read_write) {
-      const u64 first_byte =
-          (static_cast<u64>(view_start_page) << page_size_shift_) + GetHostAddressOffset();
-      const u64 last_byte =
-          ((static_cast<u64>(view_end_page) + 1) << page_size_shift_) - 1 + GetHostAddressOffset();
-      const u32 sys_first = static_cast<u32>(first_byte / system_page_size_);
-      const u32 sys_last =
-          std::min(static_cast<u32>(last_byte / system_page_size_), system_page_count_ - 1);
-      for (u32 i = sys_first; i <= sys_last; ++i) {
-        if (system_page_flags_[i >> 6].notify_on_invalidation &
-            (static_cast<u64>(1) << (i & 63))) {
-          can_skip_host_protect = false;
-          break;
-        }
-      }
-    }
+    const bool can_skip_host_protect =
+        to_read_write || !AnyPageWatchedLocked(view_start_page, view_end_page, true);
 
     const u32 new_access_rank = PageAccessRank(ToPageAccess(protect));
     auto check_table = [&](const std::vector<PageEntry>& table, u32 first, u32 last) {
@@ -2211,6 +2391,7 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
       };
       commit_table(parent_heap_->page_table_, parent_start_page, parent_end_page);
       commit_table(page_table_, view_start_page, view_end_page);
+      CountWatch(g_watch_stats.protect_table_only);
       return true;
     }
   }
@@ -2246,6 +2427,8 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
     }
   }
 
+  CountWatch(g_watch_stats.protect_host_calls,
+             skip_parent_protect || IsRawPhysicalView(*parent_heap_) ? 1 : 2);
   if (!skip_parent_protect && !parent_heap_->ProtectLocked(parent_address, size, protect, old_protect)) {
     DeferLog(rex::log::Level::kError, "PhysicalHeap::Protect failed due to parent heap failure");
     return false;
@@ -2259,14 +2442,14 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
  *
  * A page the title cannot write is left alone because access violations must reach the title there.
  *
- * Protecting is a system call that costs far more than the pages in it. A watched page of a
+ * Protecting is a system call that costs far more than the pages in it. A hard watched page of a
  * writable guest page is read only already, so one call goes on across such pages, within a range
- * and between two ranges. A page outside the ranges that is not watched ends the call and stays as
- * it is.
- *
- * @param ranges The physical ranges in ascending order.
+ * and between two ranges. A page outside the ranges that has no hard watch ends the call and stays
+ * as it is. So does a page inside them that gets a soft watch: the host page stays writable, and no
+ * call for its neighbours may change that.
  */
-void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges) {
+void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges,
+                                     std::vector<PhysicalRange>* soft_ranges) {
   const u32 physical_address_offset = GetPhysicalAddress(heap_base_);
   u8* const protect_base = membase_ + heap_base_;
   u32 protect_first = UINT32_MAX;
@@ -2277,15 +2460,19 @@ void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges) {
           protect_base + static_cast<size_t>(protect_first) * system_page_size_,
           static_cast<size_t>(protect_last + 1 - protect_first) * system_page_size_,
           rex::memory::PageAccess::kReadOnly);
+      CountWatch(g_watch_stats.watch_host_calls);
       protect_first = UINT32_MAX;
     }
   };
-  const auto is_watched = [this](u32 page) {
-    return (system_page_flags_[page >> 6].notify_on_invalidation >> (page & 63) & 1) != 0;
+  const auto is_hard_watched = [this](u32 page) {
+    return (system_page_flags_[page >> 6].host_protected >> (page & 63) & 1) != 0;
   };
   // The system pages of one guest page follow each other and have the same access.
   u32 last_guest_page_number = UINT32_MAX;
   bool last_writable = false;
+  // The title itself marked the page read only (with write combine, which the host maps as
+  // writable), so it changes the protection before it writes.
+  bool last_title_read_only = false;
   const auto is_writable = [&, this](u32 page) {
     const u32 guest_page_number =
         rex::SatSub(page * system_page_size_, GetHostAddressOffset()) >> page_size_shift_;
@@ -2307,11 +2494,24 @@ void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges) {
             : ToPageAccess(page_table_[guest_page_number].current_protect);
     const bool writable = access != rex::memory::PageAccess::kNoAccess &&
                           access != rex::memory::PageAccess::kReadOnly;
+    last_title_read_only = false;
     if (page_size_ >= system_page_size_) {
       last_guest_page_number = guest_page_number;
       last_writable = writable;
+      last_title_read_only =
+          !(page_table_[guest_page_number].current_protect & kernel::kMemoryProtectWrite);
     }
     return writable;
+  };
+  const auto add_soft_range = [&](u32 page) {
+    const u32 address =
+        rex::SatSub(page * system_page_size_, GetHostAddressOffset()) + physical_address_offset;
+    if (!soft_ranges->empty() &&
+        soft_ranges->back().address + soft_ranges->back().length == address) {
+      soft_ranges->back().length += system_page_size_;
+    } else {
+      soft_ranges->push_back({address, system_page_size_});
+    }
   };
 
   for (const PhysicalRange& range : ranges) {
@@ -2340,28 +2540,51 @@ void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges) {
 
     if (protect_first != UINT32_MAX) {
       for (u32 page = protect_last + 1; page < page_first; ++page) {
-        if (!is_watched(page) || !is_writable(page)) {
+        if (!is_hard_watched(page) || !is_writable(page)) {
           protect_run();
           break;
         }
       }
     }
     for (u32 page = page_first; page <= page_last; ++page) {
-      const bool watched = is_watched(page);
-      if (watched && protect_first == UINT32_MAX) {
+      const bool hard_watched = is_hard_watched(page);
+      if (hard_watched && protect_first == UINT32_MAX) {
         continue;
       }
       if (!is_writable(page)) {
         protect_run();
         continue;
       }
-      if (!watched) {
-        system_page_flags_[page >> 6].notify_on_invalidation |= u64{1} << (page & 63);
-        if (protect_first == UINT32_MAX) {
-          protect_first = page;
-        }
-        protect_last = page;
+      if (hard_watched) {
+        continue;
       }
+      SystemPageFlagsBlock& flags = system_page_flags_[page >> 6];
+      const u64 bit = u64{1} << (page & 63);
+      const bool soft_watched = (flags.notify_on_invalidation & bit) != 0;
+      if (soft_ranges && last_title_read_only && (soft_watched || (flags.title_rewrites & bit))) {
+        protect_run();
+        if (!soft_watched) {
+          flags.notify_on_invalidation |= bit;
+          CountWatch(g_watch_stats.soft_pages);
+          if (SoftWatchVerifyEnabled()) {
+            NoteSoftWatchContents(page);
+          }
+        }
+        add_soft_range(page);
+        continue;
+      }
+      if (soft_watched) {
+        // The caller needs every write, or kept the page for long without one. Start over.
+        flags.title_rewrites &= ~bit;
+        CountWatch(g_watch_stats.soft_to_hard_pages);
+      }
+      flags.notify_on_invalidation |= bit;
+      flags.host_protected |= bit;
+      CountWatch(g_watch_stats.hard_pages);
+      if (protect_first == UINT32_MAX) {
+        protect_first = page;
+      }
+      protect_last = page;
     }
   }
   protect_run();
@@ -2388,7 +2611,7 @@ u32 PhysicalHeap::CountWatchedPagesLocked(PhysicalRange range) const {
                system_page_count_ - 1);
   u32 watched_count = 0;
   for (u32 page = page_first; page <= page_last; ++page) {
-    watched_count += (system_page_flags_[page >> 6].notify_on_invalidation >> (page & 63)) & 1;
+    watched_count += (system_page_flags_[page >> 6].host_protected >> (page & 63)) & 1;
   }
   return watched_count;
 }
@@ -2400,8 +2623,12 @@ bool PhysicalHeap::TriggerCallbacks(u32 virtual_address, u32 length, bool is_wri
 }
 
 bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool is_write,
-                                          bool unwatch_exact_range, bool unprotect) {
+                                          bool unwatch_exact_range, bool unprotect,
+                                          bool* out_any_hard) {
   REX_ASSERT(is_write);
+  if (out_any_hard) {
+    *out_any_hard = false;
+  }
   if (!is_write) {
     return false;
   }
@@ -2441,7 +2668,13 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
     }
     if (block) {
       any_watched = true;
-      break;
+      if (!out_any_hard) {
+        break;
+      }
+      if (block & system_page_flags_[i].host_protected) {
+        *out_any_hard = true;
+        break;
+      }
     }
   }
   if (!any_watched) {
@@ -2499,8 +2732,9 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
     u8* protect_base = membase_ + heap_base_;
     u32 unprotect_system_page_first = UINT32_MAX;
     for (u32 i = system_page_first; i <= system_page_last; ++i) {
-      bool unprotect_page = (system_page_flags_[i >> 6].notify_on_invalidation &
-                             (static_cast<u64>(1) << (i & 63))) != 0;
+      // The host page of a soft watch was never protected.
+      bool unprotect_page =
+          (system_page_flags_[i >> 6].host_protected & (static_cast<u64>(1) << (i & 63))) != 0;
       if (unprotect_page) {
         u32 guest_page_number =
             rex::SatSub(i * system_page_size_, GetHostAddressOffset()) >> page_size_shift_;
@@ -2522,6 +2756,7 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
               protect_base + static_cast<size_t>(unprotect_system_page_first) * system_page_size_,
               static_cast<size_t>(i - unprotect_system_page_first) * system_page_size_,
               rex::memory::PageAccess::kReadWrite);
+          CountWatch(g_watch_stats.unwatch_host_calls);
           unprotect_system_page_first = UINT32_MAX;
         }
       }
@@ -2532,6 +2767,7 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
           static_cast<size_t>(system_page_last + 1 - unprotect_system_page_first) *
               system_page_size_,
           rex::memory::PageAccess::kReadWrite);
+      CountWatch(g_watch_stats.unwatch_host_calls);
     }
   }
 
@@ -2543,7 +2779,22 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
     if (i == block_index_last && (system_page_last & 63) != 63) {
       mask |= ~((static_cast<u64>(1) << ((system_page_last & 63) + 1)) - 1);
     }
-    system_page_flags_[i].notify_on_invalidation &= mask;
+    SystemPageFlagsBlock& flags = system_page_flags_[i];
+    const u64 fired = flags.notify_on_invalidation & ~mask;
+    if (WatchStatsEnabled()) {
+      u64 soft = fired & ~flags.host_protected;
+      CountWatch(g_watch_stats.soft_fired_pages, static_cast<u64>(std::popcount(soft)));
+      CountWatch(g_watch_stats.hard_fired_pages,
+                 static_cast<u64>(std::popcount(fired & flags.host_protected)));
+      for (; SoftWatchVerifyEnabled() && soft; soft &= soft - 1) {
+        CheckSoftWatchContents((i << 6) + static_cast<u32>(std::countr_zero(soft)), !unprotect);
+      }
+    }
+    if (!unprotect) {
+      flags.title_rewrites |= fired;
+    }
+    flags.notify_on_invalidation &= mask;
+    flags.host_protected &= mask;
   }
 
   return true;
@@ -2563,7 +2814,7 @@ bool PhysicalHeap::IsHostPageWriteWatched(u32 host_page_number) const {
   if (host_page_number >= system_page_count_) {
     return false;
   }
-  return (system_page_flags_[host_page_number >> 6].notify_on_invalidation &
+  return (system_page_flags_[host_page_number >> 6].host_protected &
           (static_cast<u64>(1) << (host_page_number & 63))) != 0;
 }
 

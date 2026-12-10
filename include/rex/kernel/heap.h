@@ -544,12 +544,20 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
    * Enables write invalidation notifications for the system pages of physical ranges. Requires the
    * lock from GuestAddressSpace::LockWatches().
    *
+   * A hard watch makes the host page read only, so every write through this view faults. A soft
+   * watch sets the flag alone. It is only given to a page whose table entry has no write bit, so the
+   * title must change the protection before it writes, and only once the title did so to a watched
+   * page before. A hard request turns a soft watch into a hard one, never the other way around.
+   *
    * @param ranges The ranges in ascending order.
+   * @param soft_ranges Null for hard watches only. Otherwise soft watches are allowed and the
+   *                    physical ranges of the pages that have one are appended.
    */
-  void WatchWritesLocked(std::span<const PhysicalRange> ranges);
+  void WatchWritesLocked(std::span<const PhysicalRange> ranges,
+                         std::vector<PhysicalRange>* soft_ranges = nullptr);
 
   /**
-   * Counts the system pages of a physical range that are watched. Requires the lock from
+   * Counts the system pages of a physical range that have a hard watch. Requires the lock from
    * GuestAddressSpace::LockWatches().
    */
   u32 CountWatchedPagesLocked(PhysicalRange range) const;
@@ -557,14 +565,16 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
    * Triggers the physical memory access callbacks of the watched pages in a range.
    *
    * @param unwatch_exact_range True to unwatch only the requested range.
-   * @param unprotect True to restore host write access.
+   * @param unprotect True to restore host write access. False is for Protect, which does it itself.
    * @return True when any page in the range was watched.
    */
   bool TriggerCallbacks(u32 virtual_address, u32 length, bool is_write, bool unwatch_exact_range,
                         bool unprotect = true);
 
+  /** @param out_any_hard Receives whether any page in the range had a hard watch. */
   bool TriggerCallbacksLocked(u32 virtual_address, u32 length, bool is_write,
-                              bool unwatch_exact_range, bool unprotect = true);
+                              bool unwatch_exact_range, bool unprotect = true,
+                              bool* out_any_hard = nullptr);
 
   /**
    * Translates a guest address in this heap to its physical address.
@@ -584,6 +594,17 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
    */
   std::unique_lock<rex::platform::RankedMutex> AcquireHostPageReconcileLock() const override;
 
+  /** Whether any system page of the guest pages has a watch of the kind. Requires the watch lock. */
+  bool AnyPageWatchedLocked(u32 start_page_number, u32 end_page_number, bool hard) const;
+  /**
+   * Fires the watches of guest pages that an allocation made writable while one of them had a soft
+   * watch. The caller holds no lock.
+   */
+  void FireSoftWatchesAfterAlloc(u32 address, u32 size, u32 protect);
+  /** Keeps or compares the hash of a soft watched page (DOA4_SOFT_WATCH_VERIFY). */
+  void NoteSoftWatchContents(u32 system_page);
+  void CheckSoftWatchContents(u32 system_page, bool by_protect);
+
   VirtualHeap* parent_heap_; /**< Virtual heap whose pages back this physical heap. */
 
   u32 system_page_size_;
@@ -594,9 +615,19 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
   struct SystemPageFlagsBlock {
     /** Set bits mark the pages whose writes trigger invalidation callbacks. */
     u64 notify_on_invalidation;
+    /**
+     * The hard watches, a subset of notify_on_invalidation. Set wherever a watch made the host page
+     * read only and cleared only with the watch, so a page that is watched without it is as
+     * writable on the host as its table entry says.
+     */
+    u64 host_protected;
+    /** Pages whose watch ended because the title made them writable, so the next may be soft. */
+    u64 title_rewrites;
   };
   /** Guarded by GuestAddressSpace::LockWatches(). */
   std::vector<SystemPageFlagsBlock> system_page_flags_;
+  /** One hash a system page, only with DOA4_SOFT_WATCH_VERIFY. Guarded like the flags. */
+  std::vector<u64> soft_watch_hashes_;
 };
 
 enum class AccessViolationResult : u8 {
@@ -752,8 +783,10 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
    * Enables the write callbacks for several ranges, each snapped to system page boundaries.
    *
    * @param ranges The ranges in ascending order.
+   * @param soft_ranges Null for hard watches only, see PhysicalHeap::WatchWritesLocked.
    */
-  void WatchPhysicalMemoryWrites(std::span<const PhysicalRange> ranges);
+  void WatchPhysicalMemoryWrites(std::span<const PhysicalRange> ranges,
+                                 std::vector<PhysicalRange>* soft_ranges = nullptr);
 
   /**
    * Reports whether the write callbacks cover a physical range through every view it can be reached

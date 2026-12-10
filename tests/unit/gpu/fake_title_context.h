@@ -63,6 +63,14 @@ class FakeTitleContext final : public IPhysicalMemory,
   }
   using IPhysicalWriteWatch::WatchPhysicalWrites;
   void WatchPhysicalWrites(PhysicalRange range) override { watched.push_back(range); }
+  void WatchPhysicalWritesSoft(std::span<const PhysicalRange> ranges,
+                               std::vector<PhysicalRange>& soft_ranges) override {
+    ++soft_requests;
+    WatchPhysicalWrites(ranges);
+    if (soft_watches) {
+      soft_ranges.insert(soft_ranges.end(), ranges.begin(), ranges.end());
+    }
+  }
   bool ArePhysicalWritesWatched(PhysicalRange) override { return writes_watched; }
   ScopeGuard LockWriteWatches() override { return ScopeGuard(); }
   Result<void> RaiseGraphicsInterrupt(u32, u32) override { return {}; }
@@ -93,6 +101,9 @@ class FakeTitleContext final : public IPhysicalMemory,
   std::vector<PhysicalRange> watched;
   /** The answer of ArePhysicalWritesWatched. */
   bool writes_watched = true;
+  /** Whether WatchPhysicalWritesSoft gives soft watches, and how often it was called. */
+  bool soft_watches = false;
+  int soft_requests = 0;
 
  private:
   kernel::GuestAddressSpace& memory_;
