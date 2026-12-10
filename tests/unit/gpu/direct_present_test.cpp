@@ -75,6 +75,8 @@ class FakePresenter final : public Presenter {
   std::atomic<PaintResult> next_result{PaintResult::kPresented};
   std::atomic<int> connects{0};
   std::atomic<bool> overlap{false};
+  /** How long a paint or a connection stays in the swap chain. The real one takes 100 us. */
+  std::atomic<int> hold_us{0};
   u32 width = 0;
   using Result = PaintResult;
 
@@ -120,7 +122,10 @@ class FakePresenter final : public Presenter {
     if (inside_.exchange(true)) {
       overlap = true;
     }
-    std::this_thread::yield();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(hold_us);
+    while (std::chrono::steady_clock::now() < end) {
+      std::this_thread::yield();
+    }
   }
   void Leave() { inside_ = false; }
 
@@ -389,6 +394,7 @@ REX_TEST_CASE("the two threads never share the swap chain while overlays come an
               "[gpu][direct_present]") {
   Fixture f;
   constexpr u32 kFrames = 3000;
+  f.presenter().hold_us = 100;
   std::atomic<bool> done{false};
   std::atomic<u32> made{0};
   std::thread guest([&] {
@@ -418,6 +424,11 @@ REX_TEST_CASE("the two threads never share the swap chain while overlays come an
     // Like the present loop, which waits for the next frame.
     const u32 seen = made;
     while (made == seen && !done) {
+      std::this_thread::yield();
+    }
+    // The next turn starts anywhere in a frame, also while the guest thread is in the swap chain.
+    const auto phase = std::chrono::steady_clock::now() + std::chrono::microseconds(turns * 37 % 300);
+    while (std::chrono::steady_clock::now() < phase) {
       std::this_thread::yield();
     }
   }
