@@ -19,11 +19,13 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <rex/guest.h>
 #include <rex/platform.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/memory/virtual_memory.h>
@@ -536,13 +538,12 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
   bool Protect(u32 address, u32 size, u32 protect, u32* old_protect = nullptr) override;
 
   /**
-   * Enables write invalidation notifications for the system pages of a physical range.
+   * Enables write invalidation notifications for the system pages of physical ranges. Requires the
+   * lock from GuestAddressSpace::LockWatches().
    *
-   * @param enable_invalidation_notifications True to notify when the title writes the range.
-   * @param enable_data_providers True to enable data providers, which are unsupported.
+   * @param ranges The ranges in ascending order.
    */
-  void EnableAccessCallbacks(u32 physical_address, u32 length,
-                             bool enable_invalidation_notifications, bool enable_data_providers);
+  void WatchWritesLocked(std::span<const PhysicalRange> ranges);
   /**
    * Triggers the physical memory access callbacks of the watched pages in a range.
    *
@@ -737,6 +738,13 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
   void EnablePhysicalMemoryAccessCallbacks(u32 physical_address, u32 length,
                                            bool enable_invalidation_notifications,
                                            bool enable_data_providers);
+
+  /**
+   * Enables the write callbacks for several ranges, each snapped to system page boundaries.
+   *
+   * @param ranges The ranges in ascending order.
+   */
+  void WatchPhysicalMemoryWrites(std::span<const PhysicalRange> ranges);
 
   /**
    * Allocates virtual memory from the system heap, kept apart from title memory but reachable with

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <catch2/benchmark/catch_benchmark.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -102,6 +103,8 @@ class TestSharedMemory final : public rex::gpu::SharedMemory {
   }
 
   rex::u32 PageSizeLog2() const { return GetPageSizeLog2(); }
+  using SharedMemory::EndWatchAheadFrame;
+  using SharedMemory::SetWatchAhead;
 
   rex::u32 uploads = 0;
   rex::u64 pages = 0;
@@ -697,6 +700,100 @@ REX_TEST_CASE_METHOD(Fixture, "a scratch register in a type 0 range is written b
 
   driver.DetachTitle();
   driver.Shutdown();
+}
+
+REX_TEST_CASE_METHOD(Fixture, "an upload watches the pages of its block from two frames ago",
+                     "[gpu][xenos][shared_memory]") {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  TestSharedMemory shared(title);
+  REQUIRE(title.listeners.size() == 1);
+  const rex::u32 page = rex::u32{1} << shared.PageSizeLog2();
+  const rex::u32 block = page * 64 * 100;
+  // Pages 4 and 5 of the block touch, page 9 is apart, the last one is in the next block.
+  const std::vector<rex::u32> addresses = {block + 4 * page, block + 5 * page, block + 9 * page,
+                                           block + 64 * page};
+  const auto watched = [&title] {
+    std::vector<std::pair<rex::u32, rex::u32>> ranges;
+    for (const rex::PhysicalRange& range : title.watched) {
+      ranges.emplace_back(range.address, range.length);
+    }
+    title.watched.clear();
+    return ranges;
+  };
+  const auto write = [&](rex::u32 address) {
+    title.listeners[0]->OnPhysicalWrite({address, page}, true);
+  };
+  using Ranges = std::vector<std::pair<rex::u32, rex::u32>>;
+
+  const bool enabled = GENERATE(false, true);
+  shared.SetWatchAhead(enabled);
+  for (const rex::u32 address : addresses) {
+    REQUIRE(shared.RequestRange(address, page));
+  }
+  CHECK(shared.uploads == 4);
+  watched();
+
+  // One frame later the pages are not expected yet.
+  shared.EndWatchAheadFrame();
+  for (const rex::u32 address : addresses) {
+    write(address);
+  }
+  REQUIRE(shared.RequestRange(addresses[0], page));
+  CHECK(watched() == Ranges{{addresses[0], page}});
+  write(addresses[0]);
+
+  // Two frames later they are, except in another block.
+  shared.EndWatchAheadFrame();
+  REQUIRE(shared.RequestRange(addresses[0], page));
+  CHECK(watched() == (enabled ? Ranges{{addresses[0], 2 * page}, {addresses[2], page}}
+                              : Ranges{{addresses[0], page}}));
+  // Watched is not uploaded: each page is still copied at its own request.
+  CHECK(shared.uploads == 6);
+  REQUIRE(shared.RequestRange(addresses[2], page));
+  CHECK(shared.uploads == 7);
+  // A valid page needs no watch.
+  CHECK(watched() == (enabled ? Ranges{{addresses[1], page}, {addresses[2], page}}
+                              : Ranges{{addresses[2], page}}));
+
+  // A write to a page that was watched early still makes the next request upload it.
+  REQUIRE(shared.RequestRange(addresses[1], page));
+  CHECK(shared.uploads == 8);
+  REQUIRE(shared.RequestRange(addresses[1], page));
+  CHECK(shared.uploads == 8);
+  write(addresses[1]);
+  REQUIRE(shared.RequestRange(addresses[1], page));
+  CHECK(shared.uploads == 9);
+
+  // GPU writes watch their own range only.
+  watched();
+  write(addresses[0]);
+  shared.RangeWrittenByGPU(addresses[2], page);
+  CHECK(watched() == Ranges{{addresses[2], page}});
+}
+
+REX_TEST_CASE_METHOD(Fixture, "a request sees one invalid page anywhere in its range",
+                     "[gpu][xenos][shared_memory]") {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  TestSharedMemory shared(title);
+  const rex::u32 page = rex::u32{1} << shared.PageSizeLog2();
+  // Starts and ends inside a block and covers a whole one.
+  const rex::u32 first = 64 * 50 + 60;
+  constexpr rex::u32 kPages = 4 + 64 + 3;
+  REQUIRE(shared.RequestRange(first * page, kPages * page));
+  CHECK(shared.pages == kPages);
+  for (rex::u32 i = 0; i < kPages; ++i) {
+    title.listeners[0]->OnPhysicalWrite({(first + i) * page, 1}, true);
+    REQUIRE(shared.RequestRange(first * page + 1, kPages * page - 2));
+    CHECK(shared.pages == kPages + i + 1);
+  }
+  // The neighbours of the range do not matter.
+  title.listeners[0]->OnPhysicalWrite({(first - 1) * page, 1}, true);
+  title.listeners[0]->OnPhysicalWrite({(first + kPages) * page, 1}, true);
+  const rex::u32 uploads = shared.uploads;
+  REQUIRE(shared.RequestRange(first * page, kPages * page));
+  CHECK(shared.uploads == uploads);
 }
 
 REX_TEST_CASE_METHOD(Fixture, "frame-end page refresh only resets dirty 16 MB blocks",

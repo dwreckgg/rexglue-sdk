@@ -116,6 +116,18 @@ class IPhysicalWriteWatch {
   virtual void WatchPhysicalWrites(PhysicalRange range) = 0;
 
   /**
+   * Watches several ranges. One call with ranges that are close together costs less than one call
+   * for each, because the protection of the watched pages between them does not change.
+   *
+   * @param ranges The ranges in ascending order, apart from each other.
+   */
+  virtual void WatchPhysicalWrites(std::span<const PhysicalRange> ranges) {
+    for (const PhysicalRange& range : ranges) {
+      WatchPhysicalWrites(range);
+    }
+  }
+
+  /**
    * Takes the write watch lock for a listener that updates its own watch state.
    *
    * @return The guard, destroyed to release the lock. Listeners run under it.

@@ -21,6 +21,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/xam/achievement_manager.h>
 #include <rex/kernel/heap.h>
+#include <rex/memory.h>
 #include <rex/title.h>
 
 #include "../kernel/kernel_fixture.h"
@@ -52,6 +53,14 @@ class PhysicalBlock {
   ~PhysicalBlock() { memory_.SystemHeapFree(address_); }
 
   rex::u32 GetPhysical() const { return physical_; }
+  /** The host access of a page through the view it was allocated in. */
+  rex::memory::PageAccess GetHostAccess(rex::u32 page) const {
+    size_t length = 0x1000;
+    rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
+    CHECK(rex::memory::QueryProtect(memory_.TranslateVirtual<rex::u8*>(address_ + page * 0x1000),
+                                    length, access));
+    return access;
+  }
 
  private:
   rex::kernel::GuestAddressSpace& memory_;
@@ -108,6 +117,61 @@ REX_TEST_CASE("write listener fires once per watch", "[kernel][title_context]") 
   context.WatchPhysicalWrites({block.GetPhysical(), 0x1000});
   REQUIRE(context.CopyToPhysical(block.GetPhysical(), data).has_value());
   CHECK(listener.calls.load() == 2);
+}
+
+REX_TEST_CASE("a watch covers pages that were not watched yet", "[kernel][title_context]") {
+  rex::test::KernelFixture fixture;
+  rex::kernel::TitleContext context(fixture.GetRuntime());
+  constexpr rex::u32 kPages = 70;
+  PhysicalBlock block(*StateOf(fixture.GetRuntime()).GetAddressSpace(), kPages * 0x1000);
+  CountingListener listener;
+  rex::ScopeGuard handle = context.AddWriteListener(listener);
+  const std::array<std::byte, 4> data{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+  // All but one page is watched, so the second call has exactly that page left to do.
+  for (rex::u32 missing = 0; missing < kPages; ++missing) {
+    context.WatchPhysicalWrites({block.GetPhysical(), kPages * 0x1000});
+    const int before = listener.calls.load();
+    REQUIRE(context.CopyToPhysical(block.GetPhysical() + missing * 0x1000, data).has_value());
+    REQUIRE(listener.calls.load() == before + 1);
+    context.WatchPhysicalWrites({block.GetPhysical(), kPages * 0x1000});
+    REQUIRE(context.CopyToPhysical(block.GetPhysical() + missing * 0x1000, data).has_value());
+    CHECK(listener.calls.load() == before + 2);
+  }
+}
+
+REX_TEST_CASE("watching several ranges leaves the pages between them", "[kernel][title_context]") {
+  rex::test::KernelFixture fixture;
+  rex::kernel::TitleContext context(fixture.GetRuntime());
+  constexpr rex::u32 kPage = 0x1000;
+  PhysicalBlock block(*StateOf(fixture.GetRuntime()).GetAddressSpace(), 12 * kPage);
+  const rex::u32 base = block.GetPhysical();
+  CountingListener listener;
+  rex::ScopeGuard handle = context.AddWriteListener(listener);
+  // Page 3 between the ranges is watched already, pages 5 and 6 are not.
+  context.WatchPhysicalWrites({base + 3 * kPage, kPage});
+  const std::array<rex::PhysicalRange, 4> ranges{{{base + kPage, 2 * kPage},
+                                                  {base + 4 * kPage, kPage},
+                                                  {base + 7 * kPage, kPage},
+                                                  {base + 9 * kPage, kPage}}};
+  context.WatchPhysicalWrites(std::span<const rex::PhysicalRange>(ranges));
+
+  for (rex::u32 page = 0; page < 12; ++page) {
+    const bool watched = (page >= 1 && page <= 4) || page == 7 || page == 9;
+    INFO("page " << page);
+    CHECK(block.GetHostAccess(page) ==
+          (watched ? rex::memory::PageAccess::kReadOnly : rex::memory::PageAccess::kReadWrite));
+  }
+
+  const std::array<std::byte, 4> data{};
+  std::vector<rex::u32> notified;
+  for (rex::u32 page = 0; page < 12; ++page) {
+    const int before = listener.calls.load();
+    REQUIRE(context.CopyToPhysical(base + page * kPage, data).has_value());
+    if (listener.calls.load() != before) {
+      notified.push_back(page);
+    }
+  }
+  CHECK(notified == std::vector<rex::u32>{1, 2, 3, 4, 7, 9});
 }
 
 REX_TEST_CASE("release store seen by acquire load", "[kernel][title_context]") {

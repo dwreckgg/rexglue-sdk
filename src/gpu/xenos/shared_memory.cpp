@@ -10,9 +10,11 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <utility>
 
 #include <rex/assert.h>
@@ -25,6 +27,18 @@
 #include <rex/memory.h>
 
 namespace rex::gpu {
+
+namespace {
+
+void SetPageBits(std::vector<u64>& bits, u32 first, u32 last) {
+  for (u32 w = first >> 6; w <= last >> 6; ++w) {
+    const u32 lo = (w == (first >> 6)) ? (first & 63) : 0;
+    const u32 hi = (w == (last >> 6)) ? (last & 63) : 63;
+    bits[w] |= (~static_cast<u64>(0) >> (63 - (hi - lo))) << lo;
+  }
+}
+
+}  // namespace
 
 SharedMemory::SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch)
     : physical_memory_(memory), write_watch_(watch) {
@@ -325,6 +339,22 @@ bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_
   return false;
 }
 
+void SharedMemory::SetWatchAhead(bool enabled) {
+  watch_ahead_ = enabled;
+  for (std::vector<u64>& pages : uploaded_pages_) {
+    pages.assign(enabled ? num_system_page_flags_ : 0, 0);
+  }
+}
+
+void SharedMemory::EndWatchAheadFrame() {
+  if (!watch_ahead_) {
+    return;
+  }
+  uploaded_pages_[2].swap(uploaded_pages_[1]);
+  uploaded_pages_[1].swap(uploaded_pages_[0]);
+  std::ranges::fill(uploaded_pages_[0], u64{0});
+}
+
 void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
   if (length == 0 || start >= kBufferSize) {
     return;
@@ -335,6 +365,13 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
   u32 valid_page_last = last >> page_size_log2_;
   u32 valid_block_first = valid_page_first >> 6;
   u32 valid_block_last = valid_page_last >> 6;
+
+  const bool watch_ahead = watch_ahead_ && !written_by_gpu;
+  watch_ranges_.clear();
+  if (!watch_ahead) {
+    watch_ranges_.push_back({valid_page_first << page_size_log2_,
+                             (valid_page_last - valid_page_first + 1) << page_size_log2_});
+  }
 
   {
     auto lock = AcquireLock();
@@ -359,12 +396,26 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
           dirty_blocks_ = UINT32_MAX;
         }
       }
+      if (watch_ahead) {
+        u64 watch_bits = valid_bits | (uploaded_pages_[2][i] & ~system_page_flags_valid_[i]);
+        while (watch_bits) {
+          const u32 bit = static_cast<u32>(std::countr_zero(watch_bits));
+          const u32 run = static_cast<u32>(std::countr_one(watch_bits >> bit));
+          watch_bits &= ~((UINT64_MAX >> (64 - run)) << bit);
+          const u32 address = ((i << 6) + bit) << page_size_log2_;
+          if (!watch_ranges_.empty() &&
+              watch_ranges_.back().address + watch_ranges_.back().length == address) {
+            watch_ranges_.back().length += run << page_size_log2_;
+          } else {
+            watch_ranges_.push_back({address, run << page_size_log2_});
+          }
+        }
+      }
     }
   }
 
   if (write_listener_registered_) {
-    write_watch_.WatchPhysicalWrites({valid_page_first << page_size_log2_,
-                                      (valid_page_last - valid_page_first + 1) << page_size_log2_});
+    write_watch_.WatchPhysicalWrites(std::span<const PhysicalRange>(watch_ranges_));
   }
 }
 
@@ -449,8 +500,36 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   return UploadMergedRanges(merged_ranges.data(), merged_ranges.size(), count, uploaded_pages);
 }
 
+bool SharedMemory::AreRangesValidUnlocked(const std::pair<u32, u32>* ranges, size_t count) const {
+  for (size_t i = 0; i < count; ++i) {
+    const u32 page_first = ranges[i].first >> page_size_log2_;
+    const u32 page_last = (ranges[i].first + ranges[i].second - 1) >> page_size_log2_;
+    const u32 block_first = page_first >> 6;
+    const u32 block_last = page_last >> 6;
+    for (u32 block = block_first; block <= block_last; ++block) {
+      u64 inside = UINT64_MAX;
+      if (block == block_first) {
+        inside &= UINT64_MAX << (page_first & 63);
+      }
+      if (block == block_last) {
+        inside &= UINT64_MAX >> (63 - (page_last & 63));
+      }
+      const u64 valid = std::atomic_ref(const_cast<u64&>(system_page_flags_valid_[block]))
+                            .load(std::memory_order_relaxed);
+      if ((valid & inside) != inside) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
                                       [[maybe_unused]] size_t request_count, u32* uploaded_pages) {
+  // Most requests need nothing, and the lock is shared with the title threads' write faults.
+  if (!upload_prefetch_recording_ && AreRangesValidUnlocked(merged, merged_count)) {
+    return true;
+  }
   upload_ranges_.clear();
   auto append_upload_range = [this](u32 page_start, u32 page_count) {
     if (!page_count) {
@@ -531,6 +610,11 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t 
   for (const auto& range : upload_ranges_) {
     pages += range.second;
   }
+  if (watch_ahead_) {
+    for (const auto& [page_first, page_count] : upload_ranges_) {
+      SetPageBits(uploaded_pages_[0], page_first, page_first + page_count - 1);
+    }
+  }
   if (uploaded_pages) {
     *uploaded_pages = static_cast<u32>(pages);
   }
@@ -544,13 +628,7 @@ void SharedMemory::NoteRequested(u32 start, u32 length) {
   if (cur.empty() || !length) {
     return;
   }
-  const u32 first = start >> page_size_log2_;
-  const u32 last = (start + (length - 1)) >> page_size_log2_;
-  for (u32 w = first >> 6; w <= last >> 6; ++w) {
-    const u32 lo = (w == (first >> 6)) ? (first & 63) : 0;
-    const u32 hi = (w == (last >> 6)) ? (last & 63) : 63;
-    cur[w] |= (~static_cast<u64>(0) >> (63 - (hi - lo))) << lo;
-  }
+  SetPageBits(cur, start >> page_size_log2_, (start + (length - 1)) >> page_size_log2_);
 }
 
 u32 SharedMemory::PrefetchFrameUploads(bool enabled) {
@@ -792,7 +870,9 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
     }
-    system_page_flags_valid_[i] &= ~invalidate_bits;
+    // Atomic for AreRangesValidUnlocked. The lock is held, so only the store matters.
+    std::atomic_ref(system_page_flags_valid_[i])
+        .store(system_page_flags_valid_[i] & ~invalidate_bits, std::memory_order_relaxed);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
     if ((i >> 6) < 32) {
       dirty_blocks_ |= (u32{1} << (i >> 6));

@@ -167,11 +167,16 @@ ScopeGuard TitleContext::AddWriteListener(IPhysicalWriteListener& listener) {
 }
 
 void TitleContext::WatchPhysicalWrites(PhysicalRange range) {
-  if (!InPhysical(range.address, range.length)) {
-    return;
+  WatchPhysicalWrites(std::span<const PhysicalRange>(&range, 1));
+}
+
+void TitleContext::WatchPhysicalWrites(std::span<const PhysicalRange> ranges) {
+  for (const PhysicalRange& range : ranges) {
+    if (!InPhysical(range.address, range.length)) {
+      return;
+    }
   }
-  StateOf(runtime_).GetAddressSpace()->EnablePhysicalMemoryAccessCallbacks(
-      range.address, range.length, true, false);
+  StateOf(runtime_).GetAddressSpace()->WatchPhysicalMemoryWrites(ranges);
 }
 
 ScopeGuard TitleContext::LockWriteWatches() {

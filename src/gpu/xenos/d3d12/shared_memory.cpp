@@ -56,6 +56,9 @@ bool D3D12SharedMemory::Initialize() {
                      !unlocked::Instrumented();
   upload_hoisting_stats_ = EnvEquals("DOA4_GX_HOIST_STATS", "1");
   REXGPU_INFO("gx hoist: {}", upload_hoisting_ ? "on" : "off");
+  const bool watch_ahead = !EnvEquals("DOA4_GX_WATCH_AHEAD", "0");
+  SetWatchAhead(watch_ahead);
+  REXGPU_INFO("gx watch ahead: {}", watch_ahead ? "on" : "off");
 
   const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
@@ -239,6 +242,7 @@ void D3D12SharedMemory::CloseUploadSegment(UploadSegment::CloseReason reason) {
 }
 
 void D3D12SharedMemory::EndFrame() {
+  EndWatchAheadFrame();
   ++upload_hoisting_counts_.frames;
   if (upload_hoisting_stats_ &&
       upload_hoisting_counts_.frames - upload_hoisting_counts_logged_.frames >= 600) {

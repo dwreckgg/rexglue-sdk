@@ -196,6 +196,18 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   void MarkRangeValid(u32 start, u32 length, bool written_by_gpu);
 
   /**
+   * Watch ahead: protecting a page is a system call, and a frame uploads many short page runs of
+   * the same few blocks. With it on, an upload also watches the pages of the 64-page blocks it
+   * touches that were uploaded two frames ago (titles alternate between two buffers) and are not
+   * valid yet, so that their own uploads find them watched. A watch set before the upload is always
+   * safe: a write in between only clears it. The data is still copied at each page's own request.
+   * GPU thread only.
+   */
+  void SetWatchAhead(bool enabled);
+  /** At each frame end, when watch ahead is on. GPU thread only. */
+  void EndWatchAheadFrame();
+
+  /**
    * Uploads a range of host pages, only when the sparse host GPU memory allocation succeeded. The
    * ranges are page granular and sorted by address.
    *
@@ -239,6 +251,18 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
 
   ScopeGuard write_listener_;
   bool write_listener_registered_ = false;
+
+  /**
+   * Reads the page flags without the lock. Other threads only ever clear them, before the write
+   * they announce, so a title write that happens before this call is seen.
+   */
+  bool AreRangesValidUnlocked(const std::pair<u32, u32>* ranges, size_t count) const;
+
+  bool watch_ahead_ = false;
+  /** Pages uploaded for requests in this frame, the frame before and two frames ago. */
+  std::array<std::vector<u64>, 3> uploaded_pages_;
+  /** Scratch of MarkRangeValid. */
+  std::vector<PhysicalRange> watch_ranges_;
 
   /** Scratch of RequestRanges. */
   std::vector<std::pair<u32, u32>> merged_ranges_;

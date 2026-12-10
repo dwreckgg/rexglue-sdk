@@ -61,7 +61,8 @@ class FakeTitleContext final : public IPhysicalMemory,
     listeners.push_back(&listener);
     return ScopeGuard();
   }
-  void WatchPhysicalWrites(PhysicalRange) override {}
+  using IPhysicalWriteWatch::WatchPhysicalWrites;
+  void WatchPhysicalWrites(PhysicalRange range) override { watched.push_back(range); }
   ScopeGuard LockWriteWatches() override { return ScopeGuard(); }
   Result<void> RaiseGraphicsInterrupt(u32, u32) override { return {}; }
   Result<ScopeGuard> StartHostThread(std::string_view,
@@ -87,6 +88,8 @@ class FakeTitleContext final : public IPhysicalMemory,
     return stores_;
   }
   std::vector<IPhysicalWriteListener*> listeners;
+  /** Every range given to WatchPhysicalWrites. */
+  std::vector<PhysicalRange> watched;
 
  private:
   kernel::GuestAddressSpace& memory_;

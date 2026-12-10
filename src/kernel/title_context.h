@@ -47,6 +47,7 @@ class TitleContext final : public IPhysicalMemory,
   [[nodiscard]] Result<u32> LoadAcquire32(u32 address) override;
   [[nodiscard]] ScopeGuard AddWriteListener(IPhysicalWriteListener& listener) override;
   void WatchPhysicalWrites(PhysicalRange range) override;
+  void WatchPhysicalWrites(std::span<const PhysicalRange> ranges) override;
   [[nodiscard]] ScopeGuard LockWriteWatches() override;
   [[nodiscard]] Result<void> RaiseGraphicsInterrupt(u32 source, u32 cpu) override;
   [[nodiscard]] Result<ScopeGuard> StartHostThread(
