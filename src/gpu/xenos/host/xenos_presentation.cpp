@@ -1,5 +1,6 @@
 #include "gpu/xenos/host/xenos_presentation.h"
 
+#include <algorithm>
 #include <utility>
 
 #include <imgui.h>
@@ -13,6 +14,25 @@
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 
 namespace rex::gpu {
+
+namespace {
+
+/**
+ * Reports whether a frame of overlays shows anything or has textures to upload. The achievement
+ * toast is a dialog all the time a title runs, so most frames have neither.
+ */
+bool HasOverlayWork(const ImDrawData& draw_data) {
+  if (draw_data.TotalVtxCount != 0) {
+    return true;
+  }
+  return draw_data.Textures != nullptr &&
+         std::ranges::any_of(*draw_data.Textures, [](const ImTextureData* texture) {
+           return texture->Status != ImTextureStatus_OK &&
+                  texture->Status != ImTextureStatus_Destroyed;
+         });
+}
+
+}  // namespace
 
 XenosPresentation::XenosPresentation(const NativeWindow& window,
                                      const XenosGraphicsDriverBase& driver)
@@ -45,6 +65,9 @@ std::unique_ptr<XenosPresentation> XenosPresentation::Create(
 
 XenosPresentation::~XenosPresentation() {
   if (presenter_) {
+    REXGPU_INFO("direct present: {} of {} presents, {} route changes",
+                presenter_->GetGuestThreadPresentCount(), presenter_->GetHostPresentCount(),
+                route_changes_);
     presenter_->RemoveOverlayLayer(this);
     presenter_->Attach(nullptr, nullptr);
   }
@@ -76,6 +99,9 @@ bool XenosPresentation::ConnectToWindow() {
 }
 
 void XenosPresentation::SetOverlays(ImDrawData& draw_data) {
+  if (!HasOverlayWork(draw_data)) {
+    return;
+  }
   StopDirectPresent();
   overlay_->UpdateTextures(draw_data);
   draw_data_ = &draw_data;
@@ -93,6 +119,7 @@ bool XenosPresentation::CanPresentDirectly() const {
 void XenosPresentation::StopDirectPresent() {
   if (direct_present_) {
     direct_present_ = false;
+    ++route_changes_;
     presenter_->AddOverlayLayer(this, 0);
   }
 }
@@ -104,6 +131,7 @@ void XenosPresentation::Present() {
   } else if (!direct_present_) {
     // This one paint is forced too, as it takes the last overlay off the screen.
     direct_present_ = true;
+    ++route_changes_;
     presenter_->RemoveOverlayLayer(this);
   } else {
     force_paint = false;

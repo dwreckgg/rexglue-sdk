@@ -313,6 +313,7 @@ bool Presenter::RefreshGuestOutputInternal(
         }
         if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
           paint_result = PaintAndPresent(false);
+          guest_thread_present_count_.fetch_add(1, std::memory_order_relaxed);
           if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
             RequestPaintOrConnectionRecoveryViaWindow(true);
           }

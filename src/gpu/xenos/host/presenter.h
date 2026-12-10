@@ -181,6 +181,10 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
 
   /** Total host presents completed since presenter creation. Any thread. */
   u64 GetHostPresentCount() const { return host_present_count_.load(std::memory_order_relaxed); }
+  /** The presents the guest output thread made itself. Any thread. */
+  u64 GetGuestThreadPresentCount() const {
+    return guest_thread_present_count_.load(std::memory_order_relaxed);
+  }
 
  protected:
   /**
@@ -651,6 +655,7 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   bool guest_output_active_last_refresh_ = false;
   bool is_predicted_refresh_ = false;
   std::atomic<u64> host_present_count_{0};
+  std::atomic<u64> guest_thread_present_count_{0};
 
   bool RefreshGuestOutputInternal(
       u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,

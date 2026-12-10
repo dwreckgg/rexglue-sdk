@@ -71,7 +71,8 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
   bool ConnectToWindow();
 
   /**
-   * Uploads the overlay textures and keeps the frame for the next paint.
+   * Uploads the overlay textures and keeps the frame for the next paint. A frame that shows nothing
+   * and has nothing to upload counts as no overlay.
    *
    * @param draw_data The frame, valid until Present returns.
    */
@@ -94,6 +95,7 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
   const XenosGraphicsDriverBase& driver_;
   const bool direct_present_on_;
   bool direct_present_ = false;
+  u32 route_changes_ = 0;
   NativeSurface surface_;
   std::unique_ptr<Presenter> presenter_;
   std::unique_ptr<OverlayDrawer> drawer_;

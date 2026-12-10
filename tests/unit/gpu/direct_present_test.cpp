@@ -215,6 +215,13 @@ struct Fixture {
   }
   void Present() { presentation->Present(); }
   void PresentWithOverlay() {
+    draw_data.TotalVtxCount = 3;
+    presentation->SetOverlays(draw_data);
+    presentation->Present();
+  }
+  /** The frame of a dialog that is registered and shows nothing, like the idle toast. */
+  void PresentWithIdleDialog() {
+    draw_data.TotalVtxCount = 0;
     presentation->SetOverlays(draw_data);
     presentation->Present();
   }
@@ -288,6 +295,38 @@ REX_TEST_CASE("an overlay moves the present to the present thread and back",
   f.Swap();
   f.Present();
   f.CheckOnePaint(true, false, 3);
+}
+
+REX_TEST_CASE("a dialog that shows nothing leaves the present to the guest thread",
+              "[gpu][direct_present]") {
+  Fixture f;
+  for (u32 frame = 1; frame <= 3; ++frame) {
+    f.Swap();
+    f.PresentWithIdleDialog();
+    f.CheckOnePaint(true, false, frame);
+  }
+  // It starts to show something, and stops.
+  f.PresentWithOverlay();
+  f.CheckOnePaint(false, true, 3);
+  f.PresentWithIdleDialog();
+  f.CheckOnePaint(false, false, 3);
+  f.Swap();
+  f.PresentWithIdleDialog();
+  f.CheckOnePaint(true, false, 4);
+  CHECK(f.presenter().GetGuestThreadPresentCount() == 4);
+}
+
+REX_TEST_CASE("a texture is uploaded although the frame shows nothing", "[gpu][direct_present]") {
+  Fixture f;
+  ImTextureData texture;
+  texture.Status = ImTextureStatus_WantDestroy;
+  texture.WantDestroyNextFrame = true;  // Or ImGui asks for a new one.
+  ImVector<ImTextureData*> textures;
+  textures.push_back(&texture);
+  f.draw_data.Textures = &textures;
+  f.PresentWithIdleDialog();
+  CHECK(texture.Status == ImTextureStatus_Destroyed);
+  f.draw_data.Textures = nullptr;
 }
 
 REX_TEST_CASE("predicted frames are never presented by the guest thread",
