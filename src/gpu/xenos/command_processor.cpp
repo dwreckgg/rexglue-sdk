@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <array>
 #include <bit>
 #include <bitset>
 #include <algorithm>
@@ -29,6 +30,8 @@
 #include <rex/logging/log_category.h>
 #include <rex/chrono.h>
 #include "gpu/xenos/command_processor.h"
+#include "gpu/xenos/env_switch.h"
+#include "gpu/xenos/register_copy.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 #include <rex/gpu/early_swap.h>
 #include <rex/gpu/unlocked/scene.h>  // unlocked
@@ -104,6 +107,39 @@ bool IsKnownRegister(u32 index) {
   return kKnown[index];
 }
 
+/**
+ * For each register, the number of registers from it on, up to 255, that WriteRegister only stores:
+ * known ones before the shader constants that no case of WriteRegister names.
+ */
+const std::array<u8, xenos::RegisterFile::kRegisterCount>& GetPlainRegisterRuns() {
+  static const std::array<u8, xenos::RegisterFile::kRegisterCount> kRuns = [] {
+    std::array<u8, xenos::RegisterFile::kRegisterCount> runs{};
+    u32 run = 0;
+    for (u32 i = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X); i-- > 0;) {
+      bool plain = IsKnownRegister(i);
+      switch (i) {
+        case std::to_underlying(xenos::Register::COHER_STATUS_HOST):
+        case std::to_underlying(xenos::Register::DC_LUT_RW_INDEX):
+        case std::to_underlying(xenos::Register::DC_LUT_SEQ_COLOR):
+        case std::to_underlying(xenos::Register::DC_LUT_PWL_DATA):
+        case std::to_underlying(xenos::Register::DC_LUT_30_COLOR):
+          plain = false;
+          break;
+        default:
+          if (i >= std::to_underlying(xenos::Register::SCRATCH_REG0) &&
+              i <= std::to_underlying(xenos::Register::SCRATCH_REG7)) {
+            plain = false;
+          }
+          break;
+      }
+      run = plain ? std::min(run + 1, u32{255}) : 0;
+      runs[i] = static_cast<u8>(run);
+    }
+    return runs;
+  }();
+  return kRuns;
+}
+
 }  // namespace
 
 CommandProcessor::CommandProcessor(XenosGraphicsDriverBase* graphics_system, const TitleInfo& info,
@@ -119,6 +155,7 @@ CommandProcessor::CommandProcessor(XenosGraphicsDriverBase* graphics_system, con
       write_ptr_index_event_(rex::platform::Event::CreateAutoResetEvent(false)),
       register_wait_wake_event_(rex::platform::Event::CreateAutoResetEvent(false)),
       write_ptr_index_(0) {
+  plain_register_writes_ = !EnvEquals("DOA4_GX_PLAIN_REGISTERS", "0");
   REX_ASSERT(write_ptr_index_event_ != nullptr);
   REX_ASSERT(register_wait_wake_event_ != nullptr);
 }
@@ -435,6 +472,7 @@ void CommandProcessor::WorkerThreadMain() {
 
     if (read_ptr_writeback_ptr_) {
       StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, read_ptr_index_);
+      NoteEmulatorWrite(read_ptr_writeback_ptr_, sizeof(u32));
       NoteGuestWrite();
     }
   }
@@ -463,6 +501,7 @@ void CommandProcessor::EnableReadPointerWriteBack(u32 ptr, u32 block_size_log2) 
     read_ptr_update_freq_ = static_cast<u32>(1) << block_size_log2 >> 2;
     if (read_ptr_writeback_ptr_) {
       StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, read_ptr_index_);
+      NoteEmulatorWrite(read_ptr_writeback_ptr_, sizeof(u32));
       NoteGuestWrite();
     }
   });
@@ -481,6 +520,11 @@ u32 CommandProcessor::ReadRegisterValue(u32 index) const {
   }
   auto it = extended_register_values_.find(index);
   return it != extended_register_values_.end() ? it->second : 0;
+}
+
+bool CommandProcessor::ArePlainRegisters(u32 index, u32 count) const {
+  static const auto& runs = GetPlainRegisterRuns();
+  return plain_register_writes_ && index < runs.size() && count <= runs[index];
 }
 
 void CommandProcessor::WriteRegister(u32 index, u32 value) {
@@ -508,6 +552,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
       u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
       u32 mem_addr = scratch_addr + (scratch_reg * 4);
       StoreReleaseHost(physical_memory_, mem_addr, value);
+      NoteEmulatorWrite(mem_addr, sizeof(u32));
       NoteGuestWrite();
     }
   } else {
@@ -638,6 +683,15 @@ void CommandProcessor::WriteRegisterRangeFromRing(memory::RingBuffer* ring, u32 
   }
   memory::RingBuffer::ReadRange range =
       ring->BeginRead(static_cast<size_t>(num_registers) * sizeof(u32));
+  if (ArePlainRegisters(base, num_registers)) {
+    u32* const values = &register_file_->values[base];
+    const u32 first_count = static_cast<u32>(range.first_length / sizeof(u32));
+    const u32 second_count = static_cast<u32>(range.second_length / sizeof(u32));
+    CopyRegistersFromGuest(values, range.first, first_count);
+    CopyRegistersFromGuest(values + first_count, range.second, second_count);
+    ring->EndRead(range);
+    return;
+  }
   if (range.first_length != 0) {
     u32 first_count = static_cast<u32>(range.first_length / sizeof(u32));
     WriteRegistersFromMem(base, reinterpret_cast<u32*>(const_cast<u8*>(range.first)), first_count);
@@ -847,6 +901,10 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, u32 packet
   u32 write_one_reg = (packet >> 15) & 0x1;
   if (write_one_reg || count == 1) {
     // One register: a range would cost more than the single write.
+    if (count == 1 && ArePlainRegisters(base_index, 1)) {
+      register_file_->values[base_index] = reader->ReadAndSwap<u32>();
+      return true;
+    }
     for (u32 m = 0; m < count; m++) {
       WriteRegister(base_index, reader->ReadAndSwap<u32>());
     }
@@ -1390,6 +1448,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
   mem_addr &= ~0x3;
   reg_val = GPUSwap(reg_val, endianness);
   StoreRelease(physical_memory_, mem_addr, reg_val);
+  NoteEmulatorWrite(mem_addr, sizeof(u32));
   NoteGuestWrite();
 
   return true;
@@ -1405,6 +1464,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
     auto addr = write_addr & ~0x3;
     write_data = GPUSwap(write_data, endianness);
     StoreRelease(physical_memory_, addr, write_data);
+    NoteEmulatorWrite(addr, sizeof(u32));
     write_addr += 4;
   }
   NoteGuestWrite();
@@ -1467,6 +1527,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
       write_reg_addr &= ~0x3;
       write_data = GPUSwap(write_data, endianness);
       StoreRelease(physical_memory_, write_reg_addr, write_data);
+      NoteEmulatorWrite(write_reg_addr, sizeof(u32));
       NoteGuestWrite();
     } else {
       WriteRegister(write_reg_addr, write_data);
@@ -1505,6 +1566,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   address &= ~0x3;
   data_value = GPUSwap(data_value, endianness);
   StoreRelease(physical_memory_, address, data_value);
+  NoteEmulatorWrite(address, sizeof(u32));
   NoteGuestWrite();
   return true;
 }
@@ -1532,8 +1594,19 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
     return true;
   }
   memory::copy_and_swap_16_unaligned(extents_destination, extents, rex::CountOf(extents));
+  NoteEmulatorWrite(address, sizeof(extents));
   NoteGuestWrite();
   return true;
+}
+
+void CommandProcessor::NoteEmulatorWrite(const void* host_address, u32 length) {
+  if (!guest_shader_cache_) {
+    return;
+  }
+  if (const u8* physical_base = GetPhysicalForRead(physical_memory_, 0, 1)) {
+    NoteEmulatorWrite(static_cast<u32>(static_cast<const u8*>(host_address) - physical_base),
+                      length);
+  }
 }
 
 void CommandProcessor::WriteSampleCounts(xenos::DepthSampleCounts& counts, u32 samples) {
@@ -1571,6 +1644,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
+    NoteEmulatorWrite(sample_counts, sizeof(*sample_counts));
     NoteGuestWrite();
   }
 
@@ -1786,12 +1860,19 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader,
   u32 size_dwords = start_size & 0xFFFF;
   REX_ASSERT(start == 0);
 
-  const u32* shader_ucode =
-      GetPhysicalForRead<u32>(physical_memory_, addr, size_dwords * sizeof(u32));
-  if (!shader_ucode) {
+  bool readable = true;
+  const auto load = [&]() -> Shader* {
+    const u32* shader_ucode =
+        GetPhysicalForRead<u32>(physical_memory_, addr, size_dwords * sizeof(u32));
+    readable = shader_ucode != nullptr;
+    return readable ? LoadShader(shader_type, addr, shader_ucode, size_dwords) : nullptr;
+  };
+  Shader* shader = guest_shader_cache_
+                       ? guest_shader_cache_->Get(shader_type, addr, size_dwords, load)
+                       : load();
+  if (!readable) {
     return true;
   }
-  auto shader = LoadShader(shader_type, addr, shader_ucode, size_dwords);
   switch (shader_type) {
     case xenos::ShaderType::kVertex:
       active_vertex_shader_ = shader;

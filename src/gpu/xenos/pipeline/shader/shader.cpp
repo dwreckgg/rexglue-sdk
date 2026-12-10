@@ -88,11 +88,20 @@ std::pair<std::filesystem::path, std::filesystem::path> Shader::Translation::Dum
 }
 
 Shader::Translation* Shader::GetOrCreateTranslation(u64 modification, bool* is_new) {
+  // Most draws use a shader with the modification of its previous draw.
+  Translation* const last = last_translation_.load(std::memory_order_relaxed);
+  if (last != nullptr && last->GetModification() == modification) {
+    if (is_new) {
+      *is_new = false;
+    }
+    return last;
+  }
   auto it = translations_.find(modification);
   if (it != translations_.end()) {
     if (is_new) {
       *is_new = false;
     }
+    last_translation_.store(it->second.get(), std::memory_order_relaxed);
     return it->second.get();
   }
   auto inserted = translations_.emplace(modification, CreateTranslationInstance(modification));
@@ -107,6 +116,7 @@ void Shader::DestroyTranslation(u64 modification) {
   if (it == translations_.end()) {
     return;
   }
+  last_translation_.store(nullptr, std::memory_order_relaxed);
   translations_.erase(it);
 }
 

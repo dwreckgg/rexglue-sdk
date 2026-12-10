@@ -41,6 +41,7 @@
 #include <rex/platform/thread.h>
 #include <rex/utility.h>
 #include <rex/platform/sync.h>
+#include "gpu/xenos/guest_shader_cache.h"
 #include "gpu/xenos/host/presenter.h"
 #include "gpu/xenos/xenos_export.h"
 
@@ -263,6 +264,16 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    * @param samples The passed sample count for Total_A and ZPass_A. Every other field is 0.
    */
   static void WriteSampleCounts(xenos::DepthSampleCounts& counts, u32 samples);
+  /**
+   * Reports guest memory that the emulator wrote itself. Such writes go past the write watches, so
+   * each of them needs this call.
+   */
+  void NoteEmulatorWrite(u32 address, u32 length) {
+    if (guest_shader_cache_) {
+      guest_shader_cache_->NoteWrite(address, length);
+    }
+  }
+  void NoteEmulatorWrite(const void* host_address, u32 length);
   bool IsWorkerThread();
   /**
    * Runs a function on the worker without waiting for it, so a caller never blocks on a worker that
@@ -280,6 +291,12 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    * although the documentation says bit 7 is ignored for PWL.
    */
   virtual void WriteRegister(u32 index, u32 value);
+  /**
+   * Reports whether WriteRegister only stores the values of consecutive registers. Writes to such
+   * registers do not go through WriteRegister, so a backend cannot react to them. The shader
+   * constants never count as plain.
+   */
+  bool ArePlainRegisters(u32 index, u32 count) const;
   u32 ReadRegisterValue(u32 index) const;
   virtual void WriteRegistersFromMem(u32 start_index, u32* base, u32 num_registers);
   virtual void WriteRegisterRangeFromRing(memory::RingBuffer* ring, u32 base, u32 num_registers);
@@ -458,6 +475,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   std::mutex pending_mutex_;
   std::queue<rex::MoveOnlyFunction<void()>> pending_fns_;
   std::atomic<bool> has_pending_fns_{false};
+
+  bool plain_register_writes_ = true;
+
+  /** Null when the backend does not use it. */
+  std::unique_ptr<GuestShaderCache> guest_shader_cache_;
 
   std::vector<u32> me_bin_;
 

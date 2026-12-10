@@ -30,6 +30,8 @@
 #include <rex/title.h>
 #include <rex/xenos/register.h>
 #include "gpu/xenos/draw_state.h"
+#include "gpu/xenos/env_switch.h"
+#include "gpu/xenos/register_copy.h"
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/format.h>
 #include <rex/xenos/state.h>
@@ -137,11 +139,18 @@ void D3D12CommandProcessor::InvalidateGPUMemory() {
   if (shared_memory_) {
     shared_memory_->InvalidateAllPages();
   }
+  if (guest_shader_cache_) {
+    guest_shader_cache_->Clear();
+  }
 }
 
 void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                     u32 title_id, bool blocking) {
   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
+  // Stored shaders that fail to translate are destroyed.
+  if (guest_shader_cache_) {
+    guest_shader_cache_->Clear();
+  }
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
 }
 
@@ -176,6 +185,7 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
+    NoteEmulatorWrite(sample_counts, sizeof(*sample_counts));
     NoteGuestWrite();
     return true;
   };
@@ -1137,6 +1147,11 @@ bool D3D12CommandProcessor::SetupContext() {
   if (!pipeline_cache_->Initialize()) {
     REXGPU_FAIL(false, "Failed to initialize the graphics pipeline cache");
   }
+  if (!EnvEquals("DOA4_GX_SHADER_CACHE", "0")) {
+    guest_shader_cache_ = std::make_unique<GuestShaderCache>(*shared_memory_, write_watch_);
+    guest_shader_cache_->SetChecks(EnvEquals("DOA4_GX_SHADER_CACHE", "check"));
+  }
+  REXGPU_INFO("gx shader cache: {}", guest_shader_cache_ ? "on" : "off");
 
   D3D12_HEAP_FLAGS heap_flag_create_not_zeroed = provider.GetHeapFlagCreateNotZeroed();
 
@@ -1612,6 +1627,14 @@ void D3D12CommandProcessor::ShutdownContext() {
 
   texture_cache_.reset();
 
+  if (guest_shader_cache_) {
+    const GuestShaderCache::Stats& stats = guest_shader_cache_->GetStats();
+    REXGPU_INFO(
+        "gx shader cache: hits={} loads={} invalidated={} unwatched={} delayed={} wrong={}",
+        stats.hits, stats.loads, stats.invalidated, stats.unwatched, stats.delayed, stats.wrong);
+    guest_shader_cache_.reset();
+  }
+
   pipeline_cache_.reset();
 
   primitive_processor_.reset();
@@ -1746,7 +1769,7 @@ void D3D12CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u3
 
   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) &&
       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_511_W)) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyRegistersFromGuest(register_file_->values + start_index, base, num_registers);
     if (frame_open_) {
       u32 first_float_constant =
           (start_index - std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)) >> 2;
@@ -1773,14 +1796,14 @@ void D3D12CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u3
 
   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_BOOL_000_031) &&
       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_LOOP_31)) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyRegistersFromGuest(register_file_->values + start_index, base, num_registers);
     cbuffer_binding_bool_loop_.up_to_date = false;
     return;
   }
 
   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) &&
       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_31_5)) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyRegistersFromGuest(register_file_->values + start_index, base, num_registers);
     cbuffer_binding_fetch_.up_to_date = false;
     u32 first_fetch_dword =
         start_index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0);
@@ -2721,6 +2744,7 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
                                 memexport_range.size_bytes)) {
       std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
+      NoteEmulatorWrite(memexport_destination, memexport_range.size_bytes);
     }
     readback_bytes += memexport_range.size_bytes;
   }
@@ -2822,6 +2846,7 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
                                 memexport_range.size_bytes)) {
       std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
+      NoteEmulatorWrite(memexport_destination, memexport_range.size_bytes);
     }
     readback_bytes += memexport_range.size_bytes;
   }
@@ -3060,6 +3085,7 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
     u8* destination = GetPhysicalForWrite(physical_memory_, written_address, written_length);
     if (destination) {
       std::memcpy(destination, static_cast<u8*>(rb.mapped_data[read_index]), written_length);
+      NoteEmulatorWrite(destination, written_length);
     }
   }
 
@@ -3439,6 +3465,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       render_target_cache_->ClearCache();
 
       shared_memory_->ClearCache();
+      if (guest_shader_cache_) {
+        guest_shader_cache_->Clear();
+      }
       // Submit snapshot: after the pages are cleared (B1); invalidate learned pages, then Reset.
       shared_memory_->ResetSubmitSnapshot();
     }
@@ -4917,6 +4946,7 @@ void D3D12CommandProcessor::WriteGuestOcclusionResult(xenos::DepthSampleCounts* 
   }
   u32 clamped = samples > static_cast<u64>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(samples);
   WriteSampleCounts(*sample_counts, clamped);
+  NoteEmulatorWrite(sample_counts, sizeof(*sample_counts));
   NoteGuestWrite();
 }
 

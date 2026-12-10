@@ -41,28 +41,6 @@ void RingBuffer::AdvanceWrite(size_t count) {
   }
 }
 
-RingBuffer::ReadRange RingBuffer::BeginRead(size_t count) {
-  RingSizeT cnt = static_cast<RingSizeT>(std::min(count, static_cast<size_t>(capacity_)));
-  if (!cnt) {
-    return {nullptr, nullptr, 0, 0};
-  }
-  if (read_offset_ + cnt < capacity_) {
-    return {buffer_ + read_offset_, nullptr, cnt, 0};
-  } else {
-    RingSizeT left_half = capacity_ - read_offset_;
-    RingSizeT right_half = cnt - left_half;
-    return {buffer_ + read_offset_, buffer_, left_half, right_half};
-  }
-}
-
-void RingBuffer::EndRead(ReadRange read_range) {
-  if (read_range.second) {
-    read_offset_ = read_range.second_length;
-  } else {
-    read_offset_ += read_range.first_length;
-  }
-}
-
 size_t RingBuffer::Read(u8* buffer, size_t count) {
   count = std::min(count, static_cast<size_t>(capacity_));
   if (!count) {

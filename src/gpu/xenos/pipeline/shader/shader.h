@@ -12,6 +12,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -850,6 +851,8 @@ class REX_GPU_XENOS_API Shader : public rex::NonCopyable {
   std::set<u32> memexport_stream_constants_;
 
   std::unordered_map<u64, std::unique_ptr<Translation>> translations_;
+  /** An entry of translations_ or null. Atomic because lookups can be on several threads. */
+  std::atomic<Translation*> last_translation_{nullptr};
 
   u32 ucode_storage_index_ = UINT32_MAX;
 

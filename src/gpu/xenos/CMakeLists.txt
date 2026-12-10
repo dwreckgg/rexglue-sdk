@@ -5,6 +5,7 @@ set(REXGPU_XENOS_BASE_SOURCES
     sampler_info.cpp
     xenos_graphics_driver_base.cpp
     command_processor.cpp
+    guest_shader_cache.cpp
     draw_extent_estimator.cpp
     draw_state.cpp
     index_conversion.cpp

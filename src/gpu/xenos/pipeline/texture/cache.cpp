@@ -17,6 +17,7 @@
 #include <rex/chrono.h>
 #include <rex/platform/perf.h>
 #include "gpu/xenos/pipeline/texture/cache.h"
+#include "gpu/xenos/env_switch.h"
 #include <rex/xenos/texture.h>
 #include <rex/xenos/register.h>
 #include <rex/xenos/fetch.h>
@@ -50,6 +51,8 @@ TextureCache::TextureCache(const xenos::RegisterFile& register_file, const Xenos
   REX_ASSERT(draw_resolution_scale_x <= kMaxDrawResolutionScaleAlongAxis);
   REX_ASSERT(draw_resolution_scale_y >= 1);
   REX_ASSERT(draw_resolution_scale_y <= kMaxDrawResolutionScaleAlongAxis);
+
+  fetch_results_enabled_ = !EnvEquals("DOA4_GX_TEXTURE_KEYS", "0");
 
   if (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) {
     constexpr u32 kScaledResolvePageDwordCount = SharedMemory::kBufferSize / 4096 / 32;
@@ -116,6 +119,7 @@ void TextureCache::CompletedSubmissionUpdated(u64 completed_submission_index) {
     REX_ASSERT(found_texture_it != textures_.end());
     if (found_texture_it != textures_.end()) {
       REX_ASSERT(found_texture_it->second.get() == texture);
+      ++textures_destroyed_;
       textures_.erase(found_texture_it);
     }
   }
@@ -306,7 +310,7 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
     TextureKey old_key = binding.key;
     u32 old_integer_scale_bits = binding.integer_scale_bits;
     u8 old_swizzled_signs = binding.swizzled_signs;
-    GetTextureKeyFromFetchConstant(fetch, binding.key, &binding.swizzled_signs);
+    FetchResult* const result = GetFetchResult(fetch, binding.key, binding.swizzled_signs);
     texture_bindings_in_sync_ |= index_bit;
     if (!binding.key.is_valid) {
       if (old_key.is_valid) {
@@ -336,7 +340,7 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
       // Previous signedness, not binding.texture, is checked so failed loads are not retried.
       if (any_sign_is_not_signed) {
         if (key_changed || !any_sign_was_not_signed) {
-          binding.texture = FindOrCreateTexture(binding.key);
+          binding.texture = FindOrCreateTexture(binding.key, result);
           load_unsigned_data = true;
         }
       } else {
@@ -354,7 +358,7 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
       }
     } else {
       if (key_changed) {
-        binding.texture = FindOrCreateTexture(binding.key);
+        binding.texture = FindOrCreateTexture(binding.key, result);
         load_unsigned_data = true;
       }
       binding.texture_signed = nullptr;
@@ -567,6 +571,7 @@ void TextureCache::WatchCallback(void* context, [[maybe_unused]] void* data, u64
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
+  ++textures_destroyed_;
   textures_.clear();
   REX_PROFILE_PLOT("gpu/texture_cache/textures", 0);
 }
@@ -601,6 +606,52 @@ u32 TextureCache::GetIntegerScaleBits(xenos::TextureFormat guest_format, u32 num
     scale_bits |= component_scale << (i * 5);
   }
   return scale_bits;
+}
+
+TextureCache::FetchResult* TextureCache::GetFetchResult(const xenos::TextureFetch& fetch,
+                                                        TextureKey& key_out,
+                                                        u8& swizzled_signs_out) {
+  // Other types have a warning or depend on a setting.
+  if (!fetch_results_enabled_ || fetch.type != xenos::FetchConstantType::kTexture) {
+    GetTextureKeyFromFetchConstant(fetch, key_out, &swizzled_signs_out);
+    return nullptr;
+  }
+  std::array<u32, 6> dwords;
+  static_assert(sizeof(dwords) == sizeof(fetch));
+  std::memcpy(dwords.data(), &fetch, sizeof(dwords));
+  u32 hash = 0;
+  for (const u32 dword : dwords) {
+    hash = (hash ^ dword) * UINT32_C(0x9E3779B1);
+    hash ^= hash >> 15;
+  }
+  FetchResult& result = fetch_results_[hash >> (32 - kFetchResultCountLog2)];
+  if (result.key.is_valid && result.fetch == dwords) {
+    key_out = result.key;
+    swizzled_signs_out = result.swizzled_signs;
+    return &result;
+  }
+  GetTextureKeyFromFetchConstant(fetch, key_out, &swizzled_signs_out);
+  if (!key_out.is_valid) {
+    return nullptr;
+  }
+  result.fetch = dwords;
+  result.key = key_out;
+  result.texture = nullptr;
+  result.swizzled_signs = swizzled_signs_out;
+  return &result;
+}
+
+TextureCache::Texture* TextureCache::FindOrCreateTexture(const TextureKey& key,
+                                                         FetchResult* result) {
+  // With a resolution scale the texture also depends on which memory holds scaled resolves.
+  if (result == nullptr || IsDrawResolutionScaled()) {
+    return FindOrCreateTexture(key);
+  }
+  if (result->texture == nullptr || result->textures_destroyed != textures_destroyed_) {
+    result->texture = FindOrCreateTexture(key);
+    result->textures_destroyed = textures_destroyed_;
+  }
+  return result->texture;
 }
 
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {

@@ -544,6 +544,12 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
    * @param ranges The ranges in ascending order.
    */
   void WatchWritesLocked(std::span<const PhysicalRange> ranges);
+
+  /**
+   * Counts the system pages of a physical range that are watched. Requires the lock from
+   * GuestAddressSpace::LockWatches().
+   */
+  u32 CountWatchedPagesLocked(PhysicalRange range) const;
   /**
    * Triggers the physical memory access callbacks of the watched pages in a range.
    *
@@ -745,6 +751,12 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
    * @param ranges The ranges in ascending order.
    */
   void WatchPhysicalMemoryWrites(std::span<const PhysicalRange> ranges);
+
+  /**
+   * Reports whether the write callbacks cover a physical range through every view it can be reached
+   * by. Pages the title cannot write are not covered, because it can make them writable later.
+   */
+  bool ArePhysicalMemoryWritesWatched(PhysicalRange range);
 
   /**
    * Allocates virtual memory from the system heap, kept apart from title memory but reachable with

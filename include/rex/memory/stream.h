@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -274,17 +275,36 @@ class REX_API RingBuffer {
 
   /**
    * Returns the bytes at the read offset without moving it. The bytes come in one or two parts.
+   * Inline in other libraries too, which only happens to an exported class when it is asked for.
    *
    * @param count Byte count, clamped to the capacity.
    */
-  ReadRange BeginRead(size_t count);
+  [[gnu::always_inline]] ReadRange BeginRead(size_t count) {
+    RingSizeT cnt = static_cast<RingSizeT>(std::min(count, static_cast<size_t>(capacity_)));
+    if (!cnt) {
+      return {nullptr, nullptr, 0, 0};
+    }
+    if (read_offset_ + cnt < capacity_) {
+      return {buffer_ + read_offset_, nullptr, cnt, 0};
+    } else {
+      RingSizeT left_half = capacity_ - read_offset_;
+      RingSizeT right_half = cnt - left_half;
+      return {buffer_ + read_offset_, buffer_, left_half, right_half};
+    }
+  }
 
   /**
    * Moves the read offset past a range BeginRead returned.
    *
    * @param read_range Range BeginRead returned.
    */
-  void EndRead(ReadRange read_range);
+  [[gnu::always_inline]] void EndRead(ReadRange read_range) {
+    if (read_range.second) {
+      read_offset_ = read_range.second_length;
+    } else {
+      read_offset_ += read_range.first_length;
+    }
+  }
 
   /**
    * Copies bytes from the read offset into a buffer and moves the read offset past them.

@@ -714,6 +714,22 @@ void GuestAddressSpace::WatchPhysicalMemoryWrites(std::span<const PhysicalRange>
   }
 }
 
+bool GuestAddressSpace::ArePhysicalMemoryWritesWatched(PhysicalRange range) {
+  if (!range.length) {
+    return false;
+  }
+  const u32 page_count = (range.address + range.length - 1) / system_page_size_ -
+                         range.address / system_page_size_ + 1;
+  const DeferredLogScope deferred_logs;
+  std::lock_guard lock(watch_mutex_);
+  // Memory is allocated through one view at a time, and only allocated pages have a watch.
+  u32 watched_count = 0;
+  for (const PhysicalHeap* heap : {&heaps_.va0000000, &heaps_.vc0000000, &heaps_.ve0000000}) {
+    watched_count += heap->CountWatchedPagesLocked(range);
+  }
+  return watched_count == page_count;
+}
+
 u32 GuestAddressSpace::SystemHeapAlloc(u32 size, u32 alignment, u32 system_heap_flags) {
   bool is_physical = !!(system_heap_flags & kernel::kSystemHeapPhysical);
   auto heap = LookupHeapByType(is_physical, 4096);
@@ -2267,9 +2283,15 @@ void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges) {
   const auto is_watched = [this](u32 page) {
     return (system_page_flags_[page >> 6].notify_on_invalidation >> (page & 63) & 1) != 0;
   };
-  const auto is_writable = [this](u32 page) {
+  // The system pages of one guest page follow each other and have the same access.
+  u32 last_guest_page_number = UINT32_MAX;
+  bool last_writable = false;
+  const auto is_writable = [&, this](u32 page) {
     const u32 guest_page_number =
         rex::SatSub(page * system_page_size_, GetHostAddressOffset()) >> page_size_shift_;
+    if (guest_page_number == last_guest_page_number) {
+      return last_writable;
+    }
     if (guest_page_number >= page_table_.size()) {
       std::string text =
           std::format("Access callback page OOB: system_page={} guest_page={} offset=0x{:X}", page,
@@ -2283,8 +2305,13 @@ void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges) {
         page_size_ < system_page_size_
             ? GetHostPageAccess(page)
             : ToPageAccess(page_table_[guest_page_number].current_protect);
-    return access != rex::memory::PageAccess::kNoAccess &&
-           access != rex::memory::PageAccess::kReadOnly;
+    const bool writable = access != rex::memory::PageAccess::kNoAccess &&
+                          access != rex::memory::PageAccess::kReadOnly;
+    if (page_size_ >= system_page_size_) {
+      last_guest_page_number = guest_page_number;
+      last_writable = writable;
+    }
+    return writable;
   };
 
   for (const PhysicalRange& range : ranges) {
@@ -2338,6 +2365,32 @@ void PhysicalHeap::WatchWritesLocked(std::span<const PhysicalRange> ranges) {
     }
   }
   protect_run();
+}
+
+u32 PhysicalHeap::CountWatchedPagesLocked(PhysicalRange range) const {
+  const u32 physical_address_offset = GetPhysicalAddress(heap_base_);
+  if (range.address < physical_address_offset) {
+    const u32 skipped = physical_address_offset - range.address;
+    if (skipped >= range.length) {
+      return 0;
+    }
+    range.address += skipped;
+    range.length -= skipped;
+  }
+  const u32 heap_relative_address = range.address - physical_address_offset;
+  if (heap_relative_address >= heap_size_) {
+    return 0;
+  }
+  const u32 length = std::min(range.length, heap_size_ - heap_relative_address);
+  const u32 page_first = (heap_relative_address + GetHostAddressOffset()) / system_page_size_;
+  const u32 page_last =
+      std::min((heap_relative_address + length - 1 + GetHostAddressOffset()) / system_page_size_,
+               system_page_count_ - 1);
+  u32 watched_count = 0;
+  for (u32 page = page_first; page <= page_last; ++page) {
+    watched_count += (system_page_flags_[page >> 6].notify_on_invalidation >> (page & 63)) & 1;
+  }
+  return watched_count;
 }
 
 bool PhysicalHeap::TriggerCallbacks(u32 virtual_address, u32 length, bool is_write,

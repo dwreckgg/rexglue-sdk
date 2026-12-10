@@ -53,6 +53,9 @@ class PhysicalBlock {
   ~PhysicalBlock() { memory_.SystemHeapFree(address_); }
 
   rex::u32 GetPhysical() const { return physical_; }
+  bool Protect(rex::u32 page, rex::u32 count, rex::u32 protect) {
+    return memory_.LookupHeap(address_)->Protect(address_ + page * 0x1000, count * 0x1000, protect);
+  }
   /** The host access of a page through the view it was allocated in. */
   rex::memory::PageAccess GetHostAccess(rex::u32 page) const {
     size_t length = 0x1000;
@@ -172,6 +175,79 @@ REX_TEST_CASE("watching several ranges leaves the pages between them", "[kernel]
     }
   }
   CHECK(notified == std::vector<rex::u32>{1, 2, 3, 4, 7, 9});
+}
+
+REX_TEST_CASE("only writes that reach the listeners count as watched", "[kernel][title_context]") {
+  rex::test::KernelFixture fixture;
+  rex::kernel::TitleContext context(fixture.GetRuntime());
+  constexpr rex::u32 kPage = 0x1000;
+  PhysicalBlock block(*StateOf(fixture.GetRuntime()).GetAddressSpace(), 4 * kPage);
+  const rex::u32 base = block.GetPhysical();
+  CountingListener listener;
+  rex::ScopeGuard handle = context.AddWriteListener(listener);
+  const std::array<std::byte, 4> data{};
+
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base, 4}));
+  context.WatchPhysicalWrites({base + kPage, 2 * kPage});
+  CHECK(context.ArePhysicalWritesWatched({base + kPage, 2 * kPage}));
+  CHECK(context.ArePhysicalWritesWatched({base + 2 * kPage - 2, 4}));
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base + kPage - 1, 2}));
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base + 3 * kPage - 1, 2}));
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base + kPage, 0}));
+  CHECK_FALSE(context.ArePhysicalWritesWatched({0x1FFFFFFC, 8}));
+
+  REQUIRE(context.CopyToPhysical(base + kPage, data).has_value());
+  CHECK(listener.calls == 1);
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base + kPage, 4}));
+  CHECK(context.ArePhysicalWritesWatched({base + 2 * kPage, 4}));
+
+  // A page that is read only when it is watched gets no watch. The title can make it writable and
+  // write it without a notification.
+  constexpr rex::u32 kRead = rex::kernel::kMemoryProtectRead;
+  constexpr rex::u32 kReadWrite = kRead | rex::kernel::kMemoryProtectWrite;
+  REQUIRE(block.Protect(3, 1, kRead));
+  context.WatchPhysicalWrites({base + 3 * kPage, kPage});
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base + 3 * kPage, 4}));
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base + 2 * kPage, 2 * kPage}));
+
+  // A watched page that becomes read only notifies when it becomes writable again.
+  REQUIRE(block.Protect(2, 1, kRead));
+  CHECK(context.ArePhysicalWritesWatched({base + 2 * kPage, 4}));
+  const int before = listener.calls.load();
+  REQUIRE(block.Protect(2, 1, kReadWrite));
+  CHECK(listener.calls == before + 1);
+  CHECK_FALSE(context.ArePhysicalWritesWatched({base + 2 * kPage, 4}));
+}
+
+REX_TEST_CASE("one watch leaves out just the read only pages", "[kernel][title_context]") {
+  rex::test::KernelFixture fixture;
+  rex::kernel::TitleContext context(fixture.GetRuntime());
+  constexpr rex::u32 kPage = 0x1000;
+  PhysicalBlock block(*StateOf(fixture.GetRuntime()).GetAddressSpace(), 6 * kPage);
+  const rex::u32 base = block.GetPhysical();
+  for (const rex::u32 page : {0u, 2u, 3u}) {
+    REQUIRE(block.Protect(page, 1, rex::kernel::kMemoryProtectRead));
+  }
+  context.WatchPhysicalWrites({base, 6 * kPage});
+  for (rex::u32 page = 0; page < 6; ++page) {
+    INFO("page " << page);
+    CHECK(context.ArePhysicalWritesWatched({base + page * kPage, kPage}) ==
+          (page == 1 || page >= 4));
+  }
+}
+
+REX_TEST_CASE("memory that is not allocated does not count as watched",
+              "[kernel][title_context]") {
+  rex::test::KernelFixture fixture;
+  rex::kernel::TitleContext context(fixture.GetRuntime());
+  rex::u32 freed = 0;
+  {
+    PhysicalBlock block(*StateOf(fixture.GetRuntime()).GetAddressSpace(), 0x1000);
+    freed = block.GetPhysical();
+    context.WatchPhysicalWrites({freed, 0x1000});
+    REQUIRE(context.ArePhysicalWritesWatched({freed, 0x1000}));
+  }
+  CHECK_FALSE(context.ArePhysicalWritesWatched({freed, 0x1000}));
 }
 
 REX_TEST_CASE("release store seen by acquire load", "[kernel][title_context]") {

@@ -179,6 +179,11 @@ void TitleContext::WatchPhysicalWrites(std::span<const PhysicalRange> ranges) {
   StateOf(runtime_).GetAddressSpace()->WatchPhysicalMemoryWrites(ranges);
 }
 
+bool TitleContext::ArePhysicalWritesWatched(PhysicalRange range) {
+  return InPhysical(range.address, range.length) &&
+         StateOf(runtime_).GetAddressSpace()->ArePhysicalMemoryWritesWatched(range);
+}
+
 ScopeGuard TitleContext::LockWriteWatches() {
   return ScopeGuard(
       [lock = StateOf(runtime_).GetAddressSpace()->LockWatches()]() mutable { lock.unlock(); });

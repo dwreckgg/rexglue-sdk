@@ -128,6 +128,15 @@ class IPhysicalWriteWatch {
   }
 
   /**
+   * Reports whether a write by the title to any page of the range reaches the listeners. A watch
+   * leaves out the pages the title cannot write at that time, and the title can make them writable
+   * later without a notification.
+   *
+   * @return True when each page is watched wherever the title can reach it.
+   */
+  [[nodiscard]] virtual bool ArePhysicalWritesWatched(PhysicalRange /*range*/) { return false; }
+
+  /**
    * Takes the write watch lock for a listener that updates its own watch state.
    *
    * @return The guard, destroyed to release the lock. Listeners run under it.

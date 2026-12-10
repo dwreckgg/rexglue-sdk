@@ -65,3 +65,24 @@ REX_TEST_CASE("A shader frees the translations it still holds", "[gpu][shader]")
   }
   CHECK(g_destroyed == 3);
 }
+
+REX_TEST_CASE("A shader gives each modification its own translation in any order",
+              "[gpu][shader]") {
+  CountedShader shader(rex::xenos::ShaderType::kVertex, 3, kUcode.data(), kUcode.size());
+  bool is_new = false;
+  auto* a = shader.GetOrCreateTranslation(1, &is_new);
+  auto* b = shader.GetOrCreateTranslation(2, &is_new);
+  CHECK(is_new);
+  REQUIRE(a != b);
+  for (const rex::u64 modification : {1, 1, 2, 2, 1, 2}) {
+    CHECK(shader.GetOrCreateTranslation(modification, &is_new) == (modification == 1 ? a : b));
+    CHECK_FALSE(is_new);
+  }
+  // The last one used is destroyed, so the next lookup has to make it again.
+  CHECK(shader.GetOrCreateTranslation(2) == b);
+  shader.DestroyTranslation(2);
+  auto* again = shader.GetOrCreateTranslation(2, &is_new);
+  CHECK(is_new);
+  CHECK(again->GetModification() == 2);
+  CHECK(shader.GetOrCreateTranslation(1, &is_new) == a);
+}

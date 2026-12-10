@@ -33,6 +33,13 @@
 #include "gpu/xenos/shared_memory.h"
 #include "test_memory.h"
 
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+
 namespace {
 
 using rex::test::FakeDriverContext;
@@ -851,6 +858,37 @@ class TestTextureCache final : public rex::gpu::TextureCache {
     return key.is_valid != 0;
   }
 
+  /** What a request leaves in a binding, without the texture. */
+  struct Result {
+    std::array<rex::u8, sizeof(TextureKey)> key{};
+    rex::u32 host_swizzle = 0;
+    rex::u32 integer_scale_bits = 0;
+    rex::u8 swizzled_signs = 0;
+    bool operator==(const Result&) const = default;
+  };
+  /** Requests slot 0 after a write to its constant. */
+  Result Request() {
+    TextureFetchConstantWritten(0);
+    RequestTextures(1);
+    Result result;
+    if (const TextureBinding* binding = GetValidTextureBinding(0)) {
+      std::memcpy(result.key.data(), &binding->key, sizeof(binding->key));
+      result.host_swizzle = binding->host_swizzle;
+      result.integer_scale_bits = binding->integer_scale_bits;
+      result.swizzled_signs = binding->swizzled_signs;
+      wrong_textures += binding->texture && binding->texture->GetKey() != binding->key;
+    }
+    return result;
+  }
+  const Texture* BoundTexture() const {
+    const TextureBinding* binding = GetValidTextureBinding(0);
+    return binding ? binding->texture : nullptr;
+  }
+
+  int created = 0;
+  int wrong_textures = 0;
+  bool create = true;
+
  protected:
   rex::u32 GetHostFormatSwizzle(TextureKey) const override {
     return rex::xenos::REXGPU_SWIZZLE_0000;
@@ -859,7 +897,14 @@ class TestTextureCache final : public rex::gpu::TextureCache {
   rex::u32 GetMaxHostTextureDepthOrArraySize(rex::xenos::DataDimension) const override {
     return 2048;
   }
-  std::unique_ptr<Texture> CreateTexture(TextureKey) override { return nullptr; }
+  class FakeTexture final : public Texture {
+   public:
+    FakeTexture(TextureCache& cache, const TextureKey& key) : Texture(cache, key) {}
+  };
+  std::unique_ptr<Texture> CreateTexture(TextureKey key) override {
+    ++created;
+    return create ? std::make_unique<FakeTexture>(*this, key) : nullptr;
+  }
   bool LoadHostTextureDataFromResidentMemory(Texture&, bool, bool) override { return false; }
 };
 
@@ -957,4 +1002,309 @@ REX_TEST_CASE_METHOD(Fixture, "texture fetch validation rejects corrupt and out-
   mip_oob.size_2d.height = 1023;
   mip_oob.pitch = 1024 >> 5;
   CHECK_FALSE(cache.ValidateFetch(mip_oob));
+}
+
+namespace {
+
+/** Sets an environment variable for a scope. */
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) { Set(value); }
+  ~ScopedEnv() { Set(""); }
+
+ private:
+  void Set(const char* value) {
+#if defined(_MSC_VER)
+    _putenv_s(name_, value);
+#else
+    setenv(name_, value, 1);
+#endif
+  }
+  const char* name_;
+};
+
+void SetFetch(rex::xenos::RegisterFile& regs, const rex::xenos::TextureFetch& fetch) {
+  std::memcpy(&regs.values[std::to_underlying(rex::xenos::Register::SHADER_CONSTANT_FETCH_00_0)],
+              &fetch, sizeof(fetch));
+}
+
+}  // namespace
+
+REX_TEST_CASE_METHOD(Fixture, "a kept fetch result is the one the constant gives",
+                     "[gpu][xenos][texture_cache]") {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  TestSharedMemory shared(title);
+  rex::xenos::RegisterFile regs;
+  struct TestXenosSettings final : rex::gpu::XenosSettings {};
+  TestXenosSettings settings;
+  std::unique_ptr<TestTextureCache> reference;
+  {
+    const ScopedEnv off("DOA4_GX_TEXTURE_KEYS", "0");
+    reference = std::make_unique<TestTextureCache>(regs, settings, shared);
+  }
+  TestTextureCache cache(regs, settings, shared);
+
+  // Each constant differs from the first one in one bit, so a comparison that leaves out any bit
+  // gives a wrong result. The first one comes again between them.
+  const rex::xenos::TextureFetch base = MakeValid2DFetch();
+  int valid = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (rex::u32 bit = 0; bit < sizeof(base) * 8; ++bit) {
+      INFO("bit " << bit);
+      rex::xenos::TextureFetch fetch = base;
+      reinterpret_cast<rex::u8*>(&fetch)[bit / 8] ^= rex::u8(1u << (bit % 8));
+      SetFetch(regs, fetch);
+      const auto expected = reference->Request();
+      CHECK(cache.Request() == expected);
+      valid += expected != TestTextureCache::Result{};
+      SetFetch(regs, base);
+      CHECK(cache.Request() == reference->Request());
+    }
+  }
+  CHECK(valid > 200);
+
+  // Many constants, more than there are entries.
+  std::mt19937 random(1);
+  for (int i = 0; i < 4000; ++i) {
+    rex::xenos::TextureFetch fetch = base;
+    fetch.base_address = 0x1000 + random() % 1500;
+    fetch.size_2d.width = random() % 3 * 32 + 31;
+    SetFetch(regs, fetch);
+    REQUIRE(cache.Request() == reference->Request());
+  }
+  // Constants that differ in one dword alone, so many that some of them share an entry. With mips,
+  // because dword 5 is their address.
+  rex::xenos::TextureFetch mipped = base;
+  mipped.mip_max_level = 3;
+  mipped.mip_address = 0x03000;
+  for (rex::u32 dword = 0; dword < 6; ++dword) {
+    INFO("dword " << dword);
+    for (int i = 0; i < 6000; ++i) {
+      rex::xenos::TextureFetch fetch = mipped;
+      rex::u32 value;
+      std::memcpy(&value, reinterpret_cast<rex::u8*>(&fetch) + dword * 4, 4);
+      // The low bits hold the type in dword 0.
+      value ^= (random() % 4096) << (dword == 0 ? 2 : 12);
+      std::memcpy(reinterpret_cast<rex::u8*>(&fetch) + dword * 4, &value, 4);
+      SetFetch(regs, fetch);
+      REQUIRE(cache.Request() == reference->Request());
+    }
+  }
+  CHECK(cache.wrong_textures == 0);
+}
+
+REX_TEST_CASE_METHOD(Fixture, "a destroyed texture is not used from a kept fetch result",
+                     "[gpu][xenos][texture_cache]") {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  TestSharedMemory shared(title);
+  rex::xenos::RegisterFile regs;
+  struct TestXenosSettings final : rex::gpu::XenosSettings {};
+  TestXenosSettings settings;
+  TestTextureCache cache(regs, settings, shared);
+  const rex::xenos::TextureFetch first = MakeValid2DFetch();
+  rex::xenos::TextureFetch second = first;
+  second.base_address = 0x02000;
+
+  SetFetch(regs, first);
+  cache.Request();
+  const auto* texture = cache.BoundTexture();
+  REQUIRE(texture != nullptr);
+  SetFetch(regs, second);
+  cache.Request();
+  CHECK(cache.BoundTexture() != texture);
+  SetFetch(regs, first);
+  cache.Request();
+  CHECK(cache.BoundTexture() == texture);
+  CHECK(cache.created == 2);
+
+  cache.ClearCache();
+  cache.Request();
+  CHECK(cache.BoundTexture() != nullptr);
+  CHECK(cache.created == 3);
+  SetFetch(regs, second);
+  cache.Request();
+  CHECK(cache.created == 4);
+
+  // A failure is tried again at the next change of the binding.
+  cache.ClearCache();
+  cache.create = false;
+  cache.Request();
+  CHECK(cache.BoundTexture() == nullptr);
+  cache.create = true;
+  SetFetch(regs, first);
+  cache.Request();
+  SetFetch(regs, second);
+  cache.Request();
+  CHECK(cache.BoundTexture() != nullptr);
+}
+
+namespace {
+
+/** Runs packets on a new driver and returns its registers. */
+std::vector<rex::u32> RegistersAfter(const std::vector<std::vector<rex::u32>>& batches,
+                                     bool& finished) {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  FakeDriverContext context;
+  rex::gpu::null::NullXenosGraphicsDriver driver;
+  REQUIRE(driver.Initialize(context));
+  REQUIRE(driver.AttachTitle(rex::TitleInfo{}, title, title, title));
+  std::vector<rex::u32> registers;
+  {
+    PacketRing ring(memory, driver);
+    finished = true;
+    for (const auto& batch : batches) {
+      for (const rex::u32 dword : batch) {
+        ring.Append({dword});
+      }
+      finished &= ring.Run();
+    }
+    const rex::u32* values = driver.GetRegisterFile()->values;
+    registers.assign(values, values + rex::xenos::RegisterFile::kRegisterCount);
+  }
+  driver.DetachTitle();
+  driver.Shutdown();
+  rex::test::ReleaseTestMemory();
+  return registers;
+}
+
+}  // namespace
+
+REX_TEST_CASE_METHOD(Fixture, "register ranges give the registers that single writes give",
+                     "[gpu][xenos]") {
+  // The registers before the shader constants, in ranges of changing length, apart from those that
+  // would make the scratch registers write to memory. Only some of the unknown ones are written,
+  // because each of them is logged. The ranges wrap at different places of the ring.
+  constexpr rex::u32 kEnd = std::to_underlying(rex::xenos::Register::SHADER_CONSTANT_000_X) + 8;
+  const auto is_skipped = [](rex::u32 index) {
+    // The header of a write to register 0 alone is 0, which is a filler.
+    return index == 0 || index == std::to_underlying(rex::xenos::Register::SCRATCH_ADDR) ||
+           index == std::to_underlying(rex::xenos::Register::SCRATCH_UMSK) ||
+           (index % 64 != 0 && rex::xenos::RegisterFile::GetRegisterInfo(index) == nullptr);
+  };
+  std::mt19937 random(7);
+  std::vector<std::vector<rex::u32>> batches(1);
+  for (int pass = 0; pass < 3; ++pass) {
+    for (rex::u32 index = 0; index < kEnd;) {
+      rex::u32 count = pass == 0 ? 1 : 1 + random() % (pass == 1 ? 7 : 60);
+      count = std::min(count, kEnd - index);
+      for (rex::u32 i = 0; i < count; ++i) {
+        if (is_skipped(index + i)) {
+          count = i;
+          break;
+        }
+      }
+      if (!count) {
+        ++index;
+        continue;
+      }
+      if (batches.back().size() + count > 900) {
+        batches.emplace_back();
+      }
+      batches.back().push_back(rex::xenos::BuildPacketType0(index, count));
+      for (rex::u32 i = 0; i < count; ++i) {
+        batches.back().push_back(random() >> 1);
+      }
+      index += count;
+    }
+  }
+
+  bool finished = false;
+  std::vector<rex::u32> expected;
+  {
+    const ScopedEnv off("DOA4_GX_PLAIN_REGISTERS", "0");
+    expected = RegistersAfter(batches, finished);
+    REQUIRE(finished);
+  }
+  const std::vector<rex::u32> registers = RegistersAfter(batches, finished);
+  REQUIRE(finished);
+  int different = 0;
+  for (size_t i = 0; i < registers.size(); ++i) {
+    if (registers[i] != expected[i] && ++different < 10) {
+      UNSCOPED_INFO("register " << std::hex << i << ": " << registers[i] << " expected "
+                                << expected[i]);
+    }
+  }
+  CHECK(different == 0);
+  size_t known = 0;
+  for (rex::u32 i = 0; i < kEnd; ++i) {
+    known += !is_skipped(i);
+  }
+  CHECK(static_cast<size_t>(std::ranges::count_if(
+            registers, [](rex::u32 value) { return value != 0; })) >= known);
+}
+
+REX_TEST_CASE_METHOD(Fixture, "a coherency status write sets its dirty flag", "[gpu][xenos]") {
+  constexpr rex::u32 kStatus = std::to_underlying(rex::xenos::Register::COHER_STATUS_HOST);
+  // Alone, first, last and inside a range.
+  for (const auto& [before, after] : {std::pair{0u, 0u}, {0u, 1u}, {1u, 0u}, {1u, 1u}}) {
+    INFO("registers before " << before << ", after " << after);
+    std::vector<rex::u32> packet{
+        rex::xenos::BuildPacketType0(kStatus - before, 1 + before + after)};
+    packet.resize(2 + before + after, 0x22);
+    bool finished = false;
+    const std::vector<rex::u32> registers = RegistersAfter({packet}, finished);
+    REQUIRE(finished);
+    CHECK(registers[kStatus - 1] == (before ? 0x22 : 0));
+    CHECK(registers[kStatus] == 0x80000022);
+    CHECK(registers[kStatus + 1] == (after ? 0x22 : 0));
+  }
+}
+
+REX_TEST_CASE_METHOD(Fixture, "gamma ramp writes move the ramp index", "[gpu][xenos]") {
+  constexpr rex::u32 kMode = std::to_underlying(rex::xenos::Register::DC_LUT_RW_MODE);
+  constexpr rex::u32 kIndex = std::to_underlying(rex::xenos::Register::DC_LUT_RW_INDEX);
+  constexpr rex::u32 kSequence = std::to_underlying(rex::xenos::Register::DC_LUT_SEQ_COLOR);
+  constexpr rex::u32 kPwl = std::to_underlying(rex::xenos::Register::DC_LUT_PWL_DATA);
+  constexpr rex::u32 kColor30 = std::to_underlying(rex::xenos::Register::DC_LUT_30_COLOR);
+  const auto write = [](rex::u32 index, rex::u32 value) {
+    return std::vector<rex::u32>{rex::xenos::BuildPacketType0(index, 1), value};
+  };
+  const auto index_after = [](const std::vector<std::vector<rex::u32>>& batches) {
+    bool finished = false;
+    const std::vector<rex::u32> registers = RegistersAfter(batches, finished);
+    REQUIRE(finished);
+    return registers[kIndex];
+  };
+  CHECK(index_after({write(kIndex, 5), write(kColor30, 1)}) == 6);
+  CHECK(index_after({write(kIndex, 5), write(kSequence, 1), write(kSequence, 1)}) == 5);
+  CHECK(index_after({write(kIndex, 5), write(kSequence, 1), write(kSequence, 1),
+                     write(kSequence, 1)}) == 6);
+  // An index write starts again at the first component.
+  CHECK(index_after({write(kIndex, 5), write(kSequence, 1), write(kSequence, 1), write(kIndex, 7),
+                     write(kSequence, 1)}) == 7);
+  // The mode and the index as one range.
+  CHECK(index_after({{rex::xenos::BuildPacketType0(kMode, 2), 1, 9}, write(kPwl, 1), write(kPwl, 1),
+                     write(kPwl, 1)}) == 10);
+}
+
+REX_TEST_CASE_METHOD(Fixture, "scratch registers are written back from any packet",
+                     "[gpu][xenos]") {
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  FakeDriverContext context;
+  rex::gpu::null::NullXenosGraphicsDriver driver;
+  REQUIRE(driver.Initialize(context));
+  REQUIRE(driver.AttachTitle(rex::TitleInfo{}, title, title, title));
+
+  constexpr rex::u32 kScratch0 = std::to_underlying(rex::xenos::Register::SCRATCH_REG0);
+  PacketRing ring(memory, driver);
+  const rex::u32 scratch = ring.Results() + 0x800;
+  ring.Append(
+      {rex::xenos::BuildPacketType0(std::to_underlying(rex::xenos::Register::SCRATCH_ADDR), 1),
+       scratch});
+  ring.Append(
+      {rex::xenos::BuildPacketType0(std::to_underlying(rex::xenos::Register::SCRATCH_UMSK), 1),
+       0xFF});
+  ring.Append({rex::xenos::BuildPacketType0(kScratch0, 2), 0x11, 0x22});
+  ring.Append({rex::xenos::BuildPacketType0(kScratch0 + 7, 1), 0x33});
+  REQUIRE(ring.Run());
+  CHECK(Get(memory, scratch) == 0x11);
+  CHECK(Get(memory, scratch + 4) == 0x22);
+  CHECK(Get(memory, scratch + 28) == 0x33);
+
+  driver.DetachTitle();
+  driver.Shutdown();
 }

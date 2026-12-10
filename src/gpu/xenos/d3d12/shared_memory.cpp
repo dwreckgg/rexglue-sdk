@@ -19,24 +19,13 @@
 #include "gpu/xenos/d3d12/command_processor.h"
 #include "gpu/xenos/d3d12/shared_memory.h"
 #include "gpu/xenos/d3d12/unlocked_frames.h"
+#include "gpu/xenos/env_switch.h"
 #include "gpu/xenos/physical_memory.h"
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include "gpu/xenos/host/d3d12/d3d12_objects.h"
 
 namespace rex::gpu::d3d12 {
-
-namespace {
-
-bool EnvEquals(const char* name, std::string_view value) {
-  char* text = nullptr;
-  size_t length = 0;
-  const bool equal = _dupenv_s(&text, &length, name) == 0 && text && value == text;
-  std::free(text);
-  return equal;
-}
-
-}  // namespace
 
 D3D12SharedMemory::D3D12SharedMemory(D3D12CommandProcessor& command_processor,
                                      IPhysicalMemory& memory, IPhysicalWriteWatch& watch)

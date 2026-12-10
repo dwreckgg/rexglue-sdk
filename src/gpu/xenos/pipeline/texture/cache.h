@@ -464,6 +464,25 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
   virtual void UpdateHostTextureBindings(u32 /*fetch_constant_mask*/) {}
 
  private:
+  /** What RequestTextures made of a fetch constant, all of it decided by the constant alone. */
+  struct FetchResult {
+    std::array<u32, 6> fetch{};
+    TextureKey key; /**< Valid in a used entry. */
+    Texture* texture = nullptr;
+    u64 textures_destroyed = 0; /**< The count when texture was found. */
+    u8 swizzled_signs = 0;
+  };
+  /**
+   * Gets the key and signs of a fetch constant, from the last result for the same constant when
+   * there is one. Bindings change with every draw, between a few hundred constants.
+   *
+   * @return The entry that holds the result, or null when the result is not kept.
+   */
+  FetchResult* GetFetchResult(const xenos::TextureFetch& fetch, TextureKey& key_out,
+                              u8& swizzled_signs_out);
+  /** FindOrCreateTexture for the key of an entry from GetFetchResult. */
+  Texture* FindOrCreateTexture(const TextureKey& key, FetchResult* result);
+
   struct PendingTextureLoad {
     Texture* texture = nullptr;
     bool load_base = false;
@@ -534,6 +553,12 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
 
   /** Set by a memory watch, forcing a recheck of textures regardless of fetch constant changes. */
   std::atomic<bool> texture_became_outdated_{false};
+
+  static constexpr u32 kFetchResultCountLog2 = 9;
+  bool fetch_results_enabled_ = true;
+  std::array<FetchResult, size_t{1} << kFetchResultCountLog2> fetch_results_;
+  /** Goes up before textures are destroyed, which makes the textures of fetch_results_ unusable. */
+  u64 textures_destroyed_ = 0;
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
   u32 texture_bindings_in_sync_ = 0;
