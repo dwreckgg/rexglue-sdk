@@ -138,6 +138,9 @@ Result<void> GraphicsSystem::Start(rex::gpu::IGraphicsDriver* graphics_driver) {
   state.present_finished = false;
   state.present_thread = std::jthread([&state](const std::stop_token& stop) {
     rex::platform::SetCurrentThreadName("GPU Present");
+    // Like the pad refresh thread. A title can hold every core with normal priority threads, and a
+    // frame that waits here for a time slice is late on the screen.
+    rex::platform::SetCurrentThreadPriority(rex::platform::ThreadPriority::kAboveNormal);
     state.PresentLoop(stop);
     state.present_finished = true;
   });

@@ -158,6 +158,12 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
       u32 display_aspect_ratio_y,
       rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher);
 
+  /**
+   * Reports whether DriverPaintAndPresent was proven on the guest output thread. While it was not,
+   * the present thread keeps an overlay layer registered and so every present.
+   */
+  virtual bool SupportsGuestThreadPaint() const { return false; }
+
   void AddOverlayLayer(gpu::IOverlayLayer* layer, size_t z_order) override;
   void RemoveOverlayLayer(gpu::IOverlayLayer* layer) override;
 

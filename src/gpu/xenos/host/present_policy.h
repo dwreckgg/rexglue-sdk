@@ -48,6 +48,27 @@ constexpr bool IsPaintConnectionVsyncStale(bool connected_vsync, bool requested_
   return connected_vsync != requested_vsync;
 }
 
+/** What decides whether the thread that makes the guest output presents it too. */
+struct PresentRoute {
+  bool switched_on = true;
+  bool has_overlay = false;
+  bool present_vsync = false;
+  /** gpu.frame_limit, presents per second, 0 for none. */
+  f64 frame_limit = 0.0;
+  /** unlocked::ActiveRate, 60 when no predicted frames are made. */
+  i32 active_rate = 60;
+};
+
+/**
+ * Reports whether the guest output thread presents a frame itself, which saves the wake of the
+ * present thread. Overlays are drawn by the present thread, display vsync and the frame limit wait
+ * in it, and predicted frames are paced by it, so each of them keeps the present there.
+ */
+constexpr bool IsDirectPresent(const PresentRoute& route) {
+  return route.switched_on && !route.has_overlay && !route.present_vsync &&
+         route.frame_limit <= 0.0 && route.active_rate == 60;
+}
+
 enum class VulkanPresentMode : u8 {
   kImmediate,
   kMailbox,

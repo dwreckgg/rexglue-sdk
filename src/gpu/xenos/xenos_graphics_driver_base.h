@@ -145,6 +145,8 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
    * @return True when host presentation waits for the display refresh.
    */
   bool IsPresentVSyncEnabled() const;
+  /** Returns gpu.frame_limit, presents per second, 0 for no limit. */
+  f64 GetFrameLimit() const;
 
   /**
    * Reads gpu.resolution_scale_x.

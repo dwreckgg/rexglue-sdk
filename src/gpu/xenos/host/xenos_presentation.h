@@ -30,6 +30,10 @@ class XenosGraphicsDriverBase;
 /**
  * Owns the presenter, overlay drawer and surface of a Xenos driver. Every method after Create
  * runs on the present thread, which is the presenter UI thread.
+ *
+ * It is an overlay layer of the presenter except while IsDirectPresent holds. Without a layer the
+ * command processor thread presents each guest frame itself, and Present paints only what it was
+ * asked to, such as after a resize. DOA4_DIRECT_PRESENT=0 keeps every present on the present thread.
  */
 class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, public IOverlayLayer {
  public:
@@ -73,6 +77,7 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
    */
   void SetOverlays(ImDrawData& draw_data);
 
+  /** Paints the frame, or with a direct present leaves it to the command processor thread. */
   void Present();
 
   void RequestPaint() override {}
@@ -80,8 +85,15 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
   void Draw(OverlayDrawContext& context) override;
 
  private:
-  XenosPresentation(const NativeWindow& window);
+  XenosPresentation(const NativeWindow& window, const XenosGraphicsDriverBase& driver);
 
+  bool CanPresentDirectly() const;
+  /** Takes the presents back from the command processor thread, after the one it is in. */
+  void StopDirectPresent();
+
+  const XenosGraphicsDriverBase& driver_;
+  const bool direct_present_on_;
+  bool direct_present_ = false;
   NativeSurface surface_;
   std::unique_ptr<Presenter> presenter_;
   std::unique_ptr<OverlayDrawer> drawer_;

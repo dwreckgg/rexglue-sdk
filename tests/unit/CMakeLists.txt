@@ -40,6 +40,7 @@ add_executable(
   gpu/draw_state_test.cpp
   gpu/dxbc_operand_test.cpp
   gpu/present_policy_test.cpp
+  gpu/direct_present_test.cpp
   gpu/ui_tick_pacing_test.cpp
   gpu/vblank_pacing_test.cpp
   gpu/shader_interpreter_test.cpp

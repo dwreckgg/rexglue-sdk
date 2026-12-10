@@ -143,6 +143,10 @@ bool XenosGraphicsDriverBase::IsPresentVSyncEnabled() const {
   return graphics_settings_ != nullptr ? graphics_settings_->present_vsync.Get() : false;
 }
 
+f64 XenosGraphicsDriverBase::GetFrameLimit() const {
+  return graphics_settings_ != nullptr ? graphics_settings_->frame_limit.Get() : 0.0;
+}
+
 u32 XenosGraphicsDriverBase::GetResolutionScaleX() const {
   return static_cast<u32>(std::max<i32>(
       1, graphics_settings_ != nullptr ? graphics_settings_->resolution_scale_x.Get() : 1));

@@ -53,6 +53,8 @@ class D3D12Presenter final : public Presenter {
                           const XenosGraphicsDriverBase& driver, const D3D12Provider& provider)
       : Presenter(std::move(host_gpu_loss_callback), driver), provider_(provider) {}
 
+  bool SupportsGuestThreadPaint() const override { return true; }
+
   static constexpr DXGI_FORMAT kGuestOutputFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
   static constexpr D3D12_RESOURCE_STATES kGuestOutputInternalState =
       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
