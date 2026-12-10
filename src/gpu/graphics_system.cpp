@@ -4,6 +4,7 @@
 
 #include <rex/logging/log_category.h>
 #include <rex/platform.h>
+#include <rex/platform/thread.h>
 #include <rex/gpu/graphics_driver.h>
 #include <rex/xenos/register.h>
 #include <rex/utility.h>
@@ -136,6 +137,7 @@ Result<void> GraphicsSystem::Start(rex::gpu::IGraphicsDriver* graphics_driver) {
   state.xenos = graphics_driver->AsXenos();
   state.present_finished = false;
   state.present_thread = std::jthread([&state](const std::stop_token& stop) {
+    rex::platform::SetCurrentThreadName("GPU Present");
     state.PresentLoop(stop);
     state.present_finished = true;
   });
