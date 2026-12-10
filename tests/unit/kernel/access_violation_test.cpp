@@ -127,7 +127,9 @@ REX_TEST_CASE("Protecting a physical alias page leaves the raw physical view rea
   rex::u8* raw = memory.TranslatePhysical(memory.GetPhysicalAddress(address));
   REQUIRE(HostAccess(raw) == rex::memory::PageAccess::kReadWrite);
 
-  REQUIRE(heap->Protect(address, 0x1000, rex::kernel::kMemoryProtectRead));
+  // Asking for the old protection makes the host call that the table only path leaves out.
+  rex::u32 old_protect = 0;
+  REQUIRE(heap->Protect(address, 0x1000, rex::kernel::kMemoryProtectRead, &old_protect));
   CHECK(HostAccess(alias) == rex::memory::PageAccess::kReadOnly);
   CHECK(HostAccess(raw) == rex::memory::PageAccess::kReadWrite);
   *raw = 0x5A;

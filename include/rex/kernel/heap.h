@@ -161,6 +161,9 @@ union PageEntry {
   struct {
     /** Base page of the allocated region in pages of the heap's page size. */
     u32 base_address : 20;
+    /** Bits of the heap code. Here because no field may cross a u32 on Windows: after title it would
+     * lie outside of qword, the only part that is stored. */
+    u32 reserved : 12;
     /** Page count of the allocated region in pages of the heap's page size. */
     u32 region_page_count : 20;
     /** MemoryProtectFlag bits given at allocation. */
@@ -171,9 +174,9 @@ union PageEntry {
     u32 state : 2;
     /** Set on a committed page that counts against the title memory budget. */
     u32 title : 1;
-    u32 reserved : 13;
   };
 };
+static_assert(sizeof(PageEntry) == sizeof(u64));
 
 class REX_KERNEL_API BaseHeap {
  public:

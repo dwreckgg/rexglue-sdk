@@ -559,6 +559,36 @@ REX_TEST_CASE("Physical heap vE0000000 (4KB pages, write-combine)", "[kernel][ph
   heap->Release(addr, nullptr);
 }
 
+REX_TEST_CASE("A title that toggles a physical page between read only and read/write makes no host call",
+              "[kernel][physical]") {
+  auto& memory = rex::test::GetTestMemory();
+  auto* heap = memory.LookupHeapByType(true, 0x1000);
+  constexpr rex::u32 kReadWrite =
+      rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite;
+  constexpr rex::u32 kLocked =
+      rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWriteCombine;
+  rex::u32 address = 0;
+  REQUIRE(heap->Alloc(
+      0x1000, 0x1000, rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit,
+      kReadWrite, false, &address));
+  rex::u8* const host = memory.TranslateVirtual<rex::u8*>(address);
+  // A host call would undo this change, which the kernel knows nothing about.
+  REQUIRE(rex::memory::Protect(host, 0x1000, rex::memory::PageAccess::kReadOnly));
+  for (int i = 0; i < 3; ++i) {
+    for (const rex::u32 protect : {kLocked, kReadWrite}) {
+      REQUIRE(heap->Protect(address, 0x1000, protect));
+      size_t length = 0x1000;
+      rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
+      REQUIRE(rex::memory::QueryProtect(host, length, access));
+      CHECK(access == rex::memory::PageAccess::kReadOnly);
+      rex::u32 table = 0;
+      REQUIRE(heap->QueryProtect(address, &table));
+      CHECK(table == protect);
+    }
+  }
+  CHECK(heap->Release(address));
+}
+
 REX_TEST_CASE("LookupHeapByType selects correct heap", "[kernel][heap]") {
   auto& memory = GetTestMemory();
 
