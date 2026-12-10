@@ -65,39 +65,23 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
   u32 new_swap_chain_height =
       std::min(new_surface_height, static_cast<u32>(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION));
 
-  const bool want_waitable =
-      GetPaintConnectionVsync() && (rex::gpu::unlocked::ActiveRate() == 60);
-
   if (paint_context_.swap_chain) {
     if (was_paintable && paint_context_.swap_chain_width == new_swap_chain_width &&
-        paint_context_.swap_chain_height == new_swap_chain_height &&
-        paint_context_.swap_chain_waitable == want_waitable) {
+        paint_context_.swap_chain_height == new_swap_chain_height) {
       is_vsync_implicit_out = IsVsyncImplicit(
           ChoosePresentSync(GetPaintConnectionVsync(), paint_context_.swap_chain_allows_tearing));
       return SurfacePaintConnectResult::kSuccessUnchanged;
     }
     paint_context_.AwaitSwapChainUsageCompletion();
-    if (paint_context_.swap_chain_waitable != want_waitable) {
-      paint_context_.DestroySwapChain();
-    }
-  }
-
-  if (paint_context_.swap_chain) {
     // ResizeBuffers cannot toggle the tearing flag, so reuse the value from swap chain creation.
     for (Microsoft::WRL::ComPtr<ID3D12Resource>& swap_chain_buffer_ref :
          paint_context_.swap_chain_buffers) {
       swap_chain_buffer_ref.Reset();
     }
-    UINT resize_flags = 0;
-    if (paint_context_.swap_chain_allows_tearing) {
-      resize_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    }
-    if (paint_context_.swap_chain_waitable) {
-      resize_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    }
     bool swap_chain_resized = SUCCEEDED(paint_context_.swap_chain->ResizeBuffers(
         0, static_cast<UINT>(new_swap_chain_width), static_cast<UINT>(new_swap_chain_height),
-        DXGI_FORMAT_UNKNOWN, resize_flags));
+        DXGI_FORMAT_UNKNOWN,
+        paint_context_.swap_chain_allows_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0));
     if (swap_chain_resized) {
       for (u32 i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
         if (FAILED(paint_context_.swap_chain->GetBuffer(
@@ -135,8 +119,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
             : DXGI_SCALING_STRETCH;
     swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     swap_chain_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    swap_chain_desc.Flags =
-        want_waitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
+    swap_chain_desc.Flags = 0;
     if (provider_.GetSettings().allow_tearing.Get() && dxgi_supports_tearing_) {
       swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     }
@@ -148,15 +131,8 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
       case gpu::Surface::kTypeIndexWin32HWND: {
         HWND surface_hwnd =
             static_cast<HWND>(static_cast<const gpu::NativeSurface&>(new_surface).GetHWND());
-        HRESULT create_hr = dxgi_factory->CreateSwapChainForHwnd(
-            direct_queue, surface_hwnd, &swap_chain_desc, nullptr, nullptr, &swap_chain_1);
-        if (FAILED(create_hr) &&
-            (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
-          swap_chain_desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-          create_hr = dxgi_factory->CreateSwapChainForHwnd(
-              direct_queue, surface_hwnd, &swap_chain_desc, nullptr, nullptr, &swap_chain_1);
-        }
-        if (FAILED(create_hr)) {
+        if (FAILED(dxgi_factory->CreateSwapChainForHwnd(
+                direct_queue, surface_hwnd, &swap_chain_desc, nullptr, nullptr, &swap_chain_1))) {
           REXUI_FAIL(SurfacePaintConnectResult::kFailure,
                      "D3D12Presenter: Failed to create a swap chain for the HWND");
         }
@@ -180,13 +156,6 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
     paint_context_.swap_chain_height = new_swap_chain_height;
     paint_context_.swap_chain_allows_tearing =
         (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
-    paint_context_.swap_chain_waitable =
-        (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
-    if (paint_context_.swap_chain_waitable) {
-      paint_context_.swap_chain->SetMaximumFrameLatency(1);
-      paint_context_.swap_chain_waitable_object =
-          paint_context_.swap_chain->GetFrameLatencyWaitableObject();
-    }
     for (u32 i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
       if (FAILED(paint_context_.swap_chain->GetBuffer(
               i, IID_PPV_ARGS(&paint_context_.swap_chain_buffers[i])))) {
@@ -290,11 +259,6 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
   for (Microsoft::WRL::ComPtr<ID3D12Resource>& swap_chain_buffer_ref : swap_chain_buffers) {
     swap_chain_buffer_ref.Reset();
   }
-  if (swap_chain_waitable_object) {
-    CloseHandle(swap_chain_waitable_object);
-    swap_chain_waitable_object = nullptr;
-  }
-  swap_chain_waitable = false;
   swap_chain.Reset();
   swap_chain_allows_tearing = false;
   swap_chain_height = 0;
@@ -302,17 +266,6 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
 }
 
 Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_drawers) {
-  // Under VSync, wait on the DXGI frame-latency object (max latency 1) BEFORE consuming the mailbox
-  // so DXGI never queues 2-3 hidden frames and we always present the freshest guest output.
-  if (paint_context_.swap_chain_waitable_object) {
-    const bool wait_vsync =
-        GetPaintConnectionVsync() && (rex::gpu::unlocked::ActiveRate() == 60);
-    const PresentSync wait_sync =
-        ChoosePresentSync(wait_vsync, paint_context_.swap_chain_allows_tearing);
-    if (wait_sync.sync_interval > 0) {
-      WaitForSingleObjectEx(paint_context_.swap_chain_waitable_object, 1000, TRUE);
-    }
-  }
   UINT64 current_paint_submission = paint_context_.paint_submission_tracker.GetCurrentSubmission();
   UINT64 command_allocator_count = static_cast<UINT64>(paint_context_.command_allocators.size());
   if (current_paint_submission >= command_allocator_count) {

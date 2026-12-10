@@ -178,7 +178,10 @@ void Presenter::PaintFromUIThread(bool force_paint) {
     if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
       SetPaintModeFromUIThread(PaintMode::kUIThreadOnRequest);
 
-      overlay_paint_pacer_.Wait(last_ui_thread_paint_start_, force_paint);
+      // Skip software overlay pacing when host VSync already paces presents to display vblank,
+      // otherwise a fixed 60.000 Hz sleep fights a 59.95 Hz display and causes skipped vblanks.
+      overlay_paint_pacer_.Wait(last_ui_thread_paint_start_,
+                                force_paint || surface_paint_connection_has_implicit_vsync_);
       last_ui_thread_paint_start_ = std::chrono::steady_clock::now();
 
       WaitForUITickFromUIThread();
