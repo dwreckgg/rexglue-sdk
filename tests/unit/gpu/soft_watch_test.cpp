@@ -198,6 +198,21 @@ REX_TEST_CASE("a lock of a soft watched page makes no host call", "[kernel][soft
   CHECK(title.Access(0) == PageAccess::kReadWrite);
 }
 
+REX_TEST_CASE("a plain write to a soft watched page does not end the watch", "[kernel][soft_watch]") {
+  // With DOA4_SOFT_WATCH_VERIFY=1 this is the control of the check: it logs exactly one page.
+  TitlePages title(2 * kPage, kPage);
+  CountingListener listener;
+  const rex::ScopeGuard handle = title.context.AddWriteListener(listener);
+  title.Cycle(0, 2);
+  REQUIRE(title.WatchSoft(0, 2) == Pages{0, 1});
+  const size_t before = listener.ranges.size();
+  *reinterpret_cast<volatile u8*>(title.Host(1) + 0x7FF) = 1;
+  CHECK(listener.ranges.size() == before);
+  REQUIRE(title.Protect(0, 2 * kPage, kReadWrite));
+  REQUIRE(listener.ranges.size() == before + 1);
+  CHECK(listener.ranges.back().length == 2 * kPage);
+}
+
 REX_TEST_CASE("a hard watch replaces a soft one and only hard watches count",
               "[kernel][soft_watch]") {
   TitlePages title(2 * kPage, kPage);
@@ -413,15 +428,18 @@ REX_TEST_CASE("a draw sees each rewrite of a soft watched buffer at once", "[gpu
   TitlePages title(2 * kPage, kPage);
   CopyingSharedMemory shared(title.context, title.context);
   const u32 address = title.Physical(0);
-  for (u8 value = 1; value < 60; ++value) {
+  for (u8 value = 1; value < 120; ++value) {
     REQUIRE(title.Protect(0, kPage, kReadWrite));
     *title.Host(0) = value;
     REQUIRE(title.Protect(0, kPage, kLocked));
     CHECK(shared.Draw(address) == value);
     // From the second lock on the host page is never protected.
     CHECK((title.Access(0) == PageAccess::kReadWrite) == (value > 1));
-    if (value % 3 == 0) {
+    // Two rewrites in a frame. However many frames pass, a page in use does not go back to a hard
+    // watch.
+    if (value % 2 == 0) {
       shared.EndFrame();
+      CHECK(title.Access(0) == PageAccess::kReadWrite);
     }
   }
 }
