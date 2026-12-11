@@ -245,7 +245,7 @@ bool UISystem::RunFrame(u32 timeout_ms) {
   if (s.window_open.load()) {
     {
       std::lock_guard lock(s.post_mutex);
-      if (!s.posts.empty()) {
+      if (!s.posts.empty() || s.overlay_frame_wanted.load()) {
         wait = 0;
       }
     }
@@ -256,6 +256,7 @@ bool UISystem::RunFrame(u32 timeout_ms) {
                          [&] { return !s.posts.empty() || s.quit.load(); });
   }
   s.ExecutePosts();
+  s.ServeOverlayFrame();
   s.UpdateCursorTimeout();
   if (!alive) {
     s.RequestClose();

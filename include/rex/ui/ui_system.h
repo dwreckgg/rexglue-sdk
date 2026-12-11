@@ -269,8 +269,10 @@ REX_DECLARE_INTERFACE(IUISystem, 5)
   virtual bool HasDialogs() const = 0;
 
   /**
-   * Builds one overlay frame on the UI thread and has the renderer draw it on the calling thread.
-   * Called once per presented frame. Any thread.
+   * Has the renderer draw the last finished overlay frame on the calling thread, and asks the UI
+   * thread for the next one without waiting for it. On the UI thread the frame is built first.
+   * Called once per presented frame, by one thread at a time. With DOA4_ASYNC_OVERLAY=0 the call
+   * waits until the UI thread has built the frame.
    */
   virtual void DrawOverlays(IOverlayRenderer& renderer) = 0;
 

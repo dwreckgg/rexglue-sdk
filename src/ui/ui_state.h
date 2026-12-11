@@ -42,6 +42,7 @@
 #include "ui/overlay/bind_table.h"
 #include "ui/overlay/overlay_context.h"
 #include "ui/overlay/overlay_registry.h"
+#include "ui/overlay_frames.h"
 
 namespace rex::apu {
 class IAudioSystem;
@@ -97,7 +98,16 @@ struct UISystem::State {
   std::vector<rex::ui::IUIEventListener*> listeners;
   std::mutex delivery_mutex;
 
+  /** Held by DrawOverlays. Stop takes it once no call waits for the UI thread any more. */
   std::mutex frame_mutex;
+  /**
+   * Whether DrawOverlays draws the last finished frame and asks for the next one. Off, it waits
+   * until the UI thread has built a frame. Set by Start from DOA4_ASYNC_OVERLAY, which 0 turns off.
+   */
+  bool async_overlays = true;
+  /** Set by DrawOverlays, cleared by the UI thread when it starts on the frame. */
+  std::atomic<bool> overlay_frame_wanted{false};
+  ui::OverlayFrames overlay_frames;
 
   std::unique_ptr<ui::ImGuiHost> imgui;
   ui::Style style;
@@ -163,6 +173,14 @@ struct UISystem::State {
   bool IsUIThread() const { return std::this_thread::get_id() == ui_thread; }
   void ExecutePosts();
   void WakeLoop();
+  /** Builds a frame of the dialogs. The frame is ImGui's and is valid until the next one. */
+  ImDrawData* BuildFrame();
+  /** Builds a frame for overlay_frames. */
+  void BuildOverlayFrame();
+  /** Asks the UI thread for a frame, once until it starts on it. */
+  void RequestOverlayFrame();
+  /** Builds the frame that was asked for, at most one a call. */
+  void ServeOverlayFrame();
 
   void OpenWindow();
   void CloseWindow();

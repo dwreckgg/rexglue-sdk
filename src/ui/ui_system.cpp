@@ -215,6 +215,7 @@ bool UISystem::ServePosts(std::chrono::milliseconds timeout) {
     s.post_wake.wait_for(lock, timeout, [&] { return !s.posts.empty(); });
   }
   s.ExecutePosts();
+  s.ServeOverlayFrame();
   return true;
 }
 
@@ -258,6 +259,10 @@ void UISystem::State::CreateImGui() {
       SyncOverlayBlock();
     } else {
       owner.PostTask([this] { SyncOverlayBlock(); });
+    }
+    if (imgui && !imgui->HasDialogs()) {
+      // The next dialog starts without a frame of this one.
+      overlay_frames.Clear();
     }
   };
   imgui = std::make_unique<ui::ImGuiHost>(std::move(hooks));
@@ -388,6 +393,7 @@ void UISystem::State::CloseWindow() {
   if (imgui) {
     imgui->DestroyDialogs();
   }
+  overlay_frames.Reset();
   imgui.reset();
   overlay_visible_count = 0;
   window_open = false;
@@ -408,12 +414,16 @@ Result<void> UISystem::Start(rex::ui::IUIDriver* ui_driver, rex::hid::IInputSyst
   s.graphics = &graphics;
   s.registry = &settings;
   s.logger = &logger;
+  s.async_overlays = platform::GetEnvironmentValue("DOA4_ASYNC_OVERLAY") != "0";
+  s.overlay_frame_wanted = false;
   s.headless = !ui_driver || !ui_driver->HasDisplay();
   s.stopping = false;
   s.stopped = false;
   s.quit = false;
   s.started = true;
   if (!s.headless.load()) {
+    REXUI_INFO("overlay frames: {}", s.async_overlays ? "presents do not wait for the UI thread"
+                                                      : "presents wait for the UI thread");
     s.OpenWindow();
   }
   return Ok();
@@ -445,6 +455,8 @@ void UISystem::Stop() {
     std::unique_lock lock(s.post_mutex);
     s.sync_idle.wait(lock, [&] { return s.sync_calls == 0; });
   }
+  // A present that began before the stop may still wake the driver.
+  std::lock_guard frame(s.frame_mutex);
   s.driver = nullptr;
   s.input = nullptr;
   s.audio = nullptr;
@@ -517,22 +529,61 @@ void UISystem::DrawOverlays(IOverlayRenderer& renderer) {
     return;
   }
   std::lock_guard frame(s.frame_mutex);
+  if (s.stopping.load()) {
+    return;
+  }
   ImDrawData* data = nullptr;
-  (void)RunSynchronous([&s, &data] {
-    if (!s.imgui) {
-      return;
+  if (!s.async_overlays) {
+    (void)RunSynchronous([&s, &data] { data = s.BuildFrame(); });
+  } else {
+    if (s.IsUIThread() || !s.started.load()) {
+      s.BuildOverlayFrame();
+    } else {
+      s.RequestOverlayFrame();
     }
-    if (!(s.style.palette == s.applied_style.palette) ||
-        !(s.style.metrics == s.applied_style.metrics)) {
-      ui::ApplyDefaultStyle(s.imgui->GetImGuiStyle(), s.style.palette, s.style.metrics);
-      s.applied_style = s.style;
-    }
-    s.imgui->SetDisplay(s.window_width, s.window_height, s.content_scale);
-    data = s.imgui->BuildFrame();
-    s.SyncOverlayBlock();
-  });
+    data = s.overlay_frames.Acquire();
+  }
   if (data) {
     renderer.RenderOverlays(*data);
+  }
+}
+
+ImDrawData* UISystem::State::BuildFrame() {
+  if (!imgui) {
+    return nullptr;
+  }
+  if (!(style.palette == applied_style.palette) || !(style.metrics == applied_style.metrics)) {
+    ui::ApplyDefaultStyle(imgui->GetImGuiStyle(), style.palette, style.metrics);
+    applied_style = style;
+  }
+  imgui->SetDisplay(window_width, window_height, content_scale);
+  ImDrawData* data = imgui->BuildFrame();
+  SyncOverlayBlock();
+  return data;
+}
+
+void UISystem::State::BuildOverlayFrame() {
+  const ImDrawData* data = BuildFrame();
+  // The frame in which the last dialog closed is not kept, as it would be the next dialog's first.
+  if (data && imgui->HasDialogs()) {
+    overlay_frames.Publish(*data);
+  }
+}
+
+void UISystem::State::RequestOverlayFrame() {
+  if (!overlay_frame_wanted.exchange(true)) {
+    WakeLoop();
+  }
+}
+
+void UISystem::State::ServeOverlayFrame() {
+  if (!overlay_frame_wanted.exchange(false)) {
+    return;
+  }
+  try {
+    BuildOverlayFrame();
+  } catch (const std::exception& error) {
+    REXUI_ERROR("an overlay frame failed, {}", error.what());
   }
 }
 
