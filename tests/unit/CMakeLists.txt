@@ -234,6 +234,7 @@ add_executable(
   ui/input_capture_test.cpp
   ui/xam_prompt_test.cpp
   ui/imgui_style_test.cpp
+  ui/overlay_frames_test.cpp
   ui/title_app_test.cpp
   ui/ui_event_test.cpp
   ui/sdl3_ui_test.cpp
