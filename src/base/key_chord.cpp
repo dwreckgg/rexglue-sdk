@@ -24,7 +24,10 @@ constexpr auto kModifierPrefixes = std::to_array<ModifierPrefix>({
 });
 
 bool IsModifierKey(VirtualKey key) {
-  return key == VirtualKey::kShift || key == VirtualKey::kControl || key == VirtualKey::kMenu;
+  return key == VirtualKey::kShift || key == VirtualKey::kLShift || key == VirtualKey::kRShift ||
+         key == VirtualKey::kControl || key == VirtualKey::kLControl ||
+         key == VirtualKey::kRControl || key == VirtualKey::kMenu || key == VirtualKey::kLMenu ||
+         key == VirtualKey::kRMenu;
 }
 
 }  // namespace
@@ -53,7 +56,7 @@ bool IsModifierKey(VirtualKey key) {
     return Err<KeyChord>(ErrorCategory::kConfig,
                          std::format("no key named '{}' in '{}'", rest, text));
   }
-  if (IsModifierKey(chord.key)) {
+  if (chord.modifiers != KeyModifiers::kNone && IsModifierKey(chord.key)) {
     return Err<KeyChord>(ErrorCategory::kConfig,
                          std::format("'{}' is only a modifier and needs a key", text));
   }

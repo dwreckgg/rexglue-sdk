@@ -103,10 +103,33 @@ REX_TEST_CASE("Unknown names and malformed shapes are config errors naming the t
   }
 }
 
-REX_TEST_CASE("A bare modifier is an error", "[hid][key_chord]") {
-  constexpr std::array<std::string_view, 6> kBare = {"Shift", "Ctrl",        "Control",
-                                                     "Alt",   "Shift+Shift", "Ctrl+Alt"};
-  for (const auto text : kBare) {
+REX_TEST_CASE("Standalone modifier keys parse as plain chords and round trip",
+              "[hid][key_chord]") {
+  constexpr std::array<std::pair<std::string_view, VirtualKey>, 9> kMods = {{
+      {"Shift", VirtualKey::kShift},
+      {"LShift", VirtualKey::kLShift},
+      {"RShift", VirtualKey::kRShift},
+      {"Control", VirtualKey::kControl},
+      {"LCtrl", VirtualKey::kLControl},
+      {"RCtrl", VirtualKey::kRControl},
+      {"Alt", VirtualKey::kMenu},
+      {"LAlt", VirtualKey::kLMenu},
+      {"RAlt", VirtualKey::kRMenu},
+  }};
+  for (const auto& [text, vk] : kMods) {
+    INFO(text);
+    auto chord = ParseKeyChord(text);
+    REQUIRE(chord);
+    CHECK(*chord == KeyChord{vk, KeyModifiers::kNone});
+    CHECK(KeyChordToString(*chord) == text);
+  }
+}
+
+REX_TEST_CASE("Modifier-prefixed modifier keys and bare Ctrl alias are errors",
+              "[hid][key_chord]") {
+  constexpr std::array<std::string_view, 5> kBad = {"Ctrl", "Shift+Shift", "Ctrl+Alt",
+                                                    "Shift+RShift", "Ctrl+LAlt"};
+  for (const auto text : kBad) {
     INFO(text);
     auto chord = ParseKeyChord(text);
     REQUIRE_FALSE(chord);
@@ -168,5 +191,5 @@ REX_TEST_CASE("A bad list item fails the whole list", "[hid][key_chord]") {
   REQUIRE_FALSE(list);
   CHECK(list.error().category == rex::ErrorCategory::kConfig);
   CHECK(list.error().message.find("NoSuchKey") != std::string::npos);
-  CHECK_FALSE(ParseKeyChordList("A,Shift"));
+  CHECK_FALSE(ParseKeyChordList("A,Shift+Shift"));
 }

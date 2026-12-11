@@ -582,3 +582,64 @@ REX_TEST_CASE("a keyboard tap between two reads is a pad press", "[hid]") {
   CHECK(*input.TakePadPresses(0) == 0);
   app.Shutdown();
 }
+
+REX_TEST_CASE("standalone left and right modifier keys bind independently and work with other keys",
+              "[hid][keybind]") {
+  rex::test_ui::UIApp app;
+  app.input_drivers = "none";
+  REQUIRE(app.Start());
+  rex::hid::IInputSystem& input = app.GetInput();
+  REQUIRE(input.GetSettings().mnk_mode.Set(true));
+  REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "hid.keybind_a", "Z"));
+  REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "hid.keybind_b", "LShift"));
+  REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "hid.keybind_back", "RShift"));
+  REQUIRE(input.TakePadPresses(0).has_value());
+
+  // Pressing Z triggers A only (Back was rebound from default Z,Tab to RShift).
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyDown, rex::VirtualKey::kZ);
+  app.Pump();
+  CHECK(input.GetState(0)->state.buttons == rex::hid::kPadA);
+  CHECK(*input.TakePadPresses(0) == rex::hid::kPadA);
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kZ);
+  app.Pump();
+
+  // Pressing RShift triggers Back only; pressing LShift triggers B only.
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyDown, rex::VirtualKey::kRShift);
+  app.Pump();
+  CHECK(input.GetState(0)->state.buttons == rex::hid::kPadBack);
+  CHECK(*input.TakePadPresses(0) == rex::hid::kPadBack);
+
+  // Holding RShift while pressing Z triggers both Back and A simultaneously.
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyDown, rex::VirtualKey::kZ);
+  app.Pump();
+  CHECK(input.GetState(0)->state.buttons == (rex::hid::kPadBack | rex::hid::kPadA));
+  CHECK(*input.TakePadPresses(0) == rex::hid::kPadA);
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kZ);
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kRShift);
+  app.Pump();
+
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyDown, rex::VirtualKey::kLShift);
+  app.Pump();
+  CHECK(input.GetState(0)->state.buttons == rex::hid::kPadB);
+  CHECK(*input.TakePadPresses(0) == rex::hid::kPadB);
+
+  // Default Shift+Up (D-pad Up) still overrides Up (R-stick Up) while Shift is held.
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyDown, rex::VirtualKey::kUp);
+  app.Pump();
+  auto reading = input.GetState(0);
+  REQUIRE(reading.has_value());
+  CHECK(reading->state.buttons == (rex::hid::kPadB | rex::hid::kPadDPadUp));
+  CHECK(reading->state.thumb_ry == 0);
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kUp);
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kLShift);
+  app.Pump();
+
+  // Generic "Shift" binding still matches either LShift or RShift.
+  REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "hid.keybind_back", "Shift"));
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyDown, rex::VirtualKey::kRShift);
+  app.Pump();
+  CHECK(input.GetState(0)->state.buttons == rex::hid::kPadBack);
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kRShift);
+  app.Pump();
+  app.Shutdown();
+}

@@ -27,26 +27,105 @@ constexpr rex::hid::PadDeviceID kKeyboardMouseDevice = rex::hid::PadDeviceID{0x4
 constexpr size_t kMaxQueuedKeystrokes = 256;
 constexpr f64 kMouseBaseScale = 200.0;
 
+bool IsModifierKey(VirtualKey key) {
+  return key == VirtualKey::kShift || key == VirtualKey::kLShift || key == VirtualKey::kRShift ||
+         key == VirtualKey::kControl || key == VirtualKey::kLControl ||
+         key == VirtualKey::kRControl || key == VirtualKey::kMenu || key == VirtualKey::kLMenu ||
+         key == VirtualKey::kRMenu;
+}
+
 KeyModifiers HeldModifiers(const bool (&key_down)[256]) {
   KeyModifiers mods = KeyModifiers::kNone;
-  if (key_down[std::to_underlying(VirtualKey::kShift)]) {
+  if (key_down[std::to_underlying(VirtualKey::kShift)] ||
+      key_down[std::to_underlying(VirtualKey::kLShift)] ||
+      key_down[std::to_underlying(VirtualKey::kRShift)]) {
     mods |= KeyModifiers::kShift;
   }
-  if (key_down[std::to_underlying(VirtualKey::kControl)]) {
+  if (key_down[std::to_underlying(VirtualKey::kControl)] ||
+      key_down[std::to_underlying(VirtualKey::kLControl)] ||
+      key_down[std::to_underlying(VirtualKey::kRControl)]) {
     mods |= KeyModifiers::kCtrl;
   }
-  if (key_down[std::to_underlying(VirtualKey::kMenu)]) {
+  if (key_down[std::to_underlying(VirtualKey::kMenu)] ||
+      key_down[std::to_underlying(VirtualKey::kLMenu)] ||
+      key_down[std::to_underlying(VirtualKey::kRMenu)]) {
     mods |= KeyModifiers::kAlt;
   }
   return mods;
 }
 
+bool IsKeyActive(const bool (&key_down)[256], const bool (&key_held)[256], VirtualKey key) {
+  const auto active = [&](VirtualKey vk) {
+    const u16 index = static_cast<u16>(vk);
+    return index < 256 && key_down[index] && !key_held[index];
+  };
+  switch (key) {
+    case VirtualKey::kShift:
+      return active(VirtualKey::kShift) || active(VirtualKey::kLShift) ||
+             active(VirtualKey::kRShift);
+    case VirtualKey::kControl:
+      return active(VirtualKey::kControl) || active(VirtualKey::kLControl) ||
+             active(VirtualKey::kRControl);
+    case VirtualKey::kMenu:
+      return active(VirtualKey::kMenu) || active(VirtualKey::kLMenu) ||
+             active(VirtualKey::kRMenu);
+    default:
+      return active(key);
+  }
+}
+
+bool MatchesKeyEvent(VirtualKey chord_key, VirtualKey event_key) {
+  if (chord_key == event_key) {
+    return true;
+  }
+  switch (chord_key) {
+    case VirtualKey::kShift:
+      return event_key == VirtualKey::kLShift || event_key == VirtualKey::kRShift;
+    case VirtualKey::kControl:
+      return event_key == VirtualKey::kLControl || event_key == VirtualKey::kRControl;
+    case VirtualKey::kMenu:
+      return event_key == VirtualKey::kLMenu || event_key == VirtualKey::kRMenu;
+    default:
+      return false;
+  }
+}
+
+// True when another binding has a modified chord (e.g. Shift+Up) for `key` whose modifiers are
+// currently held, so an unmodified binding on the same key (e.g. Up) yields to it.
+bool HasActiveModifiedChordForKey(const std::array<std::vector<KeyChord>, kBindCount>& all_binds,
+                                  VirtualKey key, KeyModifiers live) {
+  if (live == KeyModifiers::kNone || IsModifierKey(key)) {
+    return false;
+  }
+  for (const auto& chords : all_binds) {
+    for (const KeyChord& other : chords) {
+      if (other.modifiers != KeyModifiers::kNone && other.key == key &&
+          HasFlags(live, other.modifiers)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool ChordModifiersMatch(const KeyChord& chord, KeyModifiers live,
+                         const std::array<std::vector<KeyChord>, kBindCount>& all_binds) {
+  if (chord.modifiers != KeyModifiers::kNone) {
+    return HasFlags(live, chord.modifiers);
+  }
+  if (IsModifierKey(chord.key)) {
+    return true;
+  }
+  return !HasActiveModifiedChordForKey(all_binds, chord.key, live);
+}
+
 bool IsBindPressed(const bool (&key_down)[256], const bool (&key_held)[256],
-                   const std::vector<KeyChord>& chords) {
+                   const std::vector<KeyChord>& chords,
+                   const std::array<std::vector<KeyChord>, kBindCount>& all_binds) {
   const KeyModifiers live = HeldModifiers(key_down);
   return std::ranges::any_of(chords, [&](const KeyChord& chord) {
-    const u16 index = static_cast<u16>(chord.key);
-    return chord.modifiers == live && index < 256 && key_down[index] && !key_held[index];
+    return IsKeyActive(key_down, key_held, chord.key) &&
+           ChordModifiersMatch(chord, live, all_binds);
   });
 }
 
@@ -250,7 +329,7 @@ Result<rex::hid::PadCapabilities> KeyboardMousePad::GetDeviceCapabilities(
 }
 
 bool KeyboardMousePad::IsPressed(size_t index) const {
-  return IsBindPressed(key_down_, key_held_, binds_[index]);
+  return IsBindPressed(key_down_, key_held_, binds_[index], binds_);
 }
 
 Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceID id) {
@@ -407,9 +486,10 @@ void KeyboardMousePad::SetKeyState(u16 key, bool down) {
 
 void KeyboardMousePad::LatchPresses(u16 key) {
   const KeyModifiers live = HeldModifiers(key_down_);
+  const VirtualKey event_key = static_cast<VirtualKey>(key);
   for (const auto& [index, bit] : kButtonBinds) {
     if (std::ranges::any_of(binds_[index], [&](const KeyChord& chord) {
-          return static_cast<u16>(chord.key) == key && chord.modifiers == live;
+          return MatchesKeyEvent(chord.key, event_key) && ChordModifiersMatch(chord, live, binds_);
         })) {
       pressed_ = static_cast<u16>(pressed_ | bit);
     }

@@ -816,13 +816,16 @@ bool InputSystem::IsAnyKeyDown() const {
 
 KeyModifiers InputSystem::GetModifiers() const {
   KeyModifiers mods = KeyModifiers::kNone;
-  if (IsKeyDown(VirtualKey::kShift)) {
+  if (IsKeyDown(VirtualKey::kShift) || IsKeyDown(VirtualKey::kLShift) ||
+      IsKeyDown(VirtualKey::kRShift)) {
     mods |= KeyModifiers::kShift;
   }
-  if (IsKeyDown(VirtualKey::kControl)) {
+  if (IsKeyDown(VirtualKey::kControl) || IsKeyDown(VirtualKey::kLControl) ||
+      IsKeyDown(VirtualKey::kRControl)) {
     mods |= KeyModifiers::kCtrl;
   }
-  if (IsKeyDown(VirtualKey::kMenu)) {
+  if (IsKeyDown(VirtualKey::kMenu) || IsKeyDown(VirtualKey::kLMenu) ||
+      IsKeyDown(VirtualKey::kRMenu)) {
     mods |= KeyModifiers::kAlt;
   }
   return mods;
