@@ -83,7 +83,9 @@ struct Frame {
 };
 
 // The log lock: shared in the miss, CanLoad, FrameStats, LastLoadCounts; exclusive everywhere else.
-constinit std::shared_mutex g_lock;
+// Not constinit: libc++'s std::shared_mutex default constructor is not constexpr (Linux Clang 23 build-linux).
+// g_lock is never accessed before main() (every call checks constinit g_on first).
+std::shared_mutex g_lock;
 
 // All below: written under the exclusive lock; the miss reads them under the shared one.
 constinit bool g_started = false;
