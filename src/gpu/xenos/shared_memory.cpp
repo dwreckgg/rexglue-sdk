@@ -479,6 +479,11 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
           dirty_blocks_ = UINT32_MAX;
         }
       }
+      if (written_by_gpu && !upload_history_[0].empty()) {
+        for (auto& history : upload_history_) {
+          history[i] &= ~valid_bits;
+        }
+      }
       if (watch_ahead) {
         u64 watch_bits = valid_bits | (uploaded_pages_[2][i] & ~system_page_flags_valid_[i]);
         while (watch_bits) {
@@ -698,16 +703,21 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t 
       u32 block_first = page_first >> 6;
       u32 block_last = page_last >> 6;
       u32 range_start = UINT32_MAX;
+      const bool record_prefetch = upload_prefetch_recording_ && !upload_history_[0].empty();
       for (u32 i = block_first; i <= block_last; ++i) {
-        u64 block_valid = system_page_flags_valid_[i];
+        u64 range_bits = UINT64_MAX;
         if (i == block_first) {
-          u64 block_before = (static_cast<u64>(1) << (page_first & 63)) - 1;
-          block_valid |= block_before;
+          range_bits &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
         }
         if (i == block_last && (page_last & 63) != 63) {
-          u64 block_inside = (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
-          block_valid |= ~block_inside;
+          range_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
         }
+        if (record_prefetch) {
+          // Only prefetch CPU-sourced ranges; GPU-written ranges (such as resolved frontbuffers)
+          // are never uploaded from guest RAM and must not be prefetched after release.
+          upload_history_[0][i] |= range_bits & ~system_page_flags_valid_and_gpu_written_[i];
+        }
+        u64 block_valid = system_page_flags_valid_[i] | ~range_bits;
 
         while (true) {
           u32 block_page;
@@ -736,12 +746,6 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t 
     }
   }
 
-  if (upload_prefetch_recording_) {
-    for (size_t merged_index = 0; merged_index < merged_count; ++merged_index) {
-      NoteRequested(merged[merged_index].first, merged[merged_index].second);
-    }
-  }
-
   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_count", static_cast<u32>(request_count));
   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_merged_count", static_cast<u32>(merged_count));
   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_upload_count",
@@ -766,14 +770,6 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t 
   upload_calls_.fetch_add(1, std::memory_order_relaxed);
   upload_bytes_.fetch_add(pages << page_size_log2_, std::memory_order_relaxed);
   return UploadRanges(upload_ranges_);
-}
-
-void SharedMemory::NoteRequested(u32 start, u32 length) {
-  std::vector<u64>& cur = upload_history_[0];
-  if (cur.empty() || !length) {
-    return;
-  }
-  SetPageBits(cur, start >> page_size_log2_, (start + (length - 1)) >> page_size_log2_);
 }
 
 u32 SharedMemory::PrefetchFrameUploads(bool enabled) {

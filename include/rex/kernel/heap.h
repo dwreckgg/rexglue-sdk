@@ -600,11 +600,6 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
 
   /** Whether any system page of the guest pages has a watch of the kind. Requires the watch lock. */
   bool AnyPageWatchedLocked(u32 start_page_number, u32 end_page_number, bool hard) const;
-  /**
-   * Fires the watches of guest pages that an allocation made writable while one of them had a soft
-   * watch. The caller holds no lock.
-   */
-  void FireSoftWatchesAfterAlloc(u32 address, u32 size, u32 protect);
   /** Keeps or compares the hash of a soft watched page (DOA4_SOFT_WATCH_VERIFY). */
   void NoteSoftWatchContents(u32 system_page);
   void CheckSoftWatchContents(u32 system_page, bool by_protect);

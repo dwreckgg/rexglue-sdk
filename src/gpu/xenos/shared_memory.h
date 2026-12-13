@@ -304,7 +304,6 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   std::vector<std::pair<u32, u32>> upload_ranges_;
 
   /** Rolling 3-frame history of requested pages for PrefetchFrameUploads. GPU thread only. */
-  void NoteRequested(u32 start, u32 length);
   std::array<std::vector<u64>, 3> upload_history_;
   bool upload_prefetch_recording_ = false;
 

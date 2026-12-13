@@ -2079,7 +2079,7 @@ bool PhysicalHeap::Alloc(u32 size, u32 alignment, u32 allocation_type, u32 prote
 
   PendingScribble scribble(allocation_type, protect);
   const DeferredLogScope deferred_logs;
-  auto reconcile_lock = AcquireHostPageReconcileLock();
+  std::lock_guard watch_lock(memory_->watch_mutex_);
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // The parent heap allocation gives a physical address in the first 512MB.
@@ -2102,6 +2102,9 @@ bool PhysicalHeap::Alloc(u32 size, u32 alignment, u32 allocation_type, u32 prote
     parent_heap_->ReleaseLocked(parent_address, nullptr);
     return false;
   }
+  // Invalidate any stale GPU shared-memory validity (e.g. from upload prefetch while the physical
+  // pages were unallocated) so CPU writes to the new allocation are never missed.
+  TriggerCallbacksLocked(address, size, true, true, true, nullptr, true);
   scribble.Add(*parent_heap_, parent_address, size);
   scribble.Add(*this, address, size);
   *out_address = address;
@@ -2117,7 +2120,7 @@ bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 all
 
   PendingScribble scribble(allocation_type, protect);
   const DeferredLogScope deferred_logs;
-  auto reconcile_lock = AcquireHostPageReconcileLock();
+  std::lock_guard watch_lock(memory_->watch_mutex_);
   std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // The parent heap allocation gives a physical address in the first 512MB.
@@ -2143,6 +2146,21 @@ bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 all
              base_address);
     return false;
   }
+
+  const u32 address = heap_base_ + parent_base_address - GetPhysicalAddress(heap_base_);
+  const u32 start_page = (address - heap_base_) >> page_size_shift_;
+  const u32 end_page = (address - heap_base_ + size - 1) >> page_size_shift_;
+  bool was_host_unwritable = false;
+  if (start_page < page_table_.size() && end_page < page_table_.size()) {
+    for (u32 p = start_page; p <= end_page; ++p) {
+      if (!(page_table_[p].state & kernel::kMemoryAllocationCommit) ||
+          ToPageAccess(page_table_[p].current_protect) != rex::memory::PageAccess::kReadWrite) {
+        was_host_unwritable = true;
+        break;
+      }
+    }
+  }
+
   if (!parent_heap_->AllocFixedLocked(parent_base_address, size, alignment, allocation_type,
                                       protect)) {
     DeferLog(rex::log::Level::kError,
@@ -2150,7 +2168,6 @@ bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 all
     return false;
   }
 
-  u32 address = heap_base_ + parent_base_address - GetPhysicalAddress(heap_base_);
   if (!BaseHeap::AllocFixedLocked(
           address, size, page_size_,
           allocation_type & ~static_cast<u32>(kernel::kMemoryAllocationTitle), protect)) {
@@ -2161,30 +2178,22 @@ bool PhysicalHeap::AllocFixed(u32 base_address, u32 size, u32 alignment, u32 all
     }
     return false;
   }
+  if (parent_was_free) {
+    TriggerCallbacksLocked(address, size, true, true, true, nullptr, true);
+  } else if (allocation_type & kernel::kMemoryAllocationCommit) {
+    if (protect & kernel::kMemoryProtectWrite) {
+      TriggerCallbacksLocked(address, size, true, true, true, nullptr, was_host_unwritable);
+    } else if (ToPageAccess(protect) == rex::memory::PageAccess::kReadWrite &&
+               (was_host_unwritable || AnyPageWatchedLocked(start_page, end_page, true))) {
+      // BaseHeap::AllocFixedLocked resets host protection to kReadWrite, which drops hard watches
+      // and makes previously host-unwritable pages writable; soft-watched kLocked pages stay intact.
+      TriggerCallbacksLocked(address, size, true, true, true, nullptr, was_host_unwritable);
+    }
+  }
   scribble.Add(*parent_heap_, parent_base_address, size);
   scribble.Add(*this, address, size);
   ss_pass.Count(rex::savestate::Counter::kPaAlloc);
-
-  // A commit over committed pages can make a watched page writable. The watch lock comes first.
-  parent_lock.unlock();
-  heap_lock.unlock();
-  if (reconcile_lock) {
-    reconcile_lock.unlock();
-  }
-  FireSoftWatchesAfterAlloc(address, size, protect);
   return true;
-}
-
-void PhysicalHeap::FireSoftWatchesAfterAlloc(u32 address, u32 size, u32 protect) {
-  if (!(protect & kernel::kMemoryProtectWrite)) {
-    return;
-  }
-  std::lock_guard lock(memory_->watch_mutex_);
-  const u32 start_page = (address - heap_base_) >> page_size_shift_;
-  const u32 end_page = (address - heap_base_ + size - 1) >> page_size_shift_;
-  if (AnyPageWatchedLocked(start_page, end_page, false)) {
-    TriggerCallbacksLocked(address, size, true, true);
-  }
 }
 
 bool PhysicalHeap::AnyPageWatchedLocked(u32 start_page_number, u32 end_page_number,
@@ -2257,7 +2266,7 @@ bool PhysicalHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 a
 
   PendingScribble scribble(allocation_type, protect);
   const DeferredLogScope deferred_logs;
-  auto reconcile_lock = AcquireHostPageReconcileLock();
+  std::lock_guard watch_lock(memory_->watch_mutex_);
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // The parent heap allocation gives a physical address in the first 512MB.
@@ -2282,6 +2291,9 @@ bool PhysicalHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 a
     parent_heap_->ReleaseLocked(parent_address, nullptr);
     return false;
   }
+  // Invalidate any stale GPU shared-memory validity (e.g. from upload prefetch while the physical
+  // pages were unallocated) so CPU writes to the new allocation are never missed.
+  TriggerCallbacksLocked(address, size, true, true, true, nullptr, true);
   scribble.Add(*parent_heap_, parent_address, size);
   scribble.Add(*this, address, size);
   *out_address = address;
@@ -2399,6 +2411,29 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
     }
     any_watched = TriggerCallbacksLocked(fire_address, fire_size, true, true, false,
                                          &any_hard_watched, was_host_unwritable);
+  } else if (ToPageAccess(protect) == rex::memory::PageAccess::kReadWrite) {
+    // Transitioning pure read-only or no-access pages (which could not receive a write watch)
+    // to write-combined read-only (host kReadWrite) makes them host-writable without a watch.
+    // Only invalidate the unwritable sub-runs so hard watches on neighbouring pages stay armed.
+    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+    u32 run_start = UINT32_MAX;
+    for (u32 p = view_start_page; p <= view_end_page; ++p) {
+      if (ToPageAccess(page_table_[p].current_protect) != rex::memory::PageAccess::kReadWrite) {
+        if (run_start == UINT32_MAX) {
+          run_start = p;
+        }
+      } else if (run_start != UINT32_MAX) {
+        TriggerCallbacksLocked(heap_base_ + (run_start << page_size_shift_),
+                               (p - run_start) << page_size_shift_, true, true, false, nullptr,
+                               true);
+        run_start = UINT32_MAX;
+      }
+    }
+    if (run_start != UINT32_MAX) {
+      TriggerCallbacksLocked(heap_base_ + (run_start << page_size_shift_),
+                             (view_end_page - run_start + 1) << page_size_shift_, true, true, false,
+                             nullptr, true);
+    }
   }
 
   // cheap_physical_protect: skip redundant host VirtualProtect when toggling physical pages

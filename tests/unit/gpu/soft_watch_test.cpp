@@ -729,3 +729,105 @@ REX_TEST_CASE("unwatched read-only physical pages invalidate shared memory on un
     REQUIRE(heap->Release(addr2));
   }
 }
+
+REX_TEST_CASE("prefetch skips gpu-written pages and physical alloc invalidates prefetched freed pages",
+              "[gpu][kernel][soft_watch]") {
+  // Part 1: A GPU-written frontbuffer requested for display is not recorded into upload_history_
+  // and therefore is not speculatively prefetched from zeroed guest RAM after being released.
+  {
+    rex::test::KernelFixture fixture;
+    auto& memory = *StateOf(fixture.GetRuntime()).GetAddressSpace();
+    rex::kernel::TitleContext context(fixture.GetRuntime());
+    CopyingSharedMemory shared(context, context);
+    auto* heap = memory.LookupHeapByType(true, kPage);
+    REQUIRE(heap != nullptr);
+
+    // Enable prefetch recording.
+    CHECK(shared.PrefetchFrameUploads(true) == 0);
+
+    u32 addr = 0;
+    REQUIRE(heap->Alloc(kPage, kPage,
+                        rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit,
+                        kReadWrite, false, &addr));
+    const u32 phys = memory.GetPhysicalAddress(addr);
+    *memory.TranslateVirtual<u8*>(addr) = 0x00;
+
+    // GPU resolves into the frontbuffer, then swap loads it.
+    shared.RangeWrittenByGPU(phys, kPage);
+    const std::pair<u32, u32> range{phys, kPage};
+    REQUIRE(shared.RequestRangesForConversion(&range, 1));
+    CHECK(shared.PrefetchFrameUploads(true) == 0);
+
+    // Title frees the old frontbuffer; two frames later prefetch must upload 0 pages.
+    REQUIRE(heap->Release(addr));
+    CHECK(shared.PrefetchFrameUploads(true) == 0);
+    CHECK(shared.PrefetchFrameUploads(true) == 0);
+  }
+
+  // Part 2: Even when a CPU-uploaded range IS prefetched while freed (marking valid=1 with no
+  // write watch), reallocating those physical pages via AllocRange / Alloc / AllocFixed must
+  // invalidate SharedMemory so writes to the new allocation are uploaded and hard-watched.
+  {
+    rex::test::KernelFixture fixture;
+    auto& memory = *StateOf(fixture.GetRuntime()).GetAddressSpace();
+    rex::kernel::TitleContext context(fixture.GetRuntime());
+    CopyingSharedMemory shared(context, context);
+    auto* heap = memory.LookupHeapByType(true, kPage);
+    REQUIRE(heap != nullptr);
+
+    CHECK(shared.PrefetchFrameUploads(true) == 0);
+
+    // Initial CPU allocation, uploaded and recorded into upload_history_.
+    const u32 addr1 = memory.AllocPhysical(kPage, kPage, kReadWrite, 0, 0xFFFFFFFFu, kPage);
+    REQUIRE(addr1 != 0);
+    const u32 phys = memory.GetPhysicalAddress(addr1);
+    *memory.TranslateVirtual<u8*>(addr1) = 0x11;
+    const std::pair<u32, u32> range{phys, kPage};
+    REQUIRE(shared.RequestRangesForConversion(&range, 1));
+    CHECK(shared.Byte(phys) == 0x11);
+    CHECK(shared.PrefetchFrameUploads(true) == 0);  // history[0] -> history[1]
+
+    // Release and overwrite raw physical RAM with zeros (simulating unallocated zeroed memory).
+    REQUIRE(heap->Release(addr1));
+    *memory.TranslatePhysical<u8*>(phys) = 0x00;
+    // Prefetch runs while unallocated: shifts history[1] -> history[2] and uploads zeros with
+    // zero write watches armed.
+    REQUIRE(shared.PrefetchFrameUploads(true) == 1);
+    CHECK(shared.Byte(phys) == 0x00);
+    CHECK_FALSE(context.ArePhysicalWritesWatched({phys, kPage}));
+
+    // Reallocate the exact same physical page via AllocPhysical (PhysicalHeap::AllocRange), write
+    // movie data, and convert. Without AllocRange invalidation, this would stay stuck at 0x00.
+    const u32 addr2 = memory.AllocPhysical(kPage, kPage, kReadWrite, 0, 0xFFFFFFFFu, kPage);
+    REQUIRE(addr2 != 0);
+    REQUIRE(memory.GetPhysicalAddress(addr2) == phys);
+    *memory.TranslateVirtual<u8*>(addr2) = 0x77;
+    REQUIRE(shared.RequestRangesForConversion(&range, 1));
+    CHECK(shared.Byte(phys) == 0x77);
+    CHECK(context.ArePhysicalWritesWatched({phys, kPage}));
+
+    // A subsequent CPU write (next movie frame) must fault and upload fresh data.
+    *reinterpret_cast<volatile u8*>(memory.TranslateVirtual<u8*>(addr2)) = 0x88;
+    REQUIRE(shared.RequestRangesForConversion(&range, 1));
+    CHECK(shared.Byte(phys) == 0x88);
+    REQUIRE(heap->Release(addr2));
+  }
+}
+
+REX_TEST_CASE("protecting pure read-only physical memory to write-combine invalidates shared memory",
+              "[gpu][kernel][soft_watch]") {
+  TitlePages title(2 * kPage, kPage);
+  CopyingSharedMemory shared(title.context, title.context);
+  const u32 address = title.Physical(0);
+
+  *title.Host(0) = 0x11;
+  REQUIRE(title.Protect(0, kPage, rex::kernel::kMemoryProtectRead));
+  REQUIRE(shared.Draw(address) == 0x11);
+  CHECK_FALSE(title.context.ArePhysicalWritesWatched({address, kPage}));
+
+  // Transitioning 0x02 (host kReadOnly) -> 0x402 (kLocked, host kReadWrite) makes the page
+  // host-writable without a watch, so SharedMemory must be invalidated.
+  REQUIRE(title.Protect(0, kPage, kLocked));
+  *reinterpret_cast<volatile u8*>(title.Host(0)) = 0x55;
+  CHECK(shared.Draw(address) == 0x55);
+}
