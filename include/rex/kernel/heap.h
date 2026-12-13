@@ -566,10 +566,12 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
    *
    * @param unwatch_exact_range True to unwatch only the requested range.
    * @param unprotect True to restore host write access. False is for Protect, which does it itself.
+   * @param force_invalidate True to notify invalidation callbacks even when no page in the range
+   *                         is currently watched (e.g. host writes via TranslatePhysical).
    * @return True when any page in the range was watched.
    */
   bool TriggerCallbacks(u32 virtual_address, u32 length, bool is_write, bool unwatch_exact_range,
-                        bool unprotect = true);
+                        bool unprotect = true, bool force_invalidate = false);
 
   /**
    * @param out_any_hard Receives whether any page in the range had a hard watch.

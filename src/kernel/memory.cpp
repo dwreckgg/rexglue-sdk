@@ -2713,9 +2713,11 @@ u32 PhysicalHeap::CountWatchedPagesLocked(PhysicalRange range) const {
 }
 
 bool PhysicalHeap::TriggerCallbacks(u32 virtual_address, u32 length, bool is_write,
-                                    bool unwatch_exact_range, bool unprotect) {
+                                    bool unwatch_exact_range, bool unprotect,
+                                    bool force_invalidate) {
   std::lock_guard lock(memory_->watch_mutex_);
-  return TriggerCallbacksLocked(virtual_address, length, is_write, unwatch_exact_range, unprotect);
+  return TriggerCallbacksLocked(virtual_address, length, is_write, unwatch_exact_range, unprotect,
+                                nullptr, force_invalidate);
 }
 
 bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool is_write,

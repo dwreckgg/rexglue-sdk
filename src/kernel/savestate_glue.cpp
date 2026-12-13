@@ -119,7 +119,7 @@ bool InvalidateGpu(uint32_t guest_address, uint32_t length) {
     return false;
   }
   return static_cast<rex::kernel::PhysicalHeap*>(heap)->TriggerCallbacks(
-      guest_address, length, true, true, true);
+      guest_address, length, true, true, true, true);
 }
 
 GpuDrain DrainGpu(uint32_t timeout_ms) {

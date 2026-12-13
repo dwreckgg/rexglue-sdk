@@ -95,11 +95,11 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
           } else {
             result = ToXStatus(read.error());
           }
+          if (buffer_physical_heap && (!read || bytes_read > 0)) {
+            buffer_physical_heap->TriggerCallbacks(buffer_address, buffer_length, true, true, true,
+                                                   true);
+          }
           if (XSUCCEEDED(result)) {
-            if (buffer_physical_heap) {
-              buffer_physical_heap->TriggerCallbacks(buffer_address, buffer_length, true, true);
-            }
-
             if (byte_offset) {
               position_ = byte_offset;
             }

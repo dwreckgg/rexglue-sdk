@@ -102,16 +102,29 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
   std::memcpy(destination, data.data(), data.size());
   if (!data.empty()) {
     const u32 length = static_cast<u32>(data.size());
+    bool invalidated = false;
+    kernel::PhysicalHeap* fallback_heap = nullptr;
+    u32 fallback_address = 0;
     for (const u32 view_base : kPhysicalViewBases) {
       const u32 offset = view_base == kLastViewBase ? kLastViewOffset : 0;
       if (address < offset) {
         continue;
       }
-      kernel::BaseHeap* heap = memory.LookupHeap(view_base + address - offset);
+      const u32 view_address = view_base + address - offset;
+      kernel::BaseHeap* heap = memory.LookupHeap(view_address);
       if (heap != nullptr && heap->GetHeapType() == kernel::HeapType::kGuestPhysical) {
-        static_cast<kernel::PhysicalHeap*>(heap)->TriggerCallbacks(view_base + address - offset,
-                                                                   length, true, true);
+        auto* phys_heap = static_cast<kernel::PhysicalHeap*>(heap);
+        if (!fallback_heap) {
+          fallback_heap = phys_heap;
+          fallback_address = view_address;
+        }
+        if (phys_heap->TriggerCallbacks(view_address, length, true, true)) {
+          invalidated = true;
+        }
       }
+    }
+    if (!invalidated && fallback_heap != nullptr) {
+      fallback_heap->TriggerCallbacks(fallback_address, length, true, true, true, true);
     }
   }
   return {};

@@ -831,3 +831,54 @@ REX_TEST_CASE("protecting pure read-only physical memory to write-combine invali
   *reinterpret_cast<volatile u8*>(title.Host(0)) = 0x55;
   CHECK(shared.Draw(address) == 0x55);
 }
+
+REX_TEST_CASE("host physical writes invalidate unwatched shared memory pages",
+              "[gpu][kernel][soft_watch]") {
+  // Part 1: TitleContext::CopyToPhysical into an unwatched pure read-only (0x02) physical page
+  // cached in SharedMemory must force-invalidate SharedMemory so the next draw uploads new data.
+  {
+    TitlePages title(2 * kPage, kPage);
+    CopyingSharedMemory shared(title.context, title.context);
+    const u32 address = title.Physical(0);
+
+    *title.Host(0) = 0x11;
+    REQUIRE(title.Protect(0, kPage, rex::kernel::kMemoryProtectRead));
+    REQUIRE(shared.Draw(address) == 0x11);
+    CHECK_FALSE(title.context.ArePhysicalWritesWatched({address, kPage}));
+
+    const std::array<std::byte, 1> payload{std::byte{0x66}};
+    REQUIRE(title.context.CopyToPhysical(address, payload).has_value());
+    CHECK(shared.Draw(address) == 0x66);
+  }
+
+  // Part 2: PhysicalHeap::TriggerCallbacks(..., force_invalidate = true) on an unwatched
+  // GPU-written read-only page (as used by FileObject::Read and savestate::InvalidateGpu) must
+  // clear the stale GPU-valid bit while still returning false when no watch was armed.
+  {
+    rex::test::KernelFixture fixture;
+    auto& memory = *StateOf(fixture.GetRuntime()).GetAddressSpace();
+    rex::kernel::TitleContext context(fixture.GetRuntime());
+    CopyingSharedMemory shared(context, context);
+
+    const u32 addr = memory.AllocPhysical(kPage, kPage, rex::kernel::kMemoryProtectRead, 0,
+                                          0xFFFFFFFFu, kPage);
+    REQUIRE(addr != 0);
+    const u32 phys = memory.GetPhysicalAddress(addr);
+    auto* heap = memory.LookupHeap(addr);
+    REQUIRE(heap != nullptr);
+    REQUIRE(heap->GetHeapType() == rex::kernel::HeapType::kGuestPhysical);
+    auto* phys_heap = static_cast<rex::kernel::PhysicalHeap*>(heap);
+
+    shared.RangeWrittenByGPU(phys, kPage);
+    shared.EndFrame();
+    CHECK_FALSE(context.ArePhysicalWritesWatched({phys, kPage}));
+
+    *memory.TranslatePhysical<u8*>(phys) = 0x99;
+    CHECK_FALSE(phys_heap->TriggerCallbacks(addr, kPage, true, true, true, true));
+
+    const std::pair<u32, u32> range{phys, kPage};
+    REQUIRE(shared.RequestRangesForConversion(&range, 1));
+    CHECK(shared.Byte(phys) == 0x99);
+    REQUIRE(heap->Release(addr));
+  }
+}
