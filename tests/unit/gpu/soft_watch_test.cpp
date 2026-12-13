@@ -393,6 +393,7 @@ class CopyingSharedMemory final : public rex::gpu::SharedMemory {
     REQUIRE(RequestRange(address, 4));
     return copies_[address >> GetPageSizeLog2()];
   }
+  u8 Byte(u32 address) const { return copies_[address >> GetPageSizeLog2()]; }
   u32 uploads = 0;
   u32 GetPageSize() const { return u32{1} << GetPageSizeLog2(); }
 
@@ -615,4 +616,116 @@ REX_TEST_CASE("a soft watch marks its 16 MB block for the frame end refresh",
     CHECK(title.soft_requests == 0);
   }
   rex::test::ReleaseTestMemory();
+}
+
+REX_TEST_CASE("protecting a hard watched page with read-only write-combine keeps host read-only",
+              "[kernel][soft_watch]") {
+  const u32 guest_page = GENERATE(kPage, 16 * kPage);
+  const u32 page_stride = guest_page / kPage;
+  TitlePages title(2 * guest_page, guest_page);
+  CountingListener listener;
+  const rex::ScopeGuard handle = title.context.AddWriteListener(listener);
+
+  // Page 0 is hard-watched; marking it kLocked (0x402 = READONLY|WRITECOMBINE) must not drop
+  // the host PAGE_READONLY protection even though ToPageAccess(0x402) is kReadWrite.
+  title.WatchHard(0, page_stride);
+  REQUIRE(title.Access(0) == PageAccess::kReadOnly);
+  REQUIRE(title.Protect(0, guest_page, kLocked));
+  CHECK(title.Table(0) == kLocked);
+  CHECK(title.Access(0) == PageAccess::kReadOnly);
+  CHECK(title.context.ArePhysicalWritesWatched({title.Physical(0), guest_page}));
+
+  // A plain CPU write must still fault and notify the listener.
+  const size_t before = listener.ranges.size();
+  *reinterpret_cast<volatile u8*>(title.Host(0)) = 0x42;
+  CHECK(listener.ranges.size() == before + 1);
+  CHECK(title.Access(0) == PageAccess::kReadWrite);
+
+  // Mixed range: page 0 hard-watched, page 1 unwatched no-access (0x01). Protecting both
+  // with kLocked must keep page 0 host-read-only while restoring page 1 to host-read-write.
+  REQUIRE(title.Protect(0, guest_page, kReadWrite));
+  REQUIRE(title.Protect(page_stride, guest_page, rex::kernel::kMemoryProtectNoAccess));
+  REQUIRE(title.Access(page_stride) == PageAccess::kNoAccess);
+  title.WatchHard(0, page_stride);
+  REQUIRE(title.Access(0) == PageAccess::kReadOnly);
+  REQUIRE(title.Protect(0, 2 * guest_page, kLocked));
+  CHECK(title.Access(0) == PageAccess::kReadOnly);
+  CHECK(title.Access(page_stride) == PageAccess::kReadWrite);
+}
+
+REX_TEST_CASE("conversion uploads a plain write made while a page was soft watched",
+              "[gpu][soft_watch]") {
+  TitlePages title(2 * kPage, kPage);
+  CopyingSharedMemory shared(title.context, title.context);
+  const u32 address = title.Physical(0);
+
+  *title.Host(0) = 0x11;
+  title.Cycle(0);
+  REQUIRE(shared.Draw(address) == 0x11);
+  REQUIRE(title.Access(0) == PageAccess::kReadWrite);
+
+  // Plain CPU write without Protect or EndFrame while soft-watched.
+  *reinterpret_cast<volatile u8*>(title.Host(0)) = 0x5A;
+  const std::pair<u32, u32> range{address, kPage};
+  REQUIRE(shared.RequestRangesForConversion(&range, 1));
+  CHECK(shared.Byte(address) == 0x5A);
+  CHECK(title.Access(0) == PageAccess::kReadOnly);
+}
+
+REX_TEST_CASE("unwatched read-only physical pages invalidate shared memory on unlock and release",
+              "[gpu][kernel][soft_watch]") {
+  // Part 1: Protect from pure read-only (0x02, unwatched) to read-write must invalidate.
+  {
+    TitlePages title(2 * kPage, kPage);
+    CopyingSharedMemory shared(title.context, title.context);
+    const u32 address = title.Physical(0);
+    *title.Host(0) = 0x11;
+    REQUIRE(title.Protect(0, kPage, rex::kernel::kMemoryProtectRead));
+    REQUIRE(shared.Draw(address) == 0x11);
+    CHECK_FALSE(title.context.ArePhysicalWritesWatched({address, kPage}));
+
+    REQUIRE(title.Protect(0, kPage, kReadWrite));
+    *title.Host(0) = 0x22;
+    CHECK(shared.Draw(address) == 0x22);
+    CHECK(title.Access(0) == PageAccess::kReadOnly);
+  }
+
+  // Part 2: Releasing a read-only (unwatched) physical allocation must invalidate shared memory
+  // so a reused allocation uploads fresh bytes and arms a hard watch.
+  {
+    rex::test::KernelFixture fixture;
+    auto& memory = *StateOf(fixture.GetRuntime()).GetAddressSpace();
+    rex::kernel::TitleContext context(fixture.GetRuntime());
+    CopyingSharedMemory shared(context, context);
+    auto* heap = memory.LookupHeapByType(true, kPage);
+    REQUIRE(heap != nullptr);
+
+    u32 addr1 = 0;
+    REQUIRE(heap->Alloc(kPage, kPage,
+                        rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit,
+                        kReadWrite, false, &addr1));
+    const u32 phys1 = memory.GetPhysicalAddress(addr1);
+    *memory.TranslateVirtual<u8*>(addr1) = 0x33;
+    REQUIRE(heap->Protect(addr1, kPage, rex::kernel::kMemoryProtectRead));
+    REQUIRE(shared.Draw(phys1) == 0x33);
+    CHECK_FALSE(context.ArePhysicalWritesWatched({phys1, kPage}));
+
+    REQUIRE(heap->Release(addr1));
+
+    u32 addr2 = 0;
+    REQUIRE(heap->Alloc(kPage, kPage,
+                        rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit,
+                        kReadWrite, false, &addr2));
+    REQUIRE(memory.GetPhysicalAddress(addr2) == phys1);
+    *memory.TranslateVirtual<u8*>(addr2) = 0x44;
+    const std::pair<u32, u32> range{phys1, kPage};
+    REQUIRE(shared.RequestRangesForConversion(&range, 1));
+    CHECK(shared.Byte(phys1) == 0x44);
+
+    size_t len = kPage;
+    PageAccess access = PageAccess::kNoAccess;
+    REQUIRE(rex::memory::QueryProtect(memory.TranslateVirtual<u8*>(addr2), len, access));
+    CHECK(access == PageAccess::kReadOnly);
+    REQUIRE(heap->Release(addr2));
+  }
 }

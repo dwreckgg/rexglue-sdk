@@ -622,7 +622,22 @@ bool SharedMemory::RequestRangesForConversion(const std::pair<u32, u32>* ranges,
     for (const PhysicalRange& range : watch_ranges_) {
       write_watch_.WatchPhysicalWrites(range);
     }
-    ForgetSoftWatches();
+    // Clear soft-watch tracking and invalidate non-GPU-written pages now that the hard watch is
+    // armed, so any plain CPU writes made while soft-watched are uploaded before conversion.
+    auto lock = AcquireLock();
+    for (const PhysicalRange& range : watch_ranges_) {
+      const u32 page_last = (range.address + range.length - 1) >> page_size_log2_;
+      for (u32 page = range.address >> page_size_log2_; page <= page_last; ++page) {
+        const u32 word = page >> 6;
+        const u64 bit = u64{1} << (page & 63);
+        soft_pages_[0][word] &= ~bit;
+        soft_pages_[1][word] &= ~bit;
+        if (!(system_page_flags_valid_and_gpu_written_[word] & bit)) {
+          std::atomic_ref(system_page_flags_valid_[word])
+              .store(system_page_flags_valid_[word] & ~bit, std::memory_order_relaxed);
+        }
+      }
+    }
   }
   hard_watch_only_ = true;
   const bool requested = RequestRanges(ranges, count);

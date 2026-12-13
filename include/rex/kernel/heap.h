@@ -571,10 +571,14 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
   bool TriggerCallbacks(u32 virtual_address, u32 length, bool is_write, bool unwatch_exact_range,
                         bool unprotect = true);
 
-  /** @param out_any_hard Receives whether any page in the range had a hard watch. */
+  /**
+   * @param out_any_hard Receives whether any page in the range had a hard watch.
+   * @param force_invalidate True to notify invalidation callbacks even when no page in the range
+   *                         is currently watched (e.g. releasing or unlocking read-only pages).
+   */
   bool TriggerCallbacksLocked(u32 virtual_address, u32 length, bool is_write,
                               bool unwatch_exact_range, bool unprotect = true,
-                              bool* out_any_hard = nullptr);
+                              bool* out_any_hard = nullptr, bool force_invalidate = false);
 
   /**
    * Translates a guest address in this heap to its physical address.

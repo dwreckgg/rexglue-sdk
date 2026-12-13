@@ -1846,14 +1846,61 @@ bool BaseHeap::ProtectLocked(u32 address, u32 size, u32 protect, u32* old_protec
 
   // Guest pages smaller than host pages are reconciled after the page table update.
   if (page_size_ >= memory_->system_page_size_ && !IsRawPhysicalView(*this)) {
-    const u32 page_count = end_page_number - start_page_number + 1;
-    memory::PageAccess old_protect_access;
-    if (!rex::memory::Protect(TranslateRelative(start_page_number << page_size_shift_),
-                              page_count << page_size_shift_, ToPageAccess(protect),
-                              old_protect ? &old_protect_access : nullptr)) {
-      DeferLog(rex::log::Level::kError,
-               "BaseHeap::Protect failed due to host VirtualProtect failure");
-      return false;
+    const memory::PageAccess desired_access = ToPageAccess(protect);
+    memory::PageAccess old_protect_access = memory::PageAccess::kNoAccess;
+    if (desired_access == memory::PageAccess::kReadWrite) {
+      // Preserve host read-only protection on hard-watched physical pages (e.g. protecting a
+      // hard-watched page with kMemoryProtectRead | kMemoryProtectWriteCombine, whose host access
+      // is kReadWrite, must not silently drop the write-watch fault trap).
+      const u32 host_page_size = memory_->system_page_size_;
+      const u64 guest_byte_start = static_cast<u64>(start_page_number) << page_size_shift_;
+      const u64 guest_byte_end = ((static_cast<u64>(end_page_number) + 1) << page_size_shift_) - 1;
+      const u32 host_page_first =
+          static_cast<u32>((guest_byte_start + host_address_offset_) / host_page_size);
+      const u32 host_page_last =
+          static_cast<u32>((guest_byte_end + host_address_offset_) / host_page_size);
+      u8* const heap_host_base = membase_ + heap_base_;
+      auto page_access = [this](u32 host_page) {
+        return IsHostPageWriteWatched(host_page) ? memory::PageAccess::kReadOnly
+                                                 : memory::PageAccess::kReadWrite;
+      };
+      u32 run_first = host_page_first;
+      memory::PageAccess run_access = page_access(host_page_first);
+      bool captured_old = false;
+      auto flush_run = [&](u32 run_last) {
+        memory::PageAccess* old_out = (old_protect && !captured_old) ? &old_protect_access : nullptr;
+        captured_old = true;
+        return rex::memory::Protect(
+            heap_host_base + static_cast<size_t>(run_first) * host_page_size,
+            static_cast<size_t>(run_last - run_first + 1) * host_page_size, run_access, old_out);
+      };
+      for (u32 host_page = host_page_first + 1; host_page <= host_page_last; ++host_page) {
+        const memory::PageAccess access = page_access(host_page);
+        if (access == run_access) {
+          continue;
+        }
+        if (!flush_run(host_page - 1)) {
+          DeferLog(rex::log::Level::kError,
+                   "BaseHeap::Protect failed due to host VirtualProtect failure");
+          return false;
+        }
+        run_first = host_page;
+        run_access = access;
+      }
+      if (!flush_run(host_page_last)) {
+        DeferLog(rex::log::Level::kError,
+                 "BaseHeap::Protect failed due to host VirtualProtect failure");
+        return false;
+      }
+    } else {
+      const u32 page_count = end_page_number - start_page_number + 1;
+      if (!rex::memory::Protect(TranslateRelative(start_page_number << page_size_shift_),
+                                page_count << page_size_shift_, desired_access,
+                                old_protect ? &old_protect_access : nullptr)) {
+        DeferLog(rex::log::Level::kError,
+                 "BaseHeap::Protect failed due to host VirtualProtect failure");
+        return false;
+      }
     }
 
     if (old_protect) {
@@ -2258,7 +2305,7 @@ bool PhysicalHeap::Decommit(u32 address, u32 size) {
     return false;
   }
 
-  TriggerCallbacksLocked(address, size, true, true);
+  TriggerCallbacksLocked(address, size, true, true, true, nullptr, true);
 
   if (!BaseHeap::DecommitLocked(address, size)) {
     return false;
@@ -2278,10 +2325,11 @@ bool PhysicalHeap::Release(u32 base_address, u32* out_region_size) {
     return false;
   }
 
-  // Invalidate here because Alloc cannot see callbacks enabled in other heaps mapping the memory.
+  // Invalidate here because Alloc cannot see callbacks enabled in other heaps mapping the memory,
+  // and read-only/no-access pages could have valid GPU cache entries without a watch armed.
   u32 region_size;
   if (QuerySize(base_address, &region_size)) {
-    TriggerCallbacksLocked(base_address, region_size, true, true);
+    TriggerCallbacksLocked(base_address, region_size, true, true, true, nullptr, true);
   }
 
   if (!BaseHeap::ReleaseLocked(base_address, out_region_size)) {
@@ -2329,6 +2377,18 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
   bool any_watched = false;
   bool any_hard_watched = false;
   if (protect & kernel::kMemoryProtectWrite) {
+    // Pages that were host-unwritable (e.g. pure read-only or no-access) could not receive a
+    // write watch when uploaded, so force invalidation when they become writable again.
+    bool was_host_unwritable = false;
+    {
+      std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+      for (u32 p = view_start_page; p <= view_end_page; ++p) {
+        if (ToPageAccess(page_table_[p].current_protect) != rex::memory::PageAccess::kReadWrite) {
+          was_host_unwritable = true;
+          break;
+        }
+      }
+    }
     u32 fire_address = address;
     u32 fire_size = size;
     // The table entry of a guest page covers all of its system pages. A soft watch must not outlive
@@ -2337,8 +2397,8 @@ bool PhysicalHeap::Protect(u32 address, u32 size, u32 protect, u32* old_protect)
       fire_address = heap_base_ + (view_start_page << page_size_shift_);
       fire_size = (view_end_page - view_start_page + 1) << page_size_shift_;
     }
-    any_watched =
-        TriggerCallbacksLocked(fire_address, fire_size, true, true, false, &any_hard_watched);
+    any_watched = TriggerCallbacksLocked(fire_address, fire_size, true, true, false,
+                                         &any_hard_watched, was_host_unwritable);
   }
 
   // cheap_physical_protect: skip redundant host VirtualProtect when toggling physical pages
@@ -2625,7 +2685,7 @@ bool PhysicalHeap::TriggerCallbacks(u32 virtual_address, u32 length, bool is_wri
 
 bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool is_write,
                                           bool unwatch_exact_range, bool unprotect,
-                                          bool* out_any_hard) {
+                                          bool* out_any_hard, bool force_invalidate) {
   REX_ASSERT(is_write);
   if (out_any_hard) {
     *out_any_hard = false;
@@ -2678,11 +2738,11 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
       }
     }
   }
-  if (!any_watched) {
+  if (!any_watched && !force_invalidate) {
     return false;
   }
 
-  if (!unprotect) {
+  if (!unprotect || !any_watched) {
     unwatch_exact_range = true;
   }
   u32 physical_address_offset = GetPhysicalAddress(heap_base_);
@@ -2727,6 +2787,10 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
     system_page_last = unwatch_last / system_page_size_;
     block_index_first = system_page_first >> 6;
     block_index_last = system_page_last >> 6;
+  }
+
+  if (!any_watched) {
+    return false;
   }
 
   if (unprotect) {
