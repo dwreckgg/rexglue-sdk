@@ -821,6 +821,19 @@ class VulkanCommandProcessor : public CommandProcessor {
   SPIRVShaderTranslator::SystemConstants system_constants_;
 
   std::vector<draw_state::MemExportRange> memexport_ranges_;
+
+  /**
+   * Notes the shared memory ranges that the draw recorded next reads, for upload hoisting. Every
+   * vertex buffer of the shader must be in sync.
+   */
+  void NoteDrawSharedMemoryReads(const Shader::ConstantRegisterMap& vertex_constant_map,
+                                 const PrimitiveProcessor::ProcessingResult& primitives);
+  /**
+   * Fetch constants whose vertex buffers are noted in upload segment noted_vertex_buffers_segment_
+   * already. Cleared wherever a vertex buffer is requested again.
+   */
+  u64 noted_vertex_buffers_[2] = {};
+  u64 noted_vertex_buffers_segment_ = 0;
 };
 
 }  // namespace rex::gpu::vulkan

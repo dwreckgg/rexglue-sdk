@@ -33,6 +33,8 @@
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include "gpu/xenos/draw_state.h"
+#include "gpu/xenos/env_switch.h"
+#include "gpu/xenos/register_copy.h"
 #include "gpu/xenos/pipeline/shader/shader.h"
 #include "gpu/xenos/pipeline/shader/spirv_translator.h"
 #include <rex/gpu/submit_snapshot.h>
@@ -598,11 +600,18 @@ void VulkanCommandProcessor::InvalidateGPUMemory() {
   if (shared_memory_) {
     shared_memory_->InvalidateAllPages();
   }
+  if (guest_shader_cache_) {
+    guest_shader_cache_->Clear();
+  }
 }
 
 void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                      u32 title_id, bool blocking) {
   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
+  // Stored shaders that fail to translate are destroyed.
+  if (guest_shader_cache_) {
+    guest_shader_cache_->Clear();
+  }
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
 }
 
@@ -637,6 +646,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
                                           ? static_cast<u32>(fake_sample_count)
                                           : 0);
+    NoteEmulatorWrite(sample_counts, sizeof(*sample_counts));
     NoteGuestWrite();
     return true;
   };
@@ -925,6 +935,11 @@ bool VulkanCommandProcessor::SetupContext() {
   if (!pipeline_cache_->Initialize()) {
     REXGPU_FAIL(false, "Failed to initialize the graphics pipeline cache");
   }
+  if (!EnvEquals("DOA4_GX_SHADER_CACHE", "0")) {
+    guest_shader_cache_ = std::make_unique<GuestShaderCache>(*shared_memory_, write_watch_);
+    guest_shader_cache_->SetChecks(EnvEquals("DOA4_GX_SHADER_CACHE", "check"));
+  }
+  REXGPU_INFO("gx shader cache: {}", guest_shader_cache_ ? "on" : "off");
 
   // Requires the transient descriptor set layouts.
   texture_cache_ = VulkanTextureCache::Create(*register_file_, GetXenosSettings(), *shared_memory_,
@@ -1760,6 +1775,9 @@ void VulkanCommandProcessor::ShutdownContext() {
   REXGPU_INFO("{}", submit_snapshot::Global().StatsLine());
   submit_snapshot::Global().Reset();
   InvalidateAllVertexBufferResidency();
+  noted_vertex_buffers_[0] = 0;
+  noted_vertex_buffers_[1] = 0;
+  noted_vertex_buffers_segment_ = 0;
   ShutdownOcclusionQueryResources();
 
   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
@@ -1884,6 +1902,14 @@ void VulkanCommandProcessor::ShutdownContext() {
                                              shared_memory_and_edram_descriptor_pool_);
 
   texture_cache_.reset();
+
+  if (guest_shader_cache_) {
+    const GuestShaderCache::Stats& stats = guest_shader_cache_->GetStats();
+    REXGPU_INFO(
+        "gx shader cache: hits={} loads={} invalidated={} unwatched={} delayed={} wrong={}",
+        stats.hits, stats.loads, stats.invalidated, stats.unwatched, stats.delayed, stats.wrong);
+    guest_shader_cache_.reset();
+  }
 
   pipeline_cache_.reset();
 
@@ -2062,7 +2088,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u
 
   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) &&
       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_511_W)) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyRegistersFromGuest(register_file_->values + start_index, base, num_registers);
     if (frame_open_) {
       u32 first_float_constant =
           (start_index - std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)) >> 2;
@@ -2091,7 +2117,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u
 
   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_BOOL_000_031) &&
       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_LOOP_31)) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyRegistersFromGuest(register_file_->values + start_index, base, num_registers);
     current_constant_buffers_up_to_date_ &=
         ~(UINT32_C(1) << SPIRVShaderTranslator::kConstantBufferBoolLoop);
     return;
@@ -2099,7 +2125,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u
 
   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) &&
       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_31_5)) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    CopyRegistersFromGuest(register_file_->values + start_index, base, num_registers);
     current_constant_buffers_up_to_date_ &=
         ~(UINT32_C(1) << SPIRVShaderTranslator::kConstantBufferFetch);
     u32 first_fetch_dword =
@@ -3827,6 +3853,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                                 bin_select_, uploaded_pages);
       }
       vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+      noted_vertex_buffers_[vfetch_index >> 6] &= ~vfetch_bit;
     }
   }
 
@@ -3867,7 +3894,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
         return draw_fail("guest_dma_index_scratch_buffer");
       }
 
-      shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+      shared_memory_->UseAsCopySource();
       SubmitBarriers(true);
 
       VkBufferCopy guest_dma_index_copy_region = {};
@@ -3896,6 +3923,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                         std::make_pair(0u, SharedMemory::kBufferSize));
   } else {
     shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+    NoteDrawSharedMemoryReads(constant_map_vertex, primitive_processing_result);
   }
 
   // Barriers submit after all commands that may dispatch or copy, then the render pass resumes.
@@ -3941,6 +3969,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                                               0, 0, 0);
   }
 
+  if (pixel_shader != nullptr) {
+    // Vertex fetches of pixel shaders are not requested above, so their ranges are not noted.
+    const u32(&pixel_vertex_fetch_bitmap)[96 / 32] =
+        pixel_shader->GetConstantRegisterMap().vertex_fetch_bitmap;
+    if (pixel_vertex_fetch_bitmap[0] | pixel_vertex_fetch_bitmap[1] |
+        pixel_vertex_fetch_bitmap[2]) {
+      shared_memory_->NoteUntrackedRead();
+    }
+  }
+
   if (!memexport_ranges_.empty()) {
     for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
       shared_memory_->RangeWrittenByGPU(memexport_range.base_address_dwords << 2,
@@ -3968,6 +4006,34 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   return true;
 }
 
+void VulkanCommandProcessor::NoteDrawSharedMemoryReads(
+    const Shader::ConstantRegisterMap& vertex_constant_map,
+    const PrimitiveProcessor::ProcessingResult& primitives) {
+  const u64 segment = shared_memory_->GetOpenUploadSegment();
+  if (!segment) {
+    return;
+  }
+  if (noted_vertex_buffers_segment_ != segment) {
+    noted_vertex_buffers_segment_ = segment;
+    noted_vertex_buffers_[0] = 0;
+    noted_vertex_buffers_[1] = 0;
+  }
+  shared_memory_->NoteRead(primitives.guest_index_base, primitives.guest_index_shared_memory_bytes);
+  const u32(&bitmap)[96 / 32] = vertex_constant_map.vertex_fetch_bitmap;
+  const u64 used[2] = {bitmap[0] | (static_cast<u64>(bitmap[1]) << 32), bitmap[2]};
+  for (u32 i = 0; i < 2; ++i) {
+    u64 remaining = used[i] & ~noted_vertex_buffers_[i];
+    noted_vertex_buffers_[i] |= remaining;
+    u32 j;
+    while (rex::bit_scan_forward(remaining, &j)) {
+      remaining &= remaining - 1;
+      const xenos::VertexFetch vfetch_constant = register_file_->GetVertexFetch(i * 64 + j);
+      shared_memory_->NoteRead(vfetch_constant.address << 2,
+                               vfetch_constant.size << 2);
+    }
+  }
+}
+
 bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
   if (!total_size || memexport_ranges_.empty()) {
     return true;
@@ -3988,7 +4054,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) 
     REXGPU_FAIL(true, "Failed to create a Vulkan memexport readback buffer");
   }
 
-  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  shared_memory_->UseAsCopySource();
   SubmitBarriers(true);
 
   u32 readback_offset = 0;
@@ -4040,6 +4106,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) 
             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
                                 memexport_range.size_bytes)) {
       std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
+      NoteEmulatorWrite(memexport_destination, memexport_range.size_bytes);
     }
     readback_bytes += memexport_range.size_bytes;
   }
@@ -4118,7 +4185,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) 
     return IssueDrawMemexportReadbackFullPath(total_size);
   }
 
-  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  shared_memory_->UseAsCopySource();
   SubmitBarriers(true);
 
   u32 readback_offset = 0;
@@ -4163,6 +4230,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) 
             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
                                 memexport_range.size_bytes)) {
       std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
+      NoteEmulatorWrite(memexport_destination, memexport_range.size_bytes);
     }
     readback_bytes += memexport_range.size_bytes;
   }
@@ -4426,7 +4494,7 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
     deferred_command_buffer_.CmdVkCopyBuffer(resolve_downscale_buffer_,
                                              readback.buffers[write_index], 1, &readback_region);
   } else {
-    shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+    shared_memory_->UseAsCopySource();
     SubmitBarriers(true);
 
     VkBufferCopy readback_region = {};
@@ -4474,6 +4542,7 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
     u8* destination = GetPhysicalForWrite(physical_memory_, written_address, written_length);
     if (destination) {
       std::memcpy(destination, readback.mapped_data[read_index], written_length);
+      NoteEmulatorWrite(destination, written_length);
     }
   }
 
@@ -4716,6 +4785,7 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(u32 sample_count_address,
   }
   u32 clamped = samples > static_cast<u64>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(samples);
   WriteSampleCounts(*sample_counts, clamped);
+  NoteEmulatorWrite(sample_counts, sizeof(*sample_counts));
   NoteGuestWrite();
 }
 
@@ -5193,8 +5263,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
   }
 
   if (is_closing_frame) {
-    if (GetXenosSettings().clear_memory_page_state.Get() && shared_memory_) {
-      shared_memory_->SetSystemPageFlagsValidWithGPUDataWritten();
+    if (shared_memory_) {
+      shared_memory_->EndFrame();
+      if (GetXenosSettings().clear_memory_page_state.Get()) {
+        shared_memory_->SetSystemPageFlagsValidWithGPUDataWritten();
+      }
     }
     frame_open_ = false;
     // The frame's last submission is the one that ended.
@@ -5229,6 +5302,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       primitive_processor_->ClearCache();
 
       shared_memory_->ClearCache();
+      if (guest_shader_cache_) {
+        guest_shader_cache_->Clear();
+      }
       // Submit snapshot: after the pages are cleared (B1); invalidate learned pages, then Reset.
       shared_memory_->ResetSubmitSnapshot();
     }
