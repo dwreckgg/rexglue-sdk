@@ -882,3 +882,92 @@ REX_TEST_CASE("host physical writes invalidate unwatched shared memory pages",
     REQUIRE(heap->Release(addr));
   }
 }
+
+REX_TEST_CASE("repeated GPU resolves on already-watched pages skip WatchPhysicalWrites and handle edge cases",
+              "[gpu][soft_watch]") {
+  struct CountingWriteWatch final : rex::IPhysicalWriteWatch {
+    explicit CountingWriteWatch(rex::IPhysicalWriteWatch& inner) : inner_(inner) {}
+    rex::ScopeGuard AddWriteListener(rex::IPhysicalWriteListener& listener) override {
+      return inner_.AddWriteListener(listener);
+    }
+    void WatchPhysicalWrites(PhysicalRange range) override {
+      ++hard_watch_calls;
+      inner_.WatchPhysicalWrites(range);
+    }
+    void WatchPhysicalWrites(std::span<const PhysicalRange> ranges) override {
+      ++hard_watch_calls;
+      inner_.WatchPhysicalWrites(ranges);
+    }
+    void WatchPhysicalWritesSoft(std::span<const PhysicalRange> ranges,
+                                 std::vector<PhysicalRange>& soft_ranges) override {
+      ++soft_watch_calls;
+      inner_.WatchPhysicalWritesSoft(ranges, soft_ranges);
+    }
+    bool ArePhysicalWritesWatched(PhysicalRange range) override {
+      return inner_.ArePhysicalWritesWatched(range);
+    }
+    rex::ScopeGuard LockWriteWatches() override { return inner_.LockWriteWatches(); }
+
+    rex::IPhysicalWriteWatch& inner_;
+    size_t hard_watch_calls = 0;
+    size_t soft_watch_calls = 0;
+  };
+
+  TitlePages title(5 * kPage, kPage);
+  CountingWriteWatch watch(title.context);
+  CopyingSharedMemory shared(title.context, watch);
+  const u32 address = title.Physical(0);
+
+  // 1. First resolve sets valid + gpu_written and calls WatchPhysicalWrites once.
+  shared.RangeWrittenByGPU(address, 4 * kPage);
+  CHECK(watch.hard_watch_calls == 1);
+  CHECK(title.context.ArePhysicalWritesWatched({address, 4 * kPage}));
+
+  // 2. Repeated per-frame resolves (e.g. Zack's Shop / Avatar Customize offscreen RTs) skip
+  //    WatchPhysicalWrites completely while keeping all pages hard-watched.
+  for (int f = 0; f < 5; ++f) {
+    shared.RangeWrittenByGPU(address, 4 * kPage);
+    shared.EndFrame();
+    CHECK(title.context.ArePhysicalWritesWatched({address, 4 * kPage}));
+  }
+  CHECK(watch.hard_watch_calls == 1);
+
+  // 3. A CPU write faults and invalidates page 0; the next resolve must re-watch and subsequent
+  //    resolves skip again.
+  *title.Host(0) = 0x42;
+  CHECK(shared.Draw(address) == 0x42);
+  const size_t before_rearm = watch.hard_watch_calls;
+  shared.RangeWrittenByGPU(address, 4 * kPage);
+  CHECK(watch.hard_watch_calls == before_rearm + 1);
+  CHECK(title.context.ArePhysicalWritesWatched({address, 4 * kPage}));
+  shared.RangeWrittenByGPU(address, 4 * kPage);
+  CHECK(watch.hard_watch_calls == before_rearm + 1);
+
+  // 4. If a page in the range has a soft watch, RangeWrittenByGPU must NOT skip; it must clear
+  //    the soft watch and promote the page to hard-watched.
+  title.Cycle(1);
+  shared.Draw(title.Physical(1));
+  REQUIRE(title.Access(1) == PageAccess::kReadWrite);
+  REQUIRE_FALSE(title.context.ArePhysicalWritesWatched({title.Physical(1), kPage}));
+  const size_t before_soft_promote = watch.hard_watch_calls;
+  shared.RangeWrittenByGPU(address, 4 * kPage);
+  CHECK(watch.hard_watch_calls == before_soft_promote + 1);
+  CHECK(title.Access(1) == PageAccess::kReadOnly);
+  CHECK(title.context.ArePhysicalWritesWatched({address, 4 * kPage}));
+
+  // 5. Pure read-only page (untouched page 4) at first resolve cannot be hard-watched; when later
+  //    protected RW, PhysicalHeap::Protect force-invalidates it so the next resolve re-arms a real hard watch.
+  const u32 ro_addr = title.Physical(4);
+  REQUIRE(title.Protect(4, kPage, rex::kernel::kMemoryProtectRead));
+  const size_t before_ro_first = watch.hard_watch_calls;
+  shared.RangeWrittenByGPU(ro_addr, kPage);
+  CHECK(watch.hard_watch_calls == before_ro_first + 1);
+  CHECK_FALSE(title.context.ArePhysicalWritesWatched({ro_addr, kPage}));
+
+  REQUIRE(title.Protect(4, kPage, kReadWrite));
+  shared.RangeWrittenByGPU(ro_addr, kPage);
+  CHECK(watch.hard_watch_calls == before_ro_first + 2);
+  CHECK(title.context.ArePhysicalWritesWatched({ro_addr, kPage}));
+  *title.Host(4) = 0x99;
+  CHECK(shared.Draw(ro_addr) == 0x99);
+}

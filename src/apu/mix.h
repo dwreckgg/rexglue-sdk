@@ -109,11 +109,13 @@ class StreamGuard {
    * @param peak_limit The limit, 0 for none.
    */
   void Apply(std::span<f32, rex::apu::kAudioFrameSamples> frame, f64 peak_limit);
+  u64 non_finite_frames() const { return non_finite_frames_; }
 
  private:
   f32 applied_ = 1.0f;
   u32 over_periods_ = 0;
   bool silenced_ = false;
+  u64 non_finite_frames_ = 0;
 };
 
 }  // namespace rex::apu

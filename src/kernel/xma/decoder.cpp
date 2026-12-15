@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 
@@ -184,6 +185,11 @@ int XMADecoder::GetContextID(u32 context_ptr) const {
 u32 XMADecoder::AllocateContext() {
   size_t index = context_bitmap_.AcquireEntry();
   if (index == static_cast<size_t>(-1)) {
+    static std::atomic<u64> exhausted_count{0};
+    const u64 n = exhausted_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 200 == 0) {
+      REXAPU_WARN("XMADecoder: all {} contexts exhausted (failures={})", kContextCount, n);
+    }
     return 0;
   }
 

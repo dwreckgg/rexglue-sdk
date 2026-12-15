@@ -472,7 +472,13 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       if (!have[i]) {
         continue;
       }
+      const u64 prev_non_finite = slot.guard.non_finite_frames();
       slot.guard.Apply(taken[i].samples, limit);
+      const u64 now_non_finite = slot.guard.non_finite_frames();
+      if (now_non_finite != prev_non_finite && (now_non_finite == 1 || now_non_finite % 1875 == 0)) {
+        REXAPU_WARN("audio client {} emitted non-finite samples; silenced {} frame(s)", i,
+                    now_non_finite);
+      }
       for (u32 k = 0; k < rex::apu::kAudioFrameSamples; ++k) {
         s.planar[k] += taken[i].samples[k];
       }

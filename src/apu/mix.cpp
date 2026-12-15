@@ -102,6 +102,7 @@ void StreamGuard::Apply(std::span<f32, rex::apu::kAudioFrameSamples> frame, f64 
     over_periods_ = kPeakPeriods;
     silenced_ = true;
     applied_ = 0.0f;
+    ++non_finite_frames_;
     return;
   }
   if (peak_limit > 0.0 && peak > static_cast<f32>(peak_limit)) {

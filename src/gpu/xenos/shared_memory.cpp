@@ -450,6 +450,7 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
   u32 valid_block_last = valid_page_last >> 6;
 
   const bool watch_ahead = watch_ahead_ && !written_by_gpu;
+  bool all_already_hard_watched = written_by_gpu && write_listener_registered_;
   watch_ranges_.clear();
   if (!watch_ahead) {
     watch_ranges_.push_back({valid_page_first << page_size_log2_,
@@ -467,8 +468,21 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
       if (i == valid_block_last && (valid_page_last & 63) != 63) {
         valid_bits &= (static_cast<u64>(1) << ((valid_page_last & 63) + 1)) - 1;
       }
-      system_page_flags_valid_[i] |= valid_bits;
+      const u64 old_valid = system_page_flags_valid_[i];
       const u64 old_gpu_written = system_page_flags_valid_and_gpu_written_[i];
+      if (all_already_hard_watched) {
+        const u64 soft_bits =
+            soft_pages_[0].empty() ? u64{0} : ((soft_pages_[0][i] | soft_pages_[1][i]) & valid_bits);
+        if (((old_valid & valid_bits) != valid_bits) ||
+            ((old_gpu_written & valid_bits) != valid_bits) || soft_bits != 0) {
+          all_already_hard_watched = false;
+        }
+      }
+      if (written_by_gpu && !soft_pages_[0].empty()) {
+        soft_pages_[0][i] &= ~valid_bits;
+        soft_pages_[1][i] &= ~valid_bits;
+      }
+      system_page_flags_valid_[i] = old_valid | valid_bits;
       const u64 new_gpu_written =
           written_by_gpu ? (old_gpu_written | valid_bits) : (old_gpu_written & ~valid_bits);
       if (new_gpu_written != old_gpu_written) {
@@ -502,7 +516,7 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
     }
   }
 
-  if (!write_listener_registered_) {
+  if (!write_listener_registered_ || all_already_hard_watched) {
     return;
   }
   const std::span<const PhysicalRange> ranges(watch_ranges_);
@@ -511,7 +525,9 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
   } else if (written_by_gpu || hard_watch_only_) {
     // The frame end refresh keeps pages written by the GPU and does not reach converted data.
     write_watch_.WatchPhysicalWrites(ranges);
-    ForgetSoftWatches();
+    if (!written_by_gpu) {
+      ForgetSoftWatches();
+    }
   } else {
     soft_ranges_.clear();
     write_watch_.WatchPhysicalWritesSoft(ranges, soft_ranges_);
