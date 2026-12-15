@@ -204,6 +204,25 @@ void VulkanSharedMemory::EndSubmission() {
   upload_buffer_pool_->FlushWrites();
 }
 
+void VulkanSharedMemory::EnsureOpenUploadSegmentOutsideRenderPass() {
+  if (!upload_hoisting_ || last_usage_ != Usage::kRead || last_written_range_.second != 0) {
+    return;
+  }
+  DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+  if (upload_segment_.is_open()) {
+    if (command_buffer.HasOpenSegmentCopies()) {
+      return;
+    }
+    CloseUploadSegment(UploadSegment::CloseReason::kSubmissionEnd);
+  }
+  VkPipelineStageFlags read_stage_mask = 0;
+  VkAccessFlags read_access_mask = 0;
+  GetUsageMasks(Usage::kRead, read_stage_mask, read_access_mask);
+  command_buffer.BeginSegmentCopies(buffer_, true, read_stage_mask, read_access_mask, 0,
+                                    VK_WHOLE_SIZE, read_stage_mask, read_access_mask);
+  upload_segment_.Open();
+}
+
 void VulkanSharedMemory::PrepareUploadSegment(
     const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();

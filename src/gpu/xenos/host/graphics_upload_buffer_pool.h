@@ -41,6 +41,8 @@ class REX_GPU_XENOS_API GraphicsUploadBufferPool : public rex::NonCopyable {
   /** Flushes pending writes of the current page. */
   void FlushWrites();
 
+  size_t GetPageSize() const { return page_size_; }
+
  protected:
   struct REX_GPU_XENOS_API Page {
     virtual ~Page();

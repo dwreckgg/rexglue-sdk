@@ -387,6 +387,58 @@ class VulkanCommandProcessor : public CommandProcessor {
     VkDescriptorSet set;
   };
 
+  struct ConstantsDescriptorSetKey {
+    std::array<VkBuffer, SPIRVShaderTranslator::kConstantBufferCount> buffers{};
+
+    bool operator==(const ConstantsDescriptorSetKey&) const = default;
+
+    struct Hasher {
+      size_t operator()(const ConstantsDescriptorSetKey& key) const noexcept {
+        u64 h = 0;
+        for (VkBuffer buffer : key.buffers) {
+          h ^= std::hash<u64>{}(reinterpret_cast<uintptr_t>(buffer)) +
+               UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+        }
+        return static_cast<size_t>(h);
+      }
+    };
+  };
+
+  struct TextureDescriptorSetCacheKey {
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    std::vector<VkDescriptorImageInfo> image_infos;
+
+    bool operator==(const TextureDescriptorSetCacheKey& other) const {
+      if (layout != other.layout || image_infos.size() != other.image_infos.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < image_infos.size(); ++i) {
+        const VkDescriptorImageInfo& a = image_infos[i];
+        const VkDescriptorImageInfo& b = other.image_infos[i];
+        if (a.sampler != b.sampler || a.imageView != b.imageView ||
+            a.imageLayout != b.imageLayout) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    struct Hasher {
+      size_t operator()(const TextureDescriptorSetCacheKey& key) const noexcept {
+        u64 h = std::hash<u64>{}(reinterpret_cast<uintptr_t>(key.layout));
+        for (const VkDescriptorImageInfo& info : key.image_infos) {
+          h ^= std::hash<u64>{}(reinterpret_cast<uintptr_t>(info.sampler)) +
+               UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+          h ^= std::hash<u64>{}(reinterpret_cast<uintptr_t>(info.imageView)) +
+               UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+          h ^= static_cast<u64>(info.imageLayout) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) +
+               (h >> 2);
+        }
+        return static_cast<size_t>(h);
+      }
+    };
+  };
+
   enum SwapApplyGammaDescriptorSet : u8 {
     kSwapApplyGammaDescriptorSetRamp,
     kSwapApplyGammaDescriptorSetSource,
@@ -603,6 +655,7 @@ class VulkanCommandProcessor : public CommandProcessor {
       pipeline_layouts_;
 
   static constexpr u32 kLinkedTypeDescriptorPoolSetCount = 32768;
+  static constexpr u32 kConstantsDescriptorPoolSetCount = 1024;
   static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBuffer;
   static const VkDescriptorPoolSize kDescriptorPoolSizeStorageBuffer;
   static const VkDescriptorPoolSize kDescriptorPoolSizeTextures[2];
@@ -612,15 +665,20 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::array<std::vector<VkDescriptorSet>,
              static_cast<size_t>(SingleTransientDescriptorLayout::kCount)>
       single_transient_descriptors_free_;
-  /** Pairs of usage frame and set. */
-  std::deque<std::pair<u64, VkDescriptorSet>> constants_transient_descriptors_used_;
-  std::vector<VkDescriptorSet> constants_transient_descriptors_free_;
+  /** Cached dynamic-UBO sets keyed by pool VkBuffer tuple; valid until ClearTransientDescriptorPools. */
+  std::unordered_map<ConstantsDescriptorSetKey, VkDescriptorSet, ConstantsDescriptorSetKey::Hasher>
+      constants_descriptor_sets_cache_;
 
   gpu::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_textures_;
   std::deque<UsedTextureTransientDescriptorSet> texture_transient_descriptor_sets_used_;
   std::unordered_map<TextureDescriptorSetLayoutKey, std::vector<VkDescriptorSet>,
                      TextureDescriptorSetLayoutKey::Hasher>
       texture_transient_descriptor_sets_free_;
+  /** Per-submission texture descriptor set cache; cleared on every BeginSubmission and cache clear. */
+  std::unordered_map<TextureDescriptorSetCacheKey, VkDescriptorSet,
+                     TextureDescriptorSetCacheKey::Hasher>
+      submission_texture_descriptor_sets_cache_;
+  TextureDescriptorSetCacheKey texture_descriptor_cache_lookup_key_;
 
   std::unique_ptr<VulkanSharedMemory> shared_memory_;
 
@@ -797,6 +855,12 @@ class VulkanCommandProcessor : public CommandProcessor {
   const PipelineLayout* current_guest_graphics_pipeline_layout_;
   VkDescriptorBufferInfo
       current_constant_buffer_infos_[SPIRVShaderTranslator::kConstantBufferCount];
+  u32 current_constant_buffer_dynamic_offsets_[SPIRVShaderTranslator::kConstantBufferCount]{};
+  ConstantsDescriptorSetKey current_constants_descriptor_set_key_;
+  VkDescriptorSetLayout current_texture_descriptor_set_layout_vertex_ = VK_NULL_HANDLE;
+  std::vector<VkDescriptorImageInfo> current_texture_descriptor_image_info_vertex_;
+  VkDescriptorSetLayout current_texture_descriptor_set_layout_pixel_ = VK_NULL_HANDLE;
+  std::vector<VkDescriptorImageInfo> current_texture_descriptor_image_info_pixel_;
   /** Mask of constant buffers with up to date data that current_constant_buffer_infos_ cover. */
   u32 current_constant_buffers_up_to_date_;
   VkDescriptorSet current_graphics_descriptor_sets_[SPIRVShaderTranslator::kDescriptorSetCount];

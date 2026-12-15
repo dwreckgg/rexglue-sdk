@@ -37,6 +37,11 @@ class VulkanSharedMemory : public SharedMemory {
   void CompletedSubmissionUpdated();
   void EndSubmission();
   void EndFrame();
+  /**
+   * Opens an empty upload segment when the buffer is already in kRead state and outside a render
+   * pass, so later disjoint uploads during a render pass hoist ahead of it without splitting it.
+   */
+  void EnsureOpenUploadSegmentOutsideRenderPass();
 
   /**
    * Notes a range that a command recorded next will read, so a later upload touching it starts a
