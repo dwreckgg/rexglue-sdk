@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include "gpu/xenos/env_switch.h"
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include "gpu/xenos/vulkan/shared_memory.h"
@@ -39,6 +40,17 @@ VulkanSharedMemory::~VulkanSharedMemory() {
 
 bool VulkanSharedMemory::Initialize() {
   InitializeCommon();
+
+  upload_segment_.Initialize(kBufferSize >> GetPageSizeLog2());
+  upload_hoisting_ = !EnvEquals("DOA4_GX_HOIST", "0");
+  upload_hoisting_stats_ = EnvEquals("DOA4_GX_HOIST_STATS", "1");
+  REXGPU_INFO("gx hoist: {}", upload_hoisting_ ? "on" : "off");
+  const bool watch_ahead = !EnvEquals("DOA4_GX_WATCH_AHEAD", "0");
+  SetWatchAhead(watch_ahead);
+  REXGPU_INFO("gx watch ahead: {}", watch_ahead ? "on" : "off");
+  const bool soft_watch = !EnvEquals("DOA4_SOFT_WATCH", "0");
+  SetSoftWatch(soft_watch);
+  REXGPU_INFO("gx soft watch: {}", soft_watch ? "on" : "off");
 
   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
@@ -161,6 +173,11 @@ bool VulkanSharedMemory::Initialize() {
 }
 
 void VulkanSharedMemory::Shutdown(bool from_destructor) {
+  if (upload_hoisting_stats_) {
+    LogUploadHoisting(UploadHoistingCounts{}, " (at shutdown)");
+    upload_hoisting_stats_ = false;
+  }
+
   upload_buffer_pool_.reset();
 
   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -183,10 +200,126 @@ void VulkanSharedMemory::CompletedSubmissionUpdated() {
 }
 
 void VulkanSharedMemory::EndSubmission() {
+  CloseUploadSegment(UploadSegment::CloseReason::kSubmissionEnd);
   upload_buffer_pool_->FlushWrites();
 }
 
+void VulkanSharedMemory::EnsureOpenUploadSegmentOutsideRenderPass() {
+  if (!upload_hoisting_ || last_usage_ != Usage::kRead || last_written_range_.second != 0) {
+    return;
+  }
+  DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+  if (upload_segment_.is_open()) {
+    if (command_buffer.HasOpenSegmentCopies()) {
+      return;
+    }
+    CloseUploadSegment(UploadSegment::CloseReason::kSubmissionEnd);
+  }
+  VkPipelineStageFlags read_stage_mask = 0;
+  VkAccessFlags read_access_mask = 0;
+  GetUsageMasks(Usage::kRead, read_stage_mask, read_access_mask);
+  command_buffer.BeginSegmentCopies(buffer_, true, read_stage_mask, read_access_mask, 0,
+                                    VK_WHOLE_SIZE, read_stage_mask, read_access_mask);
+  upload_segment_.Open();
+}
+
+void VulkanSharedMemory::PrepareUploadSegment(
+    const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
+  DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+  if (upload_segment_.is_open() && !command_buffer.HasOpenSegmentCopies()) {
+    // The command buffer was reset without EndSubmission.
+    CloseUploadSegment(UploadSegment::CloseReason::kSubmissionEnd);
+  }
+  for (const auto& [page_first, page_count] : upload_page_ranges) {
+    UploadSegment::CloseReason reason;
+    if (upload_segment_.is_open() && upload_segment_.Conflicts(page_first, page_count, reason)) {
+      CloseUploadSegment(reason);
+      break;
+    }
+  }
+  if (!upload_segment_.is_open()) {
+    // Flushes any pending barriers and guarantees we are outside any render pass.
+    command_processor_.SubmitBarriers(true);
+    const bool need_pre_barrier =
+        last_usage_ != Usage::kTransferDestination || last_written_range_.second != 0;
+    VkPipelineStageFlags pre_src_stage_mask = 0;
+    VkAccessFlags pre_src_access_mask = 0;
+    VkDeviceSize pre_offset = 0;
+    VkDeviceSize pre_size = VK_WHOLE_SIZE;
+    if (need_pre_barrier) {
+      GetUsageMasks(last_usage_, pre_src_stage_mask, pre_src_access_mask);
+      if (last_usage_ == Usage::kTransferDestination) {
+        pre_offset = static_cast<VkDeviceSize>(last_written_range_.first);
+        pre_size = static_cast<VkDeviceSize>(last_written_range_.second);
+      }
+    }
+    VkPipelineStageFlags post_dst_stage_mask = 0;
+    VkAccessFlags post_dst_access_mask = 0;
+    GetUsageMasks(Usage::kRead, post_dst_stage_mask, post_dst_access_mask);
+    command_buffer.BeginSegmentCopies(buffer_, need_pre_barrier, pre_src_stage_mask,
+                                      pre_src_access_mask, pre_offset, pre_size,
+                                      post_dst_stage_mask, post_dst_access_mask);
+    last_usage_ = Usage::kRead;
+    last_written_range_ = {0, 0};
+    upload_segment_.Open();
+  }
+  for (const auto& [page_first, page_count] : upload_page_ranges) {
+    upload_segment_.NoteCopy(page_first, page_count);
+  }
+}
+
+void VulkanSharedMemory::CloseUploadSegment(UploadSegment::CloseReason reason) {
+  if (!upload_segment_.is_open()) {
+    return;
+  }
+  upload_segment_.Close(reason);
+  command_processor_.GetDeferredCommandBuffer().EndSegmentCopies();
+}
+
+void VulkanSharedMemory::EndFrame() {
+  EndWatchAheadFrame();
+  EndSoftWatchFrame();
+  ++upload_hoisting_counts_.frames;
+  if (upload_hoisting_stats_ &&
+      upload_hoisting_counts_.frames - upload_hoisting_counts_logged_.frames >= 600) {
+    LogUploadHoisting(upload_hoisting_counts_logged_, "");
+  }
+}
+
+void VulkanSharedMemory::LogUploadHoisting(const UploadHoistingCounts& since, const char* suffix) {
+  UploadHoistingCounts now = upload_hoisting_counts_;
+  now.segments = upload_segment_.serial();
+  for (size_t i = 0; i < std::size(now.closes); ++i) {
+    now.closes[i] = upload_segment_.close_count(static_cast<UploadSegment::CloseReason>(i));
+  }
+  const u64 frames = now.frames - since.frames;
+  const f64 per_frame = frames ? 1.0 / static_cast<f64>(frames) : 0.0;
+  const u64 segments = now.segments - since.segments;
+  const u64 copies = now.copies - since.copies;
+  auto closes = [&](UploadSegment::CloseReason reason) {
+    const size_t i = static_cast<size_t>(reason);
+    return static_cast<f64>(now.closes[i] - since.closes[i]) * per_frame;
+  };
+  REXGPU_INFO(
+      "gx hoist: frames={} uploads={:.1f} copies={:.1f} segments={:.1f} per frame, "
+      "copies_per_segment={:.2f} | closes per frame: read_page={:.1f} copied_page={:.1f} "
+      "gpu_access={:.1f} untracked_read={:.1f} submission_end={:.1f}{}",
+      frames, static_cast<f64>(now.uploads - since.uploads) * per_frame,
+      static_cast<f64>(copies) * per_frame, static_cast<f64>(segments) * per_frame,
+      segments ? static_cast<f64>(copies) / static_cast<f64>(segments) : 0.0,
+      closes(UploadSegment::CloseReason::kReadPage), closes(UploadSegment::CloseReason::kCopiedPage),
+      closes(UploadSegment::CloseReason::kGpuAccess),
+      closes(UploadSegment::CloseReason::kUntrackedRead),
+      closes(UploadSegment::CloseReason::kSubmissionEnd), suffix);
+  upload_hoisting_counts_logged_ = now;
+}
+
 void VulkanSharedMemory::Use(Usage usage, std::pair<u32, u32> written_range) {
+  if (usage != Usage::kRead) {
+    // The GPU writes the buffer next, or transitions to transfer destination: later uploads stay
+    // behind that.
+    CloseUploadSegment(UploadSegment::CloseReason::kGpuAccess);
+  }
   written_range.first = std::min(written_range.first, kBufferSize);
   written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
   REX_ASSERT(usage != Usage::kRead || !written_range.second);
@@ -256,13 +389,18 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
   if (upload_page_ranges.empty()) {
     return true;
   }
-  // The ranges are sorted, so front and back bound the barrier.
-  Use(Usage::kTransferDestination,
-      std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
-                     (upload_page_ranges.back().first + upload_page_ranges.back().second -
-                      upload_page_ranges.front().first)
-                         << GetPageSizeLog2()));
-  command_processor_.SubmitBarriers(true);
+  ++upload_hoisting_counts_.uploads;
+  if (upload_hoisting_) {
+    PrepareUploadSegment(upload_page_ranges);
+  } else {
+    // The ranges are sorted, so front and back bound the barrier.
+    Use(Usage::kTransferDestination,
+        std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
+                       (upload_page_ranges.back().first + upload_page_ranges.back().second -
+                        upload_page_ranges.front().first)
+                           << GetPageSizeLog2()));
+    command_processor_.SubmitBarriers(true);
+  }
   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
   u64 submission_current = command_processor_.GetCurrentSubmission();
   bool successful = true;
@@ -298,18 +436,27 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
       SpliceSubmitSnapshot(upload_range_start << GetPageSizeLog2(),
                            static_cast<u32>(upload_buffer_size), upload_buffer_mapping,
                            upload_source);
-      if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
-        REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
-        command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
-                                       static_cast<u32>(upload_regions_.size()),
-                                       upload_regions_.data());
-        upload_regions_.clear();
+      ++upload_hoisting_counts_.copies;
+      if (upload_hoisting_) {
+        command_buffer.AddSegmentCopy(upload_buffer, upload_buffer_offset,
+                                      static_cast<VkDeviceSize>(upload_range_start)
+                                          << GetPageSizeLog2(),
+                                      upload_buffer_size);
+      } else {
+        if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
+          REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
+          command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+                                         static_cast<u32>(upload_regions_.size()),
+                                         upload_regions_.data());
+          upload_regions_.clear();
+        }
+        upload_buffer_previous = upload_buffer;
+        VkBufferCopy& upload_region = upload_regions_.emplace_back();
+        upload_region.srcOffset = upload_buffer_offset;
+        upload_region.dstOffset = static_cast<VkDeviceSize>(upload_range_start)
+                                  << GetPageSizeLog2();
+        upload_region.size = upload_buffer_size;
       }
-      upload_buffer_previous = upload_buffer;
-      VkBufferCopy& upload_region = upload_regions_.emplace_back();
-      upload_region.srcOffset = upload_buffer_offset;
-      upload_region.dstOffset = static_cast<VkDeviceSize>(upload_range_start) << GetPageSizeLog2();
-      upload_region.size = upload_buffer_size;
       u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
       upload_range_start += upload_buffer_pages;
       upload_range_length -= upload_buffer_pages;
@@ -318,7 +465,7 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
       break;
     }
   }
-  if (!upload_regions_.empty()) {
+  if (!upload_hoisting_ && !upload_regions_.empty()) {
     REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
     command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
                                    static_cast<u32>(upload_regions_.size()),

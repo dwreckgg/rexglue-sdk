@@ -118,9 +118,9 @@ REX_TEST_CASE("No vsync presents with sync interval 0 and tears when the swap ch
   CHECK_FALSE(plain.allow_tearing);
 }
 
-REX_TEST_CASE("Vsync picks mailbox, then immediate, then FIFO", "[gpu][present]") {
-  CHECK(ChooseVulkanPresentMode(true, {true, true, true}) == VulkanPresentMode::kMailbox);
-  CHECK(ChooseVulkanPresentMode(true, {true, false, true}) == VulkanPresentMode::kImmediate);
+REX_TEST_CASE("Vsync always picks FIFO", "[gpu][present]") {
+  CHECK(ChooseVulkanPresentMode(true, {true, true, true}) == VulkanPresentMode::kFifo);
+  CHECK(ChooseVulkanPresentMode(true, {true, false, true}) == VulkanPresentMode::kFifo);
   CHECK(ChooseVulkanPresentMode(true, {false, false, true}) == VulkanPresentMode::kFifo);
   CHECK(ChooseVulkanPresentMode(true, {false, false, false}) == VulkanPresentMode::kFifo);
 }

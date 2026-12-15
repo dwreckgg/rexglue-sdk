@@ -184,6 +184,45 @@ class DeferredCommandBuffer {
                 sizeof(VkBufferCopy) * region_count);
   }
 
+  /**
+   * Places a batch of copies to dst_buffer here, with one barrier to transfer-write before them
+   * (when need_pre_barrier is true) and one to post_dst_stage_mask/post_dst_access_mask behind
+   * them. AddSegmentCopy adds copies to the latest batch, also after later commands were written,
+   * until EndSegmentCopies or Reset. Must be called outside a render pass.
+   */
+  void BeginSegmentCopies(VkBuffer dst_buffer, bool need_pre_barrier,
+                          VkPipelineStageFlags pre_src_stage_mask,
+                          VkAccessFlags pre_src_access_mask, VkDeviceSize pre_offset,
+                          VkDeviceSize pre_size, VkPipelineStageFlags post_dst_stage_mask,
+                          VkAccessFlags post_dst_access_mask) {
+    auto& args = *reinterpret_cast<ArgsSegmentCopies*>(
+        WriteCommand(Command::kSegmentCopies, sizeof(ArgsSegmentCopies)));
+    args.dst_buffer = dst_buffer;
+    args.pre_src_stage_mask = pre_src_stage_mask;
+    args.pre_src_access_mask = pre_src_access_mask;
+    args.pre_offset = pre_offset;
+    args.pre_size = pre_size;
+    args.post_dst_stage_mask = post_dst_stage_mask;
+    args.post_dst_access_mask = post_dst_access_mask;
+    args.need_pre_barrier = need_pre_barrier;
+    args.first_copy = segment_copies_.size();
+    args.copy_count = 0;
+    segment_copies_arguments_ =
+        static_cast<size_t>(reinterpret_cast<uintmax_t*>(&args) - command_stream_.Data());
+  }
+
+  void AddSegmentCopy(VkBuffer src_buffer, VkDeviceSize src_offset, VkDeviceSize dst_offset,
+                      VkDeviceSize size) {
+    REX_ASSERT(HasOpenSegmentCopies());
+    segment_copies_.push_back({src_buffer, src_offset, dst_offset, size});
+    ++reinterpret_cast<ArgsSegmentCopies*>(command_stream_.Data() + segment_copies_arguments_)
+          ->copy_count;
+  }
+
+  void EndSegmentCopies() { segment_copies_arguments_ = SIZE_MAX; }
+
+  bool HasOpenSegmentCopies() const { return segment_copies_arguments_ != SIZE_MAX; }
+
   void CmdVkBeginQuery(VkQueryPool query_pool, u32 query, VkQueryControlFlags flags) {
     auto& args = *reinterpret_cast<ArgsVkBeginQuery*>(
         WriteCommand(Command::kVkBeginQuery, sizeof(ArgsVkBeginQuery)));
@@ -383,6 +422,7 @@ class DeferredCommandBuffer {
     kVkSetStencilReference,
     kVkSetStencilWriteMask,
     kVkSetViewport,
+    kSegmentCopies,
   };
 
   using Stream = gpu::DeferredStream<Command>;
@@ -469,6 +509,27 @@ class DeferredCommandBuffer {
     u32 region_count;
     // Followed by aligned VkBufferCopy[].
     static_assert(alignof(VkBufferCopy) <= alignof(uintmax_t));
+  };
+
+  struct ArgsSegmentCopies {
+    VkBuffer dst_buffer;
+    VkPipelineStageFlags pre_src_stage_mask;
+    VkAccessFlags pre_src_access_mask;
+    VkDeviceSize pre_offset;
+    VkDeviceSize pre_size;
+    VkPipelineStageFlags post_dst_stage_mask;
+    VkAccessFlags post_dst_access_mask;
+    bool need_pre_barrier;
+    /** The batch in segment_copies_. */
+    size_t first_copy;
+    size_t copy_count;
+  };
+
+  struct SegmentCopy {
+    VkBuffer src_buffer;
+    VkDeviceSize src_offset;
+    VkDeviceSize dst_offset;
+    VkDeviceSize size;
   };
 
   struct ArgsVkCopyBufferToImage {
@@ -578,6 +639,13 @@ class DeferredCommandBuffer {
 
   /** uintmax_t elements give uint64_t and pointer alignment to all structures. */
   Stream command_stream_;
+
+  /** Copies of every hoisted segment batch in the stream, batch after batch. */
+  std::vector<SegmentCopy> segment_copies_;
+  /** Reusable scratch for coalescing VkBufferCopy regions per source buffer during Execute. */
+  std::vector<VkBufferCopy> segment_copy_regions_;
+  /** Element offset of the open batch's arguments, SIZE_MAX when none is open. */
+  size_t segment_copies_arguments_ = SIZE_MAX;
 };
 
 }  // namespace rex::gpu::vulkan

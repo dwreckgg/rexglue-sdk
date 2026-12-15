@@ -1400,6 +1400,12 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     UseScaledResolveBufferForRead();
   } else {
     vulkan_shared_memory.Use(VulkanSharedMemory::Usage::kRead);
+    if (level_first == 0) {
+      vulkan_shared_memory.NoteRead(texture_key.base_page << 12, vulkan_texture.GetGuestBaseSize());
+    }
+    if (level_last != 0) {
+      vulkan_shared_memory.NoteRead(texture_key.mip_page << 12, vulkan_texture.GetGuestMipsSize());
+    }
   }
 
   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();

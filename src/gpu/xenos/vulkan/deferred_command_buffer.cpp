@@ -29,6 +29,8 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
 
 void DeferredCommandBuffer::Reset() {
   command_stream_.Clear();
+  segment_copies_.clear();
+  segment_copies_arguments_ = SIZE_MAX;
 }
 
 void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
@@ -311,6 +313,63 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                              reinterpret_cast<const VkViewport*>(
                                  reinterpret_cast<const u8*>(stream) +
                                  rex::RoundUpPow2(sizeof(ArgsVkSetViewport), alignof(VkViewport))));
+      } break;
+
+      case Command::kSegmentCopies: {
+        auto& args = *reinterpret_cast<const ArgsSegmentCopies*>(stream);
+        if (!args.copy_count) {
+          break;
+        }
+        if (args.need_pre_barrier) {
+          VkBufferMemoryBarrier pre_barrier = {};
+          pre_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+          pre_barrier.srcAccessMask = args.pre_src_access_mask;
+          pre_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          pre_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          pre_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          pre_barrier.buffer = args.dst_buffer;
+          pre_barrier.offset = args.pre_offset;
+          pre_barrier.size = args.pre_size;
+          dfn.vkCmdPipelineBarrier(
+              command_buffer,
+              args.pre_src_stage_mask ? args.pre_src_stage_mask : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &pre_barrier, 0, nullptr);
+        }
+        segment_copy_regions_.clear();
+        VkBuffer src_buffer_prev = VK_NULL_HANDLE;
+        for (size_t i = 0; i < args.copy_count; ++i) {
+          const SegmentCopy& copy = segment_copies_[args.first_copy + i];
+          if (src_buffer_prev != copy.src_buffer && !segment_copy_regions_.empty()) {
+            dfn.vkCmdCopyBuffer(command_buffer, src_buffer_prev, args.dst_buffer,
+                                static_cast<u32>(segment_copy_regions_.size()),
+                                segment_copy_regions_.data());
+            segment_copy_regions_.clear();
+          }
+          src_buffer_prev = copy.src_buffer;
+          VkBufferCopy& region = segment_copy_regions_.emplace_back();
+          region.srcOffset = copy.src_offset;
+          region.dstOffset = copy.dst_offset;
+          region.size = copy.size;
+        }
+        if (!segment_copy_regions_.empty()) {
+          dfn.vkCmdCopyBuffer(command_buffer, src_buffer_prev, args.dst_buffer,
+                              static_cast<u32>(segment_copy_regions_.size()),
+                              segment_copy_regions_.data());
+          segment_copy_regions_.clear();
+        }
+        VkBufferMemoryBarrier post_barrier = {};
+        post_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        post_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post_barrier.dstAccessMask = args.post_dst_access_mask;
+        post_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_barrier.buffer = args.dst_buffer;
+        post_barrier.offset = 0;
+        post_barrier.size = VK_WHOLE_SIZE;
+        dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 args.post_dst_stage_mask ? args.post_dst_stage_mask
+                                                          : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, nullptr, 1, &post_barrier, 0, nullptr);
       } break;
 
       default:
