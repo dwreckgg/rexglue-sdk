@@ -65,18 +65,35 @@ uint64_t GranularityMask() {
 }
 
 // The key of the page a host offset (from virtual_membase, below kHostSpan) reaches.
-uint32_t KeyOfHostOffset(uint64_t offset) {
-  for (size_t i = mt::kViewCount; i-- > 0;) {
-    const mt::ViewRow& row = mt::kViews[i];
-    if (offset >= row.virtual_address_start && offset <= row.virtual_address_end) {
-      const uint64_t file = (row.target_address & GranularityMask()) + (offset - row.virtual_address_start);
-      if (file >= mt::kPhysicalFileBase) {
-        return kPhysicalKeyFirst + uint32_t(((file - mt::kPhysicalFileBase) % mt::kPhysicalSize) >> 12);
-      }
-      return uint32_t(file >> 12);  // the rows below the physical ones show the file at their own key's address
-    }
+// O(1) direct arithmetic matching map_table::kViews + allocation granularity rounding.
+inline uint32_t KeyOfHostOffsetWithMask(uint64_t offset, uint64_t gmask) {
+  if (__builtin_expect(offset < 0x7F000000ull, 1)) {
+    return uint32_t(offset >> 12);
   }
-  return 0;  // not reached: the rows cover [0, kHostSpan)
+  if (offset >= 0x100000000ull) {
+    return kPhysicalKeyFirst + uint32_t(((offset - 0x100000000ull) & (mt::kPhysicalSize - 1)) >> 12);
+  }
+  if (offset < 0x80000000ull) {
+    return kPhysicalKeyFirst + uint32_t((offset - 0x7F000000ull) >> 12);
+  }
+  if (offset < 0x90000000ull) {
+    return uint32_t(offset >> 12);
+  }
+  if (offset < 0xA0000000ull) {
+    return uint32_t((offset - 0x10000000ull) >> 12);
+  }
+  if (offset < 0xC0000000ull) {
+    return uint32_t(offset >> 12);
+  }
+  if (offset < 0xE0000000ull) {
+    return uint32_t((offset - 0x20000000ull) >> 12);
+  }
+  const uint64_t file = (0x100001000ull & gmask) + (offset - 0xE0000000ull);
+  return kPhysicalKeyFirst + uint32_t(((file - mt::kPhysicalFileBase) & (mt::kPhysicalSize - 1)) >> 12);
+}
+
+uint32_t KeyOfHostOffset(uint64_t offset) {
+  return KeyOfHostOffsetWithMask(offset, GranularityMask());
 }
 
 // The host range as offsets from virtual_membase: false when the switch is off, the range is empty, or it starts
@@ -126,8 +143,9 @@ void BeforeHostWriteSlow(const void* host_pointer, size_t length) {
     return;
   }
   uint8_t* const map = Map();
+  const uint64_t gmask = GranularityMask();
   for (uint64_t page = first >> 12; page <= last >> 12; page++) {
-    const uint32_t key = KeyOfHostOffset(page << 12);
+    const uint32_t key = KeyOfHostOffsetWithMask(page << 12, gmask);
     if (std::atomic_ref<uint8_t>(map[key]).load(std::memory_order_acquire) == 0) {
       continue;  // not armed: nothing to copy (A8)
     }

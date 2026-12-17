@@ -683,6 +683,13 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
 }
 
 void CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u32 num_registers) {
+  if (!num_registers) {
+    return;
+  }
+  if (ArePlainRegisters(start_index, num_registers)) {
+    CopyRegistersFromGuest(&register_file_->values[start_index], base, num_registers);
+    return;
+  }
   for (u32 i = 0; i < num_registers; ++i) {
     u32 data = memory::load<be_u32>(base + i);
     WriteRegister(start_index + i, data);

@@ -770,6 +770,7 @@ void Stop() {
   g_started = false;
   g_has_open = false;
   g_kept = 0;
+  std::atomic_ref<uint8_t>(g_armed_any).store(0, std::memory_order_release);
 }
 
 void Boundary(uint32_t frame) {
@@ -833,6 +834,7 @@ void Boundary(uint32_t frame) {
   g_open = frame;
   g_kept = keep_old + 1;
   g_has_open = true;
+  std::atomic_ref<uint8_t>(g_armed_any).store(1, std::memory_order_release);
 }
 
 bool CanLoad(uint32_t frame) {

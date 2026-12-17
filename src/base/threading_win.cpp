@@ -168,15 +168,9 @@ void SleepFor(std::chrono::microseconds duration) {
     MaybeYield();
     return;
   }
-  constexpr std::chrono::microseconds kSpinTail{250};
-  const auto target = std::chrono::steady_clock::now() + duration;
-  if (duration > kSpinTail &&
-      WaitOnSleepTimer(duration - kSpinTail, false) != TimerWait::kElapsed) {
+  if (WaitOnSleepTimer(duration, false) != TimerWait::kElapsed) {
     ::Sleep(static_cast<DWORD>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(duration - kSpinTail).count()));
-  }
-  while (std::chrono::steady_clock::now() < target) {
-    YieldProcessor();
+        std::chrono::ceil<std::chrono::milliseconds>(duration).count()));
   }
 }
 
@@ -197,25 +191,18 @@ SleepResult AlertableSleep(std::chrono::microseconds duration) {
   if (duration <= std::chrono::microseconds::zero()) {
     return SleepEx(0, TRUE) == WAIT_IO_COMPLETION ? SleepResult::kAlerted : SleepResult::kSuccess;
   }
-  constexpr std::chrono::microseconds kSpinTail{250};
-  const auto target = std::chrono::steady_clock::now() + duration;
-  if (duration > kSpinTail) {
-    switch (WaitOnSleepTimer(duration - kSpinTail, true)) {
-      case TimerWait::kAlerted:
+  switch (WaitOnSleepTimer(duration, true)) {
+    case TimerWait::kAlerted:
+      return SleepResult::kAlerted;
+    case TimerWait::kFailed:
+      if (SleepEx(
+              static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(duration).count()),
+              TRUE) == WAIT_IO_COMPLETION) {
         return SleepResult::kAlerted;
-      case TimerWait::kFailed:
-        if (SleepEx(
-                static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(duration).count()),
-                TRUE) == WAIT_IO_COMPLETION) {
-          return SleepResult::kAlerted;
-        }
-        return SleepResult::kSuccess;
-      case TimerWait::kElapsed:
-        break;
-    }
-  }
-  while (std::chrono::steady_clock::now() < target) {
-    YieldProcessor();
+      }
+      return SleepResult::kSuccess;
+    case TimerWait::kElapsed:
+      return SleepResult::kSuccess;
   }
   return SleepResult::kSuccess;
 }

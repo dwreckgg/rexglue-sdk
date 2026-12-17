@@ -21,6 +21,8 @@
 namespace rex::savestate {
 
 REX_SAVESTATE_API constinit uint8_t g_on = 0;  // constinit: no dynamic initialiser, readable before any static constructor ran
+REX_SAVESTATE_API constinit uint8_t g_armed_any = 0;
+REX_SAVESTATE_API constinit uintptr_t g_virt_base = 0;
 
 namespace {
 
@@ -106,6 +108,8 @@ bool Enable(const Setup& setup) {
     return false;
   }
   g_map = want;  // fresh pages read 0: nothing is armed
+  g_virt_base = reinterpret_cast<uintptr_t>(setup.virtual_membase);
+  g_armed_any = 0;
   g_on = 1;
   return true;
 }
@@ -122,23 +126,34 @@ uint8_t* Map() {
 // physical memory (A0, C0 and E0 show all 512 MiB, 0x7F only 16 MiB), 0x8... for the xex rows. Derived from the
 // view table, not written per range.
 uint32_t PageKey(uint32_t guest_address) {
-  const Place place = PlaceOf(guest_address);
-  uint32_t best = guest_address;
-  uint64_t best_length = 0;
-  for (const mt::ViewRow& row : mt::kViews) {
-    uint32_t address;
-    if (AddressIn(row, place, &address) && RowLength(row) > best_length) {
-      best = address;
-      best_length = RowLength(row);
-    }
+  if (guest_address < 0x7F000000u) {
+    return guest_address >> kPageShift;
   }
-  return best >> kPageShift;
+  if (guest_address < 0x80000000u) {
+    return 0xA0000u + ((guest_address - 0x7F000000u) >> kPageShift);
+  }
+  if (guest_address < 0x90000000u) {
+    return guest_address >> kPageShift;
+  }
+  if (guest_address < 0xA0000000u) {
+    return (guest_address - 0x10000000u) >> kPageShift;
+  }
+  if (guest_address < 0xC0000000u) {
+    return guest_address >> kPageShift;
+  }
+  if (guest_address < 0xE0000000u) {
+    return (guest_address - 0x20000000u) >> kPageShift;
+  }
+  return 0xA0000u + (((guest_address - 0xE0000000u + 0x1000u) & 0x1FFFFFFFu) >> kPageShift);
 }
 
 void SetPageArmed(uint32_t page_key, bool armed) {
   uint8_t* const map = g_map;
   if (!map) {
     return;  // switch off: there is no map
+  }
+  if (armed) {
+    std::atomic_ref<uint8_t>(g_armed_any).store(1, std::memory_order_release);
   }
   const uint8_t value = armed ? 1 : 0;
   const uint32_t page_address = page_key << kPageShift;

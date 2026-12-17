@@ -350,6 +350,12 @@ Waiter& CurrentWaiter(bool alertable);
 thread_local bool g_alertable_state = false;
 bool DispatchCurrentThreadUserCallback();
 SleepResult AlertableSleep(std::chrono::microseconds duration) {
+  if (duration <= std::chrono::microseconds::zero()) {
+    g_alertable_state = true;
+    const bool alerted = DispatchCurrentThreadUserCallback();
+    g_alertable_state = false;
+    return alerted ? SleepResult::kAlerted : SleepResult::kSuccess;
+  }
   g_alertable_state = true;
   const auto deadline = std::chrono::steady_clock::now() + duration;
   Waiter& waiter = CurrentWaiter(true);

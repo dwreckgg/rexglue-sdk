@@ -47,6 +47,7 @@ bool DisableCore(void (*error_line)(const char* text)) {
       std::atomic_thread_fence(std::memory_order_seq_cst);
     }
   }
+  std::atomic_ref<uint8_t>(g_armed_any).store(0, std::memory_order_seq_cst);
   std::atomic_ref<uint8_t>(g_on).store(0, std::memory_order_seq_cst);
   if (locked) {
     LogUnlockForDisable();

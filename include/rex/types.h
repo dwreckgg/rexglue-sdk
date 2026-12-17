@@ -73,10 +73,14 @@ namespace savestate {
 // compile calls when REX_SAVESTATE_ANNOUNCE is defined (private to SDK DLLs and
 // the rollback exe; never the plain exe).
 REX_SAVESTATE_API extern uint8_t g_on;
+REX_SAVESTATE_API extern uint8_t g_armed_any;
+REX_SAVESTATE_API extern uintptr_t g_virt_base;
 REX_SAVESTATE_API void BeforeHostWriteSlow(const void* host_pointer, size_t length);
 inline void BeforeHostWrite(const void* host_pointer, size_t length) {
-  if (g_on) {
-    BeforeHostWriteSlow(host_pointer, length);
+  if (__builtin_expect(g_armed_any != 0, 0)) {
+    if (reinterpret_cast<uintptr_t>(host_pointer) - g_virt_base < 0x120000000ull) {
+      BeforeHostWriteSlow(host_pointer, length);
+    }
   }
 }
 }  // namespace savestate
