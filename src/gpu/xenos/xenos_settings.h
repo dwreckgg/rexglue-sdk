@@ -94,6 +94,10 @@ class XenosSettings : public SettingOwner {
       "Compile shaders and create pipelines asynchronously in background threads. This reduces "
       "stutter but may cause brief visual artifacts while pipelines are being prepared");
   REX_SETTING(bool, native_2x_msaa, true, "Enable native 2x MSAA");
+  REX_SETTING(
+      bool, force_1x_msaa, false,
+      "Draw guest 2x MSAA render targets as 1x (faster on lower-end GPUs; rougher 3D edges)",
+      kRequiresRestart);
   REX_SETTING(bool, depth_float24_round, false, "Round float24 depth values");
   REX_SETTING(bool, depth_float24_convert_in_pixel_shader, false,
               "Convert float24 depth in pixel shader");

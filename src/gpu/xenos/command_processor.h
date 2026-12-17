@@ -578,6 +578,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   xenos::reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   xenos::reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   u32 gamma_ramp_rw_component_ = 0;
+
+  // gpu.xenos.force_1x_msaa, latched in Initialize() after register layout self-check.
+  bool force_1x_msaa_ = false;
+  bool force_1x_msaa_fired_ = false;
+  bool force_1x_msaa_resolve_fired_ = false;
 };
 
 }  // namespace rex::gpu

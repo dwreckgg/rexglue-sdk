@@ -31,6 +31,7 @@
 #include <rex/chrono.h>
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/env_switch.h"
+#include "gpu/xenos/msaa_policy.h"
 #include "gpu/xenos/register_copy.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 #include <rex/gpu/cp_drain.h>
@@ -262,6 +263,35 @@ bool CommandProcessor::Initialize() {
   }
 
   RegisterReadbackSettingWatches();
+
+  // gpu.xenos.force_1x_msaa: msaa_policy.h operates on raw register bits; verify they match the
+  // SDK register bitfields before latching the switch.
+  {
+    xenos::reg::RB_SURFACE_INFO layout_2x{};
+    layout_2x.msaa_samples = xenos::MSAASamples::k2X;
+    xenos::reg::RB_SURFACE_INFO layout_4x{};
+    layout_4x.msaa_samples = xenos::MSAASamples::k4X;
+    xenos::reg::RB_COPY_CONTROL layout_copy{};
+    layout_copy.copy_sample_select = xenos::CopySampleSelect::k0123;
+    const bool layout_ok =
+        layout_2x.value == (UINT32_C(1) << msaa_policy::kMsaaShift) &&
+        layout_4x.value == (UINT32_C(2) << msaa_policy::kMsaaShift) &&
+        (layout_2x.value | layout_4x.value) == msaa_policy::kMsaaMask &&
+        layout_copy.value ==
+            (static_cast<u32>(xenos::CopySampleSelect::k0123) << msaa_policy::kSampleSelectShift) &&
+        msaa_policy::kSampleSelectMask == (UINT32_C(7) << msaa_policy::kSampleSelectShift);
+    const bool requested = graphics_system_ != nullptr && GetXenosSettings().force_1x_msaa.Get();
+    if (layout_ok) {
+      force_1x_msaa_ = requested;
+    } else {
+      REXGPU_ERROR("Xenos force 1x MSAA: register layout check failed, switch left off");
+      force_1x_msaa_ = false;
+    }
+    force_1x_msaa_fired_ = false;
+    force_1x_msaa_resolve_fired_ = false;
+    REXGPU_INFO("Xenos force 1x MSAA: {} (gpu.xenos.force_1x_msaa={})",
+                force_1x_msaa_ ? "on" : "off", requested ? "true" : "false");
+  }
 
   worker_running_ = true;
   auto thread = guest_interrupts_.StartHostThread("GPU Commands", [this](const std::stop_token&) {
@@ -1846,8 +1876,54 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
     if (!(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
       bool major_mode_explicit =
           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
-      draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
-                                 is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+      {
+        struct Force1xMsaaScope {
+          u32* surface_reg = nullptr;
+          u32 orig_surface = 0;
+          u32* copy_reg = nullptr;
+          u32 orig_copy = 0;
+          ~Force1xMsaaScope() {
+            if (copy_reg) {
+              *copy_reg = orig_copy;
+            }
+            if (surface_reg) {
+              *surface_reg = orig_surface;
+            }
+          }
+        } msaa_scope;
+        if (force_1x_msaa_) {
+          u32& surface_reg =
+              register_file_->values[std::to_underlying(xenos::Register::RB_SURFACE_INFO)];
+          if (msaa_policy::Is2xMsaa(surface_reg)) {
+            msaa_scope.surface_reg = &surface_reg;
+            msaa_scope.orig_surface = surface_reg;
+            surface_reg = msaa_policy::SurfaceInfo1x(msaa_scope.orig_surface);
+            if (!force_1x_msaa_fired_) {
+              force_1x_msaa_fired_ = true;
+              REXGPU_INFO("Xenos force 1x MSAA: first 2x MSAA render target drawn as 1x");
+            }
+            if (register_file_->Get<xenos::reg::RB_MODECONTROL>().edram_mode ==
+                xenos::EDRAMMode::kCopy) {
+              u32& copy_reg =
+                  register_file_->values[std::to_underlying(xenos::Register::RB_COPY_CONTROL)];
+              msaa_scope.copy_reg = &copy_reg;
+              msaa_scope.orig_copy = copy_reg;
+              copy_reg = msaa_policy::CopyControlFor(msaa_scope.orig_surface, msaa_scope.orig_copy);
+              if (!force_1x_msaa_resolve_fired_) {
+                force_1x_msaa_resolve_fired_ = true;
+                REXGPU_INFO(
+                    "Xenos force 1x MSAA: first resolve of a 2x render target drawn as 1x "
+                    "(sample select {} -> {})",
+                    (msaa_scope.orig_copy & msaa_policy::kSampleSelectMask) >>
+                        msaa_policy::kSampleSelectShift,
+                    (copy_reg & msaa_policy::kSampleSelectMask) >> msaa_policy::kSampleSelectShift);
+              }
+            }
+          }
+        }
+        draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+                                   is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+      }
       if (!draw_succeeded) {
         auto vgt_output_path_cntl = register_file_->Get<xenos::reg::VGT_OUTPUT_PATH_CNTL>();
         auto vgt_hos_cntl = register_file_->Get<xenos::reg::VGT_HOS_CNTL>();
