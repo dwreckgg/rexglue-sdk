@@ -641,4 +641,29 @@ inline int CopyTallyText(const CopyTally& t, char* buf, size_t size) {
                        u(t.Of(CopyClass::kConst)), u(t.start), u(t.clipped));
 }
 
+// ---- Vulkan replay helpers ----
+
+// True when a Vulkan texture destination needs a start-save rewind before replaying tick N; textures that
+// start the tick in UNDEFINED or TRANSFER_DST_OPTIMAL are freshly initialized/overwritten and need none.
+constexpr bool VkTexNeedsStartRewind(bool starts_undefined, bool starts_transfer_dst) {
+  return !starts_undefined && !starts_transfer_dst;
+}
+
+// Rounds `value` up to a multiple of `alignment` (arbitrary alignment, overflow-safe).
+constexpr uint64_t AlignUpU64(uint64_t value, uint64_t alignment) {
+  if (alignment <= 1) return value;
+  const uint64_t rem = value % alignment;
+  if (rem == 0) return value;
+  const uint64_t add = alignment - rem;
+  return value <= UINT64_MAX - add ? value + add : UINT64_MAX;
+}
+
+// Overflow-safe bounds check: true when [offset, offset + fixed_range) fits within `buffer_size`.
+constexpr bool UboSliceFits(uint64_t offset, uint64_t fixed_range, uint64_t buffer_size) {
+  return offset <= buffer_size && fixed_range <= buffer_size - offset;
+}
+
+// Caps the requested extra predicted passes (`allowed`) to the backend limit (`cap`).
+constexpr uint32_t ClampExtraPasses(uint32_t allowed, uint32_t cap) { return std::min(allowed, cap); }
+
 }  // namespace rex::gpu::unlocked

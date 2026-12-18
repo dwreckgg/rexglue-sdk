@@ -2635,6 +2635,65 @@ void TestBatch4() {
   }
 }
 
+void TestVkPassHelpers() {
+  CASE("vk.pass_helpers");
+  {
+    // VkTexNeedsStartRewind: UNDEFINED or TRANSFER_DST_OPTIMAL textures are freshly initialized and need no
+    // start-save rewind; pre-existing shader-read/general textures require rewind.
+    constexpr bool kRewindUndef = VkTexNeedsStartRewind(true, false);
+    constexpr bool kRewindTransferDst = VkTexNeedsStartRewind(false, true);
+    constexpr bool kRewindBoth = VkTexNeedsStartRewind(true, true);
+    constexpr bool kRewindExisting = VkTexNeedsStartRewind(false, false);
+    CHECK(!kRewindUndef);
+    CHECK(!kRewindTransferDst);
+    CHECK(!kRewindBoth);
+    CHECK(kRewindExisting);
+
+    // AlignUpU64: alignment <= 1 returns value unchanged; multiples remain exact; overflow-safe.
+    constexpr uint64_t kAlign0 = AlignUpU64(0, 256);
+    constexpr uint64_t kAlign1 = AlignUpU64(1, 256);
+    constexpr uint64_t kAlign256 = AlignUpU64(256, 256);
+    constexpr uint64_t kAlign4096 = AlignUpU64(4096, 64);
+    constexpr uint64_t kAlignZero = AlignUpU64(17, 0);
+    CHECK(kAlign0 == 0u);
+    CHECK(kAlign1 == 256u);
+    CHECK(kAlign256 == 256u);
+    CHECK(kAlign4096 == 4096u);
+    CHECK(kAlignZero == 17u);
+    CHECK(AlignUpU64(17, 1) == 17u);
+    CHECK(AlignUpU64(UINT64_MAX - 5, 256) >= UINT64_MAX - 5);
+
+    // UboSliceFits: overflow-safe bounds check for uniform buffer dynamic slice.
+    constexpr bool kFitExact = UboSliceFits(0, 4096, 4096);
+    constexpr bool kFitPastEnd = UboSliceFits(256, 4096, 4096);
+    constexpr bool kFitOffset = UboSliceFits(256, 4096, 4352);
+    constexpr bool kFitOverflow = UboSliceFits(UINT64_MAX - 10, 4096, UINT64_MAX);
+    CHECK(kFitExact);
+    CHECK(!kFitPastEnd);
+    CHECK(kFitOffset);
+    CHECK(!kFitOverflow);
+
+    // ClampExtraPasses: min(allowed, cap) for Vulkan pass-count capping.
+    constexpr uint32_t kClamp3_1 = ClampExtraPasses(3, 1);
+    constexpr uint32_t kClamp0_1 = ClampExtraPasses(0, 1);
+    constexpr uint32_t kClamp2_3 = ClampExtraPasses(2, 3);
+    CHECK(kClamp3_1 == 1u);
+    CHECK(kClamp0_1 == 0u);
+    CHECK(kClamp2_3 == 2u);
+
+    // LateWindow fallback verification: when GPU timestamps are unavailable, 6 late frames in a 60-frame
+    // window trip LateWindow standdown cleanly.
+    LateWindow w(kStage1LateWindow, kStage1LateLimit, kStage1LateHold);
+    Feed(w, 54, true, false);
+    Feed(w, 5, true, true);
+    CHECK(w.Allowed());
+    w.Note(true, true);
+    CHECK(!w.Allowed());
+    w.Reset();
+    CHECK(w.Allowed());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2665,6 +2724,7 @@ int main() {
   TestConstCopies();
   TestGpuTime();
   TestBatch4();
+  TestVkPassHelpers();
   (void)FromBits;
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
