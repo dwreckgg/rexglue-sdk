@@ -47,7 +47,12 @@
 
 namespace rex::gpu::vulkan {
 
+namespace unlocked {  // unlocked
+struct CpAccess;      // unlocked: src/gpu/xenos/vulkan/unlocked_frames.cpp reads processor state through it
+}  // namespace unlocked
+
 class VulkanCommandProcessor : public CommandProcessor {
+  friend struct unlocked::CpAccess;  // unlocked
  public:
   enum class SingleTransientDescriptorLayout : u8 {
     kStorageBufferCompute,
@@ -280,6 +285,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void OnPrimaryBufferEnd() override;
   void PrefetchFrameUploads() override;
   void OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool discarded = false) override;
+  void WaitForRegisterWake(std::chrono::milliseconds timeout) override;
 
   bool IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
   bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;
@@ -499,26 +505,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     CheckSubmissionFenceAndDeviceLoss(GetCurrentSubmission());
     return !submission_open_ && submissions_in_flight_fences_.empty();
   }
-  bool AwaitHostQueueIdle() override {
-    static const bool kForceHostQueueDrain = []() {
-#if defined(_WIN32)
-      char* buf = nullptr;
-      size_t len = 0;
-      const bool set = (_dupenv_s(&buf, &len, "DOA4_RB_DRAIN_HOST_QUEUE") == 0 && buf != nullptr && buf[0] == '1');
-      std::free(buf);
-      return set;
-#else
-      const char* e = std::getenv("DOA4_RB_DRAIN_HOST_QUEUE");
-      return e && e[0] == '1';
-#endif
-    }();
-    if (kForceHostQueueDrain) {
-      return AwaitAllQueueOperationsCompletion();
-    }
-    // All guest-RAM reads (UploadRanges memcpy) and writes execute synchronously on the
-    // CommandProcessor CPU thread while consuming the ring; skip GPU hardware fence stall on rollback.
-    return true;
-  }
+  bool AwaitHostQueueIdle() override;
   /** Reports whether a submission can end immediately at the primary buffer end. */
   bool CanEndSubmissionImmediately() const;
 

@@ -24,6 +24,7 @@
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include "gpu/xenos/vulkan/texture_cache.h"
+#include "gpu/xenos/vulkan/unlocked_frames.h"
 #include <rex/math.h>
 #include "gpu/xenos/host/vulkan/vulkan_mem_alloc.h"
 #include "gpu/xenos/host/vulkan/ui_sampler.h"
@@ -919,7 +920,10 @@ VkImageView VulkanTextureCache::RequestSwapTexture(u32& width_scaled_out, u32& h
                                                    xenos::TextureFormat& format_out,
                                                    u32* width_unscaled_out,
                                                    u32* height_unscaled_out,
-                                                   bool* swap_source_needs_rb_swap_out) {
+                                                   bool* swap_source_needs_rb_swap_out,
+                                                   VkImage* image_out,
+                                                   u32* guest_base_address_out,
+                                                   u32* guest_base_size_out) {
   xenos::TextureFetch fetch = command_processor_.GetSwapTextureFetch();
   TextureKey key;
   GetTextureKeyFromFetchConstant(fetch, key, nullptr);
@@ -967,6 +971,15 @@ VkImageView VulkanTextureCache::RequestSwapTexture(u32& width_scaled_out, u32& h
   }
   if (height_unscaled_out) {
     *height_unscaled_out = key.GetHeight();
+  }
+  if (image_out) {
+    *image_out = texture->GetImage();
+  }
+  if (guest_base_address_out) {
+    *guest_base_address_out = key.base_page << 12;
+  }
+  if (guest_base_size_out) {
+    *guest_base_size_out = texture->GetGuestBaseSize();
   }
   width_scaled_out = key.GetWidth() * (key.scaled_resolve ? GetDrawResolutionScaleX() : 1);
   height_scaled_out = key.GetHeight() * (key.scaled_resolve ? GetDrawResolutionScaleY() : 1);
@@ -1623,10 +1636,11 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
   vulkan_texture.MarkAsUsed();
   VulkanTexture::Usage texture_old_usage =
       vulkan_texture.SetUsage(VulkanTexture::Usage::kTransferDestination);
+  VkImageLayout texture_old_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
   if (texture_old_usage != VulkanTexture::Usage::kTransferDestination) {
     VkPipelineStageFlags texture_src_stage_mask, texture_dst_stage_mask;
     VkAccessFlags texture_src_access_mask, texture_dst_access_mask;
-    VkImageLayout texture_old_layout, texture_new_layout;
+    VkImageLayout texture_new_layout;
     GetTextureUsageMasks(texture_old_usage, texture_src_stage_mask, texture_src_access_mask,
                          texture_old_layout);
     GetTextureUsageMasks(VulkanTexture::Usage::kTransferDestination, texture_dst_stage_mask,
@@ -1677,6 +1691,17 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
         std::max((height * texture_resolution_scale_y) >> level, UINT32_C(1));
     copy_region.imageExtent.depth = std::max(depth >> level, UINT32_C(1));
   }
+  if (unlocked::Enabled()) {  // unlocked
+    for (u32 level = level_first; level <= level_last; ++level) {
+      const VkBufferImageCopy& copy_region = copy_regions[level - level_first];
+      for (u32 layer = 0; layer < array_size; ++layer) {
+        unlocked::NoteTextureUploaded(vulkan_texture.GetImage(), host_format.format,
+                                      copy_region.imageExtent, level, layer,
+                                      VK_IMAGE_ASPECT_COLOR_BIT, texture_old_layout,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      }
+    }
+  }  // unlocked
 
   return true;
 }

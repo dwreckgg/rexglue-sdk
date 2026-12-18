@@ -45,6 +45,7 @@ set(REXGPU_XENOS_VULKAN_SOURCES
     vulkan/shared_memory.cpp
     vulkan/tessellation_glsl.cpp
     vulkan/texture_cache.cpp
+    vulkan/unlocked_frames.cpp
 )
 
 # D3D12 driver

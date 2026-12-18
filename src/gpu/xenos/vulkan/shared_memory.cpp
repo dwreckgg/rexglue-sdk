@@ -19,6 +19,7 @@
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include "gpu/xenos/vulkan/shared_memory.h"
+#include "gpu/xenos/vulkan/unlocked_frames.h"
 #include "gpu/xenos/physical_memory.h"
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
@@ -42,7 +43,10 @@ bool VulkanSharedMemory::Initialize() {
   InitializeCommon();
 
   upload_segment_.Initialize(kBufferSize >> GetPageSizeLog2());
-  upload_hoisting_ = !EnvEquals("DOA4_GX_HOIST", "0");
+  // The unlocked frame rate replays kept command streams, which must hold plain copies. Both of its
+  // switches are latched before the shared memory is created.
+  upload_hoisting_ = !EnvEquals("DOA4_GX_HOIST", "0") && !unlocked::Enabled() &&  // unlocked
+                     !unlocked::Instrumented();                                    // unlocked
   upload_hoisting_stats_ = EnvEquals("DOA4_GX_HOIST_STATS", "1");
   REXGPU_INFO("gx hoist: {}", upload_hoisting_ ? "on" : "off");
   const bool watch_ahead = !EnvEquals("DOA4_GX_WATCH_AHEAD", "0");

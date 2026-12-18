@@ -33,6 +33,7 @@
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include "gpu/xenos/vulkan/render_target_cache.h"
+#include "gpu/xenos/vulkan/unlocked_frames.h"
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/format.h>
 #include <rex/xenos/state.h>
@@ -1245,6 +1246,10 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
 
           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                             resolve_info.copy_dest_extent_length, copy_dest_scaled);
+          if (unlocked::Enabled()) {  // unlocked: a resolve range of the tick
+            unlocked::NoteRange(resolve_info.copy_dest_extent_start,
+                                resolve_info.copy_dest_extent_length, copy_dest_scaled);
+          }  // unlocked
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
           if (written_scaled_out) {
@@ -1428,14 +1433,21 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
         VkImageLayout rt_new_layout;
         VulkanRenderTarget::GetDrawUsage(i == 0, &rt_dst_stage_mask, &rt_dst_access_mask,
                                          &rt_new_layout);
+        const VkImageLayout rt_old_layout = vulkan_rt.GetCurrentLayout();
+        const VkImageAspectFlags rt_aspect =
+            i ? VK_IMAGE_ASPECT_COLOR_BIT
+              : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
         command_processor_.PushImageMemoryBarrier(
-            vulkan_rt.GetImage(),
-            gpu::vulkan::objects::BuildSubresourceRange(
-                i ? VK_IMAGE_ASPECT_COLOR_BIT
-                  : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)),
+            vulkan_rt.GetImage(), gpu::vulkan::objects::BuildSubresourceRange(rt_aspect),
             vulkan_rt.GetCurrentStageMask(), rt_dst_stage_mask, vulkan_rt.GetCurrentAccessMask(),
-            rt_dst_access_mask, vulkan_rt.GetCurrentLayout(), rt_new_layout);
+            rt_dst_access_mask, rt_old_layout, rt_new_layout);
         vulkan_rt.SetUsage(rt_dst_stage_mask, rt_dst_access_mask, rt_new_layout);
+        if (unlocked::Enabled()) {  // unlocked
+          const VkExtent2D rt_extent = vulkan_rt.GetExtent();
+          unlocked::NoteRenderTargetUsed(vulkan_rt.GetImage(), vulkan_rt.GetFormat(), rt_extent,
+                                         vulkan_rt.GetSamples(), rt_aspect, rt_old_layout,
+                                         rt_new_layout, false, 0, rt_extent.height);
+        }  // unlocked
       }
     } break;
 
@@ -2010,7 +2022,9 @@ std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::Create
   dfn.vkUpdateDescriptorSets(device, key.is_depth ? 2 : 1, descriptor_set_write, 0, nullptr);
 
   return std::make_unique<VulkanRenderTarget>(
-      key, *this, image, memory, view_depth_color, view_depth_stencil, view_stencil, view_srgb,
+      key, *this, image, memory, image_create_info.format,
+      VkExtent2D{image_create_info.extent.width, image_create_info.extent.height},
+      image_create_info.samples, view_depth_color, view_depth_stencil, view_stencil, view_srgb,
       view_color_transfer_separate, descriptor_set_index_transfer_source);
 }
 
@@ -2086,6 +2100,9 @@ void VulkanRenderTargetCache::UseEDRAMBuffer(EDRAMBufferUsage new_usage) {
 void VulkanRenderTargetCache::MarkEDRAMBufferModified(
     EDRAMBufferModificationStatus modification_status) {
   REX_ASSERT(modification_status != EDRAMBufferModificationStatus::kUnmodified);
+  if (unlocked::Enabled()) {  // unlocked
+    unlocked::NoteEDRAMModified();
+  }  // unlocked
   switch (edram_buffer_usage_) {
     case EDRAMBufferUsage::kFragmentReadWrite:
       // Unordered modification needs stricter synchronization than interlock, hence max.
@@ -4330,15 +4347,25 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         // Barriers stay separate as the shader read to attachment write one is needed anyway.
         UseEDRAMBuffer(EDRAMBufferUsage::kComputeWrite);
         // Depth and stencil always transition together, as usage flags are not stored separately.
+        const VkImageLayout dest_old_layout = dest_vulkan_rt.GetCurrentLayout();
+        constexpr VkImageAspectFlags kDepthStencilAspect =
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         command_processor_.PushImageMemoryBarrier(
             dest_vulkan_rt.GetImage(),
-            gpu::vulkan::objects::BuildSubresourceRange(VK_IMAGE_ASPECT_DEPTH_BIT |
-                                                        VK_IMAGE_ASPECT_STENCIL_BIT),
+            gpu::vulkan::objects::BuildSubresourceRange(kDepthStencilAspect),
             dest_vulkan_rt.GetCurrentStageMask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            dest_vulkan_rt.GetCurrentAccessMask(), VK_ACCESS_SHADER_READ_BIT,
-            dest_vulkan_rt.GetCurrentLayout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            dest_vulkan_rt.GetCurrentAccessMask(), VK_ACCESS_SHADER_READ_BIT, dest_old_layout,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         dest_vulkan_rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (unlocked::Enabled()) {  // unlocked
+          const VkExtent2D rt_extent = dest_vulkan_rt.GetExtent();
+          unlocked::NoteRenderTargetUsed(dest_vulkan_rt.GetImage(), dest_vulkan_rt.GetFormat(),
+                                         rt_extent, dest_vulkan_rt.GetSamples(),
+                                         kDepthStencilAspect, dest_old_layout,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, 0,
+                                         rt_extent.height);
+        }  // unlocked
         host_depth_store_set_up = true;
       }
       Transfer::Rectangle transfer_rectangles[Transfer::kMaxRectanglesWithCutout];
@@ -4393,16 +4420,29 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       VkAccessFlags dest_dst_access_mask;
       VkImageLayout dest_new_layout;
       dest_vulkan_rt.GetDrawUsage(&dest_dst_stage_mask, &dest_dst_access_mask, &dest_new_layout);
+      const VkImageLayout dest_old_layout = dest_vulkan_rt.GetCurrentLayout();
+      const VkImageAspectFlags dest_aspect =
+          dest_vulkan_rt.GetKey().is_depth
+              ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+              : VK_IMAGE_ASPECT_COLOR_BIT;
       command_processor_.PushImageMemoryBarrier(
-          dest_vulkan_rt.GetImage(),
-          gpu::vulkan::objects::BuildSubresourceRange(
-              dest_vulkan_rt.GetKey().is_depth
-                  ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                  : VK_IMAGE_ASPECT_COLOR_BIT),
+          dest_vulkan_rt.GetImage(), gpu::vulkan::objects::BuildSubresourceRange(dest_aspect),
           dest_vulkan_rt.GetCurrentStageMask(), dest_dst_stage_mask,
-          dest_vulkan_rt.GetCurrentAccessMask(), dest_dst_access_mask,
-          dest_vulkan_rt.GetCurrentLayout(), dest_new_layout);
+          dest_vulkan_rt.GetCurrentAccessMask(), dest_dst_access_mask, dest_old_layout,
+          dest_new_layout);
       dest_vulkan_rt.SetUsage(dest_dst_stage_mask, dest_dst_access_mask, dest_new_layout);
+      if (unlocked::Enabled()) {  // unlocked
+        const VkExtent2D rt_extent = dest_vulkan_rt.GetExtent();
+        const bool covered_clear =
+            resolve_clear_needed && dest_transfers.empty() && resolve_clear_rect.rect.offset.x == 0 &&
+            resolve_clear_rect.rect.offset.y == 0 &&
+            resolve_clear_rect.rect.extent.width >= rt_extent.width &&
+            resolve_clear_rect.rect.extent.height >= rt_extent.height;
+        unlocked::NoteRenderTargetUsed(dest_vulkan_rt.GetImage(), dest_vulkan_rt.GetFormat(),
+                                       rt_extent, dest_vulkan_rt.GetSamples(), dest_aspect,
+                                       dest_old_layout, dest_new_layout, covered_clear, 0,
+                                       rt_extent.height);
+      }  // unlocked
     }
     for (const Transfer& transfer : dest_transfers) {
       bool source_previously_used_as_dest = false;
@@ -4421,30 +4461,46 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       }
       if (!source_previously_used_as_dest) {
         auto& source_vulkan_rt = *static_cast<VulkanRenderTarget*>(transfer.source);
+        const VkImageLayout src_old_layout = source_vulkan_rt.GetCurrentLayout();
+        const VkImageAspectFlags src_aspect =
+            source_vulkan_rt.GetKey().is_depth
+                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                : VK_IMAGE_ASPECT_COLOR_BIT;
         command_processor_.PushImageMemoryBarrier(
-            source_vulkan_rt.GetImage(),
-            gpu::vulkan::objects::BuildSubresourceRange(
-                source_vulkan_rt.GetKey().is_depth
-                    ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                    : VK_IMAGE_ASPECT_COLOR_BIT),
+            source_vulkan_rt.GetImage(), gpu::vulkan::objects::BuildSubresourceRange(src_aspect),
             source_vulkan_rt.GetCurrentStageMask(), kSourceStageMask,
-            source_vulkan_rt.GetCurrentAccessMask(), kSourceAccessMask,
-            source_vulkan_rt.GetCurrentLayout(), kSourceLayout);
+            source_vulkan_rt.GetCurrentAccessMask(), kSourceAccessMask, src_old_layout,
+            kSourceLayout);
         source_vulkan_rt.SetUsage(kSourceStageMask, kSourceAccessMask, kSourceLayout);
+        if (unlocked::Enabled()) {  // unlocked
+          const VkExtent2D rt_extent = source_vulkan_rt.GetExtent();
+          unlocked::NoteRenderTargetUsed(source_vulkan_rt.GetImage(), source_vulkan_rt.GetFormat(),
+                                         rt_extent, source_vulkan_rt.GetSamples(), src_aspect,
+                                         src_old_layout, kSourceLayout, false, 0, rt_extent.height);
+        }  // unlocked
       }
       // host_depth_source == dest_rt reads the EDRAM buffer instead, so no transition is needed.
       if (transfer.host_depth_source && transfer.host_depth_source != dest_rt &&
           !host_depth_source_previously_used_as_dest) {
         auto& host_depth_source_vulkan_rt =
             *static_cast<VulkanRenderTarget*>(transfer.host_depth_source);
+        const VkImageLayout src_old_layout = host_depth_source_vulkan_rt.GetCurrentLayout();
+        constexpr VkImageAspectFlags kDepthStencilAspect =
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         command_processor_.PushImageMemoryBarrier(
             host_depth_source_vulkan_rt.GetImage(),
-            gpu::vulkan::objects::BuildSubresourceRange(VK_IMAGE_ASPECT_DEPTH_BIT |
-                                                        VK_IMAGE_ASPECT_STENCIL_BIT),
+            gpu::vulkan::objects::BuildSubresourceRange(kDepthStencilAspect),
             host_depth_source_vulkan_rt.GetCurrentStageMask(), kSourceStageMask,
-            host_depth_source_vulkan_rt.GetCurrentAccessMask(), kSourceAccessMask,
-            host_depth_source_vulkan_rt.GetCurrentLayout(), kSourceLayout);
+            host_depth_source_vulkan_rt.GetCurrentAccessMask(), kSourceAccessMask, src_old_layout,
+            kSourceLayout);
         host_depth_source_vulkan_rt.SetUsage(kSourceStageMask, kSourceAccessMask, kSourceLayout);
+        if (unlocked::Enabled()) {  // unlocked
+          const VkExtent2D rt_extent = host_depth_source_vulkan_rt.GetExtent();
+          unlocked::NoteRenderTargetUsed(
+              host_depth_source_vulkan_rt.GetImage(), host_depth_source_vulkan_rt.GetFormat(),
+              rt_extent, host_depth_source_vulkan_rt.GetSamples(), kDepthStencilAspect,
+              src_old_layout, kSourceLayout, false, 0, rt_extent.height);
+        }  // unlocked
       }
     }
   }
@@ -4482,15 +4538,28 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       VkAccessFlags dest_dst_access_mask;
       VkImageLayout dest_new_layout;
       dest_vulkan_rt.GetDrawUsage(&dest_dst_stage_mask, &dest_dst_access_mask, &dest_new_layout);
+      const VkImageLayout dest_old_layout = dest_vulkan_rt.GetCurrentLayout();
+      const VkImageAspectFlags dest_aspect =
+          dest_rt_key.is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                               : VK_IMAGE_ASPECT_COLOR_BIT;
       command_processor_.PushImageMemoryBarrier(
-          dest_vulkan_rt.GetImage(),
-          gpu::vulkan::objects::BuildSubresourceRange(
-              dest_rt_key.is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                                   : VK_IMAGE_ASPECT_COLOR_BIT),
+          dest_vulkan_rt.GetImage(), gpu::vulkan::objects::BuildSubresourceRange(dest_aspect),
           dest_vulkan_rt.GetCurrentStageMask(), dest_dst_stage_mask,
-          dest_vulkan_rt.GetCurrentAccessMask(), dest_dst_access_mask,
-          dest_vulkan_rt.GetCurrentLayout(), dest_new_layout);
+          dest_vulkan_rt.GetCurrentAccessMask(), dest_dst_access_mask, dest_old_layout,
+          dest_new_layout);
       dest_vulkan_rt.SetUsage(dest_dst_stage_mask, dest_dst_access_mask, dest_new_layout);
+      if (unlocked::Enabled()) {  // unlocked
+        const VkExtent2D rt_extent = dest_vulkan_rt.GetExtent();
+        const bool covered_clear =
+            resolve_clear_needed && current_transfers.empty() &&
+            resolve_clear_rect.rect.offset.x == 0 && resolve_clear_rect.rect.offset.y == 0 &&
+            resolve_clear_rect.rect.extent.width >= rt_extent.width &&
+            resolve_clear_rect.rect.extent.height >= rt_extent.height;
+        unlocked::NoteRenderTargetUsed(dest_vulkan_rt.GetImage(), dest_vulkan_rt.GetFormat(),
+                                       rt_extent, dest_vulkan_rt.GetSamples(), dest_aspect,
+                                       dest_old_layout, dest_new_layout, covered_clear, 0,
+                                       rt_extent.height);
+      }  // unlocked
     }
 
     RenderPassKey transfer_render_pass_key;
@@ -4610,16 +4679,23 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
            it != current_transfer_invocations_.cend(); ++it) {
         REX_ASSERT(it->transfer.source != nullptr);
         auto& source_vulkan_rt = *static_cast<VulkanRenderTarget*>(it->transfer.source);
+        const VkImageLayout src_old_layout = source_vulkan_rt.GetCurrentLayout();
+        const VkImageAspectFlags src_aspect =
+            source_vulkan_rt.GetKey().is_depth
+                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                : VK_IMAGE_ASPECT_COLOR_BIT;
         command_processor_.PushImageMemoryBarrier(
-            source_vulkan_rt.GetImage(),
-            gpu::vulkan::objects::BuildSubresourceRange(
-                source_vulkan_rt.GetKey().is_depth
-                    ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                    : VK_IMAGE_ASPECT_COLOR_BIT),
+            source_vulkan_rt.GetImage(), gpu::vulkan::objects::BuildSubresourceRange(src_aspect),
             source_vulkan_rt.GetCurrentStageMask(), kSourceStageMask,
-            source_vulkan_rt.GetCurrentAccessMask(), kSourceAccessMask,
-            source_vulkan_rt.GetCurrentLayout(), kSourceLayout);
+            source_vulkan_rt.GetCurrentAccessMask(), kSourceAccessMask, src_old_layout,
+            kSourceLayout);
         source_vulkan_rt.SetUsage(kSourceStageMask, kSourceAccessMask, kSourceLayout);
+        if (unlocked::Enabled()) {  // unlocked
+          const VkExtent2D rt_extent = source_vulkan_rt.GetExtent();
+          unlocked::NoteRenderTargetUsed(source_vulkan_rt.GetImage(), source_vulkan_rt.GetFormat(),
+                                         rt_extent, source_vulkan_rt.GetSamples(), src_aspect,
+                                         src_old_layout, kSourceLayout, false, 0, rt_extent.height);
+        }  // unlocked
         auto host_depth_source_vulkan_rt =
             static_cast<VulkanRenderTarget*>(it->transfer.host_depth_source);
         if (host_depth_source_vulkan_rt) {
@@ -4628,15 +4704,25 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
               transfer_shader_key.mode == TransferMode::kColorAndHostDepthCopyToDepth) {
             UseEDRAMBuffer(EDRAMBufferUsage::kFragmentRead);
           } else {
+            const VkImageLayout hds_old_layout = host_depth_source_vulkan_rt->GetCurrentLayout();
+            constexpr VkImageAspectFlags kDepthStencilAspect =
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
             command_processor_.PushImageMemoryBarrier(
                 host_depth_source_vulkan_rt->GetImage(),
-                gpu::vulkan::objects::BuildSubresourceRange(VK_IMAGE_ASPECT_DEPTH_BIT |
-                                                            VK_IMAGE_ASPECT_STENCIL_BIT),
+                gpu::vulkan::objects::BuildSubresourceRange(kDepthStencilAspect),
                 host_depth_source_vulkan_rt->GetCurrentStageMask(), kSourceStageMask,
                 host_depth_source_vulkan_rt->GetCurrentAccessMask(), kSourceAccessMask,
-                host_depth_source_vulkan_rt->GetCurrentLayout(), kSourceLayout);
+                hds_old_layout, kSourceLayout);
             host_depth_source_vulkan_rt->SetUsage(kSourceStageMask, kSourceAccessMask,
                                                   kSourceLayout);
+            if (unlocked::Enabled()) {  // unlocked
+              const VkExtent2D rt_extent = host_depth_source_vulkan_rt->GetExtent();
+              unlocked::NoteRenderTargetUsed(
+                  host_depth_source_vulkan_rt->GetImage(),
+                  host_depth_source_vulkan_rt->GetFormat(), rt_extent,
+                  host_depth_source_vulkan_rt->GetSamples(), kDepthStencilAspect, hds_old_layout,
+                  kSourceLayout, false, 0, rt_extent.height);
+            }  // unlocked
           }
         }
       }
@@ -5655,16 +5741,24 @@ bool VulkanRenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
     auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
     RenderTargetKey rt_key = vulkan_rt.GetKey();
+    const VkImageLayout rt_old_layout = vulkan_rt.GetCurrentLayout();
+    const VkImageAspectFlags rt_aspect =
+        rt_key.is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                        : VK_IMAGE_ASPECT_COLOR_BIT;
     command_processor_.PushImageMemoryBarrier(
-        vulkan_rt.GetImage(),
-        gpu::vulkan::objects::BuildSubresourceRange(
-            rt_key.is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                            : VK_IMAGE_ASPECT_COLOR_BIT),
+        vulkan_rt.GetImage(), gpu::vulkan::objects::BuildSubresourceRange(rt_aspect),
         vulkan_rt.GetCurrentStageMask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        vulkan_rt.GetCurrentAccessMask(), VK_ACCESS_SHADER_READ_BIT, vulkan_rt.GetCurrentLayout(),
+        vulkan_rt.GetCurrentAccessMask(), VK_ACCESS_SHADER_READ_BIT, rt_old_layout,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     vulkan_rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (unlocked::Enabled()) {  // unlocked
+      const VkExtent2D rt_extent = vulkan_rt.GetExtent();
+      unlocked::NoteRenderTargetUsed(vulkan_rt.GetImage(), vulkan_rt.GetFormat(), rt_extent,
+                                     vulkan_rt.GetSamples(), rt_aspect, rt_old_layout,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, 0,
+                                     rt_extent.height);
+    }  // unlocked
     if (vulkan_rt.GetTemporarySortIndex() == UINT32_MAX) {
       vulkan_rt.SetTemporarySortIndex(rt_sort_index++);
     }

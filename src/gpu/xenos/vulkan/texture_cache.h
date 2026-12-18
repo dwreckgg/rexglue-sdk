@@ -25,9 +25,16 @@
 
 namespace rex::gpu::vulkan {
 
+namespace unlocked {  // unlocked
+struct CpAccess;      // unlocked
+struct TcAccess;      // unlocked
+}  // namespace unlocked
+
 class VulkanCommandProcessor;
 
 class VulkanTextureCache final : public TextureCache {
+  friend struct unlocked::CpAccess;  // unlocked
+  friend struct unlocked::TcAccess;  // unlocked
   struct Key {};
 
  public:
@@ -126,7 +133,10 @@ class VulkanTextureCache final : public TextureCache {
                                  xenos::TextureFormat& format_out,
                                  u32* width_unscaled_out = nullptr,
                                  u32* height_unscaled_out = nullptr,
-                                 bool* swap_source_needs_rb_swap_out = nullptr);
+                                 bool* swap_source_needs_rb_swap_out = nullptr,
+                                 VkImage* image_out = nullptr,
+                                 u32* guest_base_address_out = nullptr,
+                                 u32* guest_base_size_out = nullptr);
 
   bool GetScaledResolveRange(u32 start_unscaled, u32 length_unscaled,
                              u32 length_scaled_alignment_log2, u64& start_scaled_out,

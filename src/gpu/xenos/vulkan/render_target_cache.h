@@ -35,9 +35,16 @@
 
 namespace rex::gpu::vulkan {
 
+namespace unlocked {  // unlocked
+struct CpAccess;      // unlocked
+struct RtcAccess;     // unlocked
+}  // namespace unlocked
+
 class VulkanCommandProcessor;
 
 class VulkanRenderTargetCache final : public RenderTargetCache {
+  friend struct unlocked::CpAccess;   // unlocked
+  friend struct unlocked::RtcAccess;  // unlocked
  public:
   union RenderPassKey {
     struct {
@@ -290,7 +297,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
     /** Takes ownership of the Vulkan objects passed to the constructor. */
     VulkanRenderTarget(RenderTargetKey key, VulkanRenderTargetCache& render_target_cache,
-                       VkImage image, VkDeviceMemory memory, VkImageView view_depth_color,
+                       VkImage image, VkDeviceMemory memory, VkFormat format, VkExtent2D extent,
+                       VkSampleCountFlagBits samples, VkImageView view_depth_color,
                        VkImageView view_depth_stencil, VkImageView view_stencil,
                        VkImageView view_srgb, VkImageView view_color_transfer_separate,
                        size_t descriptor_set_index_transfer_source)
@@ -298,6 +306,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
           render_target_cache_(render_target_cache),
           image_(image),
           memory_(memory),
+          format_(format),
+          extent_(extent),
+          samples_(samples),
           view_depth_color_(view_depth_color),
           view_depth_stencil_(view_depth_stencil),
           view_stencil_(view_stencil),
@@ -307,6 +318,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     ~VulkanRenderTarget();
 
     VkImage GetImage() const { return image_; }
+    VkFormat GetFormat() const { return format_; }
+    VkExtent2D GetExtent() const { return extent_; }
+    VkSampleCountFlagBits GetSamples() const { return samples_; }
 
     VkImageView GetViewDepthColor() const { return view_depth_color_; }
     VkImageView GetViewDepthStencil() const { return view_depth_stencil_; }
@@ -356,6 +370,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
     VkImage image_;
     VkDeviceMemory memory_;
+    VkFormat format_;
+    VkExtent2D extent_;
+    VkSampleCountFlagBits samples_;
 
     VkImageView view_depth_color_;
     /** Optional views. */
