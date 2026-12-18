@@ -404,6 +404,23 @@ constexpr VkImageLayout SafeBarrierNewLayout(VkImageLayout current_layout,
   return VK_IMAGE_LAYOUT_GENERAL;
 }
 
+// Guarantees VUID-vkCmdPipelineBarrier-{src,dst}AccessMask-02815/02816: clears access flags when
+// the paired stage mask is empty, TOP_OF_PIPE_BIT, or BOTTOM_OF_PIPE_BIT.
+constexpr VkAccessFlags SanitizeStageAccess(VkPipelineStageFlags stage, VkAccessFlags access) {
+  if (stage == 0 || stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT ||
+      stage == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) {
+    return 0;
+  }
+  return access;
+}
+
+// True iff a retired staging buffer last referenced at real submission `retired_submission` can be
+// destroyed safely (both the real submission and all predicted pass fences have completed).
+constexpr bool CanReclaimRetiredBuffer(u64 retired_submission, u64 completed_submission,
+                                       bool pass_fences_complete) {
+  return pass_fences_complete && completed_submission >= retired_submission;
+}
+
 // Chooses partial owned row-band copy region for single-sampled host RTs, or full RT height for
 // MSAA / full-height / invalid bands. Returns true iff a partial sub-band is selected.
 constexpr bool ChooseRtCopyBand(VkSampleCountFlagBits samples, u32 rt_height, bool have_band,

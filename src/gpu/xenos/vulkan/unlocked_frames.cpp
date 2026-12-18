@@ -453,6 +453,7 @@ struct KeptTick {
   bool pool_reset = false;
   bool readback_destroyed = false;
   bool texture_destroyed = false;
+  bool rt_destroyed = false;
   bool swap_tail_set = false;
   u32 swap_tail_list = 0;
   size_t swap_tail_elements = 0;
@@ -557,6 +558,12 @@ struct PredConstBuffer {
   }
 };
 
+struct RetiredBuffer {
+  u64 submission = 0;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+
 struct DeviceBuffer {
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -576,7 +583,11 @@ struct DeviceBuffer {
     size = 0;
   }
 
-  bool Ensure(const gpu::vulkan::VulkanDevice* vulkan_device, VkDeviceSize needed_bytes) {
+  // Grows the buffer geometrically; when `retired_out` is non-null, any previously allocated
+  // buffer/memory is deferred for retirement at `retire_submission` rather than destroyed
+  // synchronously while real or predicted command buffers may still reference it.
+  bool Ensure(const gpu::vulkan::VulkanDevice* vulkan_device, VkDeviceSize needed_bytes,
+              std::vector<RetiredBuffer>* retired_out = nullptr, u64 retire_submission = 0) {
     if (needed_bytes == 0 || (buffer != VK_NULL_HANDLE && size >= needed_bytes)) {
       return true;
     }
@@ -584,7 +595,6 @@ struct DeviceBuffer {
       return false;
     }
     const u64 new_size = neutral::GrowBufferBytes(size, needed_bytes);
-    Destroy(vulkan_device);
     VkBuffer new_buf = VK_NULL_HANDLE;
     VkDeviceMemory new_mem = VK_NULL_HANDLE;
     if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
@@ -592,6 +602,15 @@ struct DeviceBuffer {
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             gpu::vulkan::objects::MemoryPurpose::kDeviceLocal, new_buf, new_mem)) {
       return false;
+    }
+    if (buffer != VK_NULL_HANDLE || memory != VK_NULL_HANDLE) {
+      if (retired_out) {
+        const size_t cap = retired_out->capacity();
+        retired_out->push_back(RetiredBuffer{retire_submission, buffer, memory});
+        Grew(*retired_out, cap);
+      } else {
+        Destroy(vulkan_device);
+      }
     }
     CountAlloc();
     buffer = new_buf;
@@ -628,6 +647,7 @@ struct PassObjects {
   DeviceBuffer start_tex_buf;
   DeviceBuffer end_tex_buf;
   DeviceBuffer end_edram_buf;
+  std::vector<RetiredBuffer> retired_buffers;
 
   std::vector<StagingRtImage> staging_rt_images;
 
@@ -683,6 +703,32 @@ struct PassObjects {
     patched_const_pools.clear();
   }
 
+  void ReclaimRetiredBuffers(const gpu::vulkan::VulkanDevice* dev, u64 completed_submission,
+                             bool pass_fences_complete) {
+    if (retired_buffers.empty() || !pass_fences_complete) {
+      return;
+    }
+    const gpu::vulkan::VulkanDevice* target = dev ? dev : vulkan_device;
+    if (!target) {
+      return;
+    }
+    const gpu::vulkan::VulkanDevice::Functions& dfn = target->GetFunctions();
+    const VkDevice device = target->GetDevice();
+    size_t keep = 0;
+    for (size_t i = 0; i < retired_buffers.size(); ++i) {
+      RetiredBuffer& r = retired_buffers[i];
+      if (detail::CanReclaimRetiredBuffer(r.submission, completed_submission,
+                                          pass_fences_complete)) {
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, r.buffer);
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, r.memory);
+      } else {
+        if (keep != i) retired_buffers[keep] = r;
+        ++keep;
+      }
+    }
+    retired_buffers.resize(keep);
+  }
+
   void DestroyAll(const gpu::vulkan::VulkanDevice* dev) {
     const gpu::vulkan::VulkanDevice* target = dev ? dev : vulkan_device;
     DestroyPatchedConstDescriptors(target);
@@ -694,6 +740,15 @@ struct PassObjects {
     start_tex_buf.Destroy(target);
     end_tex_buf.Destroy(target);
     end_edram_buf.Destroy(target);
+    if (target) {
+      const gpu::vulkan::VulkanDevice::Functions& dfn = target->GetFunctions();
+      const VkDevice device = target->GetDevice();
+      for (RetiredBuffer& r : retired_buffers) {
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, r.buffer);
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, r.memory);
+      }
+    }
+    retired_buffers.clear();
     DestroyStagingRtImages(target);
     if (target) {
       const gpu::vulkan::VulkanDevice::Functions& dfn = target->GetFunctions();
@@ -878,14 +933,6 @@ inline VkPipelineStageFlags NonZeroStage(VkPipelineStageFlags stage,
   return stage != 0 ? stage : fallback;
 }
 
-inline VkAccessFlags SanitizeSrcAccess(VkPipelineStageFlags src_stage, VkAccessFlags src_access) {
-  if (src_stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT ||
-      src_stage == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) {
-    return 0;
-  }
-  return src_access;
-}
-
 inline void StageAndAccessForLayout(VkImageLayout layout, VkImageAspectFlags aspect,
                                     VkPipelineStageFlags guest_shader_stages,
                                     VkPipelineStageFlags& stage_out, VkAccessFlags& access_out) {
@@ -952,7 +999,8 @@ struct BarrierBatch {
     if (buffer == VK_NULL_HANDLE) return;
     src_stage = NonZeroStage(src_stage, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     dst_stage = NonZeroStage(dst_stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    src_access = SanitizeSrcAccess(src_stage, src_access);
+    src_access = detail::SanitizeStageAccess(src_stage, src_access);
+    dst_access = detail::SanitizeStageAccess(dst_stage, dst_access);
     VkBufferMemoryBarrier b{};
     b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     b.srcAccessMask = src_access;
@@ -976,7 +1024,8 @@ struct BarrierBatch {
     const VkImageLayout safe_new = detail::SafeBarrierNewLayout(old_layout, new_layout);
     src_stage = NonZeroStage(src_stage, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     dst_stage = NonZeroStage(dst_stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    src_access = SanitizeSrcAccess(src_stage, src_access);
+    src_access = detail::SanitizeStageAccess(src_stage, src_access);
+    dst_access = detail::SanitizeStageAccess(dst_stage, dst_access);
     VkImageMemoryBarrier b{};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     b.srcAccessMask = src_access;
@@ -1116,6 +1165,8 @@ void WaitPassFencesAndResetInternal(VulkanCommandProcessor* cp, bool clear_activ
   const gpu::vulkan::VulkanDevice* dev = cp ? CpAccess::Device(*cp) : s.obj.vulkan_device;
   if (!WaitAllPassFences(dev)) {
     ++s.counts.wait_failed;
+  } else if (cp) {
+    s.obj.ReclaimRetiredBuffers(dev, cp->GetCompletedSubmission(), true);
   }
   s.pending_presents_active = false;
   if (exiting) {
@@ -1366,10 +1417,14 @@ void PrepareStartSave(VulkanCommandProcessor& cp, u32 swap) {
     return;
   }
 
+  const u64 retire_sub =
+      std::max(cp.GetCompletedSubmission(),
+               cp.GetCurrentSubmission() > 0 ? (cp.GetCurrentSubmission() - 1) : 0);
   const bool have_scaled = !s.start_scaled_copies.empty();
-  if (!o.start_resolve_buf.Ensure(vulkan_device, range_bytes) ||
-      !o.start_tex_buf.Ensure(vulkan_device, tex_bytes) ||
-      (have_scaled && !o.start_scaled_buf.Ensure(vulkan_device, scaled_bytes))) {
+  if (!o.start_resolve_buf.Ensure(vulkan_device, range_bytes, &o.retired_buffers, retire_sub) ||
+      !o.start_tex_buf.Ensure(vulkan_device, tex_bytes, &o.retired_buffers, retire_sub) ||
+      (have_scaled &&
+       !o.start_scaled_buf.Ensure(vulkan_device, scaled_bytes, &o.retired_buffers, retire_sub))) {
     return;
   }
 
@@ -1470,6 +1525,7 @@ void ResetTick(KeptTick& t, u32 swap, u64 first_frame) {
   t.pool_reset = false;
   t.readback_destroyed = false;
   t.texture_destroyed = false;
+  t.rt_destroyed = false;
   t.swap_tail_set = false;
   t.swap_tail_list = 0;
   t.swap_tail_elements = 0;
@@ -1561,7 +1617,7 @@ void CloseTick(VulkanCommandProcessor* cp, u32 swap) {
     if (t.swap != swap) {
       s.caps[t.swap % kCaptureSlots].swap = UINT32_MAX;
     } else if (neutral::CarryAllowed(false, false, t.cache_clear) && !t.pool_reset &&
-               !t.texture_destroyed) {
+               !t.texture_destroyed && !t.rt_destroyed) {
       CarryTick(cp, t, swap);
     }
     s.hold.BeginHold();
@@ -2072,13 +2128,16 @@ bool TakeStartSave(VulkanCommandProcessor& cp, VkCommandBuffer cmd) {
 
   BarrierBatch barriers(sc.buf_barriers, sc.img_barriers);
 
-  // Pre-copy barriers: make prior writes visible to transfer reads and protect staging buffers.
+  // Pre-copy barriers: make prior writes visible to transfer reads and protect staging buffers
+  // against both WAR (previous rewind read) and WAW (previous stood-down TakeStartSave write).
+  constexpr VkAccessFlags kStagingPreSrcAccess =
+      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   if (have_ranges) {
     barriers.PushBuffer(shm_buf, 0, VK_WHOLE_SIZE, shm_rw_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         shm_write_access, VK_ACCESS_TRANSFER_READ_BIT);
     barriers.PushBuffer(o.start_resolve_buf.buffer, 0, VK_WHOLE_SIZE,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                        kStagingPreSrcAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
   }
   if (have_scaled) {
     barriers.PushBuffer(scaled_buf, 0, VK_WHOLE_SIZE, scaled_rw_stages,
@@ -2086,11 +2145,11 @@ bool TakeStartSave(VulkanCommandProcessor& cp, VkCommandBuffer cmd) {
                         VK_ACCESS_TRANSFER_READ_BIT);
     barriers.PushBuffer(o.start_scaled_buf.buffer, 0, VK_WHOLE_SIZE,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                        kStagingPreSrcAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
   }
   if (have_texs) {
     barriers.PushBuffer(o.start_tex_buf.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, kStagingPreSrcAccess,
                         VK_ACCESS_TRANSFER_WRITE_BIT);
     sc.barrier_dedup.clear();
     for (const StartTexRec& x : s.start_tex) {
@@ -2232,7 +2291,7 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
       ps.block = PassBlock::kCacheClear;
       return false;
     }
-    if (tk.pool_reset || tk.readback_destroyed || tk.texture_destroyed) {
+    if (tk.pool_reset || tk.readback_destroyed || tk.texture_destroyed || tk.rt_destroyed) {
       ps.block = PassBlock::kObjects;
       return false;
     }
@@ -2436,7 +2495,10 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
       };
 
       for (const RtUseRec& use : tk.rt_uses) {
-        if (use.image == VK_NULL_HANDLE) continue;
+        if (use.image == VK_NULL_HANDLE) {
+          ps.block = PassBlock::kObjects;
+          return false;
+        }
         const LiveRtInfo* live = nullptr;
         for (const LiveRtInfo& lr : sc.live_rts) {
           if (lr.image == use.image) {
@@ -2445,7 +2507,8 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
           }
         }
         if (!live || live->current_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-          continue;
+          ps.block = PassBlock::kObjects;
+          return false;
         }
 
         PassState::RtEntry re{};
@@ -2514,11 +2577,17 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
       }
     }
 
-    // 7) Ensure end-save staging buffers.
-    if (!o.end_resolve_buf.Ensure(vulkan_device, ps.shm_bytes) ||
-        (!ps.scaled_copies.empty() && !o.end_scaled_buf.Ensure(vulkan_device, ps.scaled_bytes)) ||
-        !o.end_tex_buf.Ensure(vulkan_device, ps.tex_bytes) ||
-        (ps.save_edram && !o.end_edram_buf.Ensure(vulkan_device, ps.edram_bytes))) {
+    // 7) Ensure end-save staging buffers (deferring any replaced allocations safely).
+    const u64 retire_sub =
+        std::max(cp.GetCompletedSubmission(),
+                 cp.GetCurrentSubmission() > 0 ? (cp.GetCurrentSubmission() - 1) : 0);
+    if (!o.end_resolve_buf.Ensure(vulkan_device, ps.shm_bytes, &o.retired_buffers, retire_sub) ||
+        (!ps.scaled_copies.empty() &&
+         !o.end_scaled_buf.Ensure(vulkan_device, ps.scaled_bytes, &o.retired_buffers,
+                                  retire_sub)) ||
+        !o.end_tex_buf.Ensure(vulkan_device, ps.tex_bytes, &o.retired_buffers, retire_sub) ||
+        (ps.save_edram &&
+         !o.end_edram_buf.Ensure(vulkan_device, ps.edram_bytes, &o.retired_buffers, retire_sub))) {
       ps.block = PassBlock::kObjects;
       return false;
     }
@@ -2550,13 +2619,15 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
 
   // ---- Phase A (first pass only): End-of-tick save ----
   if (is_first_pass) {
+    constexpr VkAccessFlags kStagingPreSrcAccess =
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (have_ranges) {
       barriers.PushBuffer(shm_buf, 0, VK_WHOLE_SIZE, shm_rw_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_TRANSFER_READ_BIT);
       barriers.PushBuffer(o.end_resolve_buf.buffer, 0, VK_WHOLE_SIZE,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                          kStagingPreSrcAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
     }
     if (have_scaled) {
       barriers.PushBuffer(scaled_buf, 0, VK_WHOLE_SIZE, scaled_rw_stages,
@@ -2565,7 +2636,7 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
                           VK_ACCESS_TRANSFER_READ_BIT);
       barriers.PushBuffer(o.end_scaled_buf.buffer, 0, VK_WHOLE_SIZE,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                          kStagingPreSrcAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
     }
     if (ps.save_edram) {
       barriers.PushBuffer(ps.edram_buffer, 0, VK_WHOLE_SIZE,
@@ -2576,12 +2647,12 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_TRANSFER_READ_BIT);
       barriers.PushBuffer(o.end_edram_buf.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, kStagingPreSrcAccess,
                           VK_ACCESS_TRANSFER_WRITE_BIT);
     }
     if (have_tex_save) {
       barriers.PushBuffer(o.end_tex_buf.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, kStagingPreSrcAccess,
                           VK_ACCESS_TRANSFER_WRITE_BIT);
       sc.barrier_dedup.clear();
       for (const PassState::TexEntry& te : ps.textures) {
@@ -2685,14 +2756,17 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
                         VK_ACCESS_TRANSFER_WRITE_BIT);
   }
   if (ps.save_edram) {
-    barriers.PushBuffer(
-        ps.edram_buffer, 0, VK_WHOLE_SIZE,
-        is_first_pass
-            ? VK_PIPELINE_STAGE_TRANSFER_BIT
-            : (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        is_first_pass ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_WRITE_BIT,
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    constexpr VkPipelineStageFlags kEdramAllStages =
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr VkAccessFlags kEdramAllAccess =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barriers.PushBuffer(ps.edram_buffer, 0, VK_WHOLE_SIZE,
+                        is_first_pass ? VK_PIPELINE_STAGE_TRANSFER_BIT : kEdramAllStages,
+                        kEdramAllStages,
+                        is_first_pass ? VK_ACCESS_TRANSFER_READ_BIT : kEdramAllAccess,
+                        kEdramAllAccess);
   }
 
   // Textures: rewind those with needs_start_rewind; layout/memory barrier for the rest.
@@ -3128,6 +3202,9 @@ void OnBeginSubmission(VulkanCommandProcessor& cp) {
   s.obj.vulkan_device = dev;
   s.openings.BeginOpening();
   (void)s.hold.EndIfComplete([&] { return ArePassFencesComplete(dev); }, s.tick_kept, s.tick.lists);
+  if (!s.obj.retired_buffers.empty()) {
+    s.obj.ReclaimRetiredBuffers(dev, cp.GetCompletedSubmission(), ArePassFencesComplete(dev));
+  }
   if (!s.tick_started) {
     StartTick(cp);
   }
@@ -3388,7 +3465,10 @@ void NoteRenderTargetDestroyed(VkImage image) {
   }
   if (s.tick_kept) {
     for (RtUseRec& rec : s.tick.rt_uses) {
-      if (rec.image == image) rec.image = VK_NULL_HANDLE;
+      if (rec.image == image) {
+        rec.image = VK_NULL_HANDLE;
+        s.tick.rt_destroyed = true;
+      }
     }
   }
 }

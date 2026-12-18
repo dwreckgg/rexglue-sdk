@@ -855,3 +855,37 @@ REX_TEST_CASE("Vulkan unlocked PlanVulkanScaledCopies clips sparse allocations a
     CHECK(copies.empty());
   }
 }
+
+REX_TEST_CASE("Vulkan unlocked SanitizeStageAccess and retired buffer reclaim gates",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+
+  // VUID-vkCmdPipelineBarrier-{src,dst}AccessMask-02815/02816: TOP/BOTTOM/empty stages clear access.
+  static_assert(vk_detail::SanitizeStageAccess(0, VK_ACCESS_MEMORY_WRITE_BIT) == 0);
+  static_assert(vk_detail::SanitizeStageAccess(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                               VK_ACCESS_TRANSFER_READ_BIT) == 0);
+  static_assert(vk_detail::SanitizeStageAccess(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                               VK_ACCESS_TRANSFER_WRITE_BIT) == 0);
+  static_assert(vk_detail::SanitizeStageAccess(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                               VK_ACCESS_TRANSFER_WRITE_BIT) ==
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+
+  CHECK(vk_detail::SanitizeStageAccess(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT) == 0);
+  CHECK(vk_detail::SanitizeStageAccess(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                       VK_ACCESS_SHADER_WRITE_BIT) == 0);
+  CHECK(vk_detail::SanitizeStageAccess(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) ==
+        (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
+
+  // Retired staging buffers must wait for BOTH the real submission watermark AND pass fences.
+  static_assert(!vk_detail::CanReclaimRetiredBuffer(10, 9, true));
+  static_assert(!vk_detail::CanReclaimRetiredBuffer(10, 10, false));
+  static_assert(vk_detail::CanReclaimRetiredBuffer(10, 10, true));
+  static_assert(vk_detail::CanReclaimRetiredBuffer(10, 12, true));
+
+  CHECK_FALSE(vk_detail::CanReclaimRetiredBuffer(5, 4, true));
+  CHECK_FALSE(vk_detail::CanReclaimRetiredBuffer(5, 5, false));
+  CHECK(vk_detail::CanReclaimRetiredBuffer(5, 5, true));
+  CHECK(vk_detail::CanReclaimRetiredBuffer(5, 8, true));
+}
