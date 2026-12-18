@@ -133,6 +133,7 @@ bool ShutdownRequested() { return g_shutdown_requested.load(std::memory_order_ac
 namespace {
 std::atomic<uint64_t> g_presented_count{0};
 std::atomic<int32_t> g_active_rate{60};
+std::atomic<bool> g_stood_down{false};
 }  // namespace
 
 uint64_t PresentedCount() { return g_presented_count.load(std::memory_order_relaxed); }
@@ -141,6 +142,15 @@ void AddPresentedCount(uint64_t delta) { g_presented_count.fetch_add(delta, std:
 
 int32_t ActiveRate() { return g_active_rate.load(std::memory_order_relaxed); }
 
-void SetActiveRate(int32_t rate) { g_active_rate.store(rate, std::memory_order_relaxed); }
+void SetActiveRate(int32_t rate) {
+  g_active_rate.store(rate, std::memory_order_relaxed);
+  if (rate == 60) {
+    g_stood_down.store(false, std::memory_order_relaxed);
+  }
+}
+
+bool StoodDown() { return g_stood_down.load(std::memory_order_relaxed); }
+
+void SetStoodDown(bool stood_down) { g_stood_down.store(stood_down, std::memory_order_relaxed); }
 
 }  // namespace rex::gpu::unlocked

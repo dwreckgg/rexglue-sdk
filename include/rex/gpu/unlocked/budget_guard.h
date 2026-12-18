@@ -20,10 +20,12 @@ struct BudgetConfig {
   double rise_alpha = 0.35;              // fast EWMA rise on load spikes
   double fall_alpha = 0.10;              // smooth EWMA fall on recovery
   double skip_decay = 0.99;              // gentle decay of pass estimate while skipped
-  double wait_bump_threshold_ms = 2.0;   // hold_wait above this triggers immediate cooldown or multi-pass step-down
-  uint32_t wait_cooldown_ticks = 4;      // ticks to skip immediately after a single-pass hold_wait stall
-  uint32_t multi_backoff_ticks = 60;     // ticks to cap multi-pass extra count after a multi-pass hold_wait
-  uint32_t probe_interval = 60;          // re-probe once per 60 skipped ticks if real frame has room
+  double wait_bump_threshold_ms = 2.0;        // single-pass hold_wait above this triggers immediate cooldown
+  double multi_wait_bump_threshold_ms = 1.0;  // multi-pass hold_wait above this steps down max_extra_cap_
+  uint32_t wait_cooldown_ticks = 4;           // ticks to skip immediately after a single-pass hold_wait stall
+  uint32_t multi_backoff_ticks = 120;         // initial ticks to cap multi-pass extra count after a multi-pass hold_wait
+  uint32_t multi_backoff_max_ticks = 600;     // maximum exponential backoff ticks (10 s) for repeated multi-pass overruns
+  uint32_t probe_interval = 60;               // re-probe once per 60 skipped ticks if real frame has room
 };
 
 class BudgetGuard {
@@ -42,7 +44,12 @@ class BudgetGuard {
     last_extra_ = 1;
     max_extra_cap_ = 3;
     multi_backoff_ = 0;
+    multi_backoff_level_ = 0;
   }
+
+  // Called when entering an active fight scene (scene gate false -> true) so stale estimates from
+  // menus, loading screens, or a lighter previous stage never cause a cold-start overshoot.
+  void OnSceneEnter() { Reset(); }
 
   void ObserveReal(double real_gpu_ms) {
     if (!(real_gpu_ms >= 0.0) || !std::isfinite(real_gpu_ms)) return;
@@ -61,7 +68,9 @@ class BudgetGuard {
     last_extra_ = extra_count == 0 ? 1u : extra_count;
     if (multi_backoff_ > 0) {
       --multi_backoff_;
-      if (multi_backoff_ == 0) max_extra_cap_ = 3;
+      if (multi_backoff_ == 0 && max_extra_cap_ < 3u) {
+        ++max_extra_cap_;
+      }
     }
   }
 
@@ -101,12 +110,18 @@ class BudgetGuard {
 
   // Immediate backpressure when the next kept tick had to wait on the previous pass's fence.
   void NoteHoldWait(double wait_ms) {
-    if (!(wait_ms >= cfg_.wait_bump_threshold_ms) || !std::isfinite(wait_ms)) return;
+    const double threshold = last_extra_ > 1 ? cfg_.multi_wait_bump_threshold_ms : cfg_.wait_bump_threshold_ms;
+    if (!(wait_ms >= threshold) || !std::isfinite(wait_ms)) return;
     ++hold_wait_bumps_;
     if (last_extra_ > 1) {
-      // Multi-pass overran: step down max_extra_cap_ (e.g. 3->2 or 2->1) instead of dropping to 60 fps.
+      // Multi-pass overran: step down max_extra_cap_ (e.g. 3->2 or 2->1) instead of dropping to 60 fps,
+      // with exponential backoff so a heavy stage doesn't stall every second re-testing an unsustainable tier.
       max_extra_cap_ = std::min(max_extra_cap_, last_extra_ - 1u);
-      multi_backoff_ = std::max(multi_backoff_, cfg_.multi_backoff_ticks);
+      const uint32_t shift = std::min<uint32_t>(multi_backoff_level_, 4u);
+      const uint32_t scaled = cfg_.multi_backoff_ticks << shift;
+      const uint32_t backoff = std::min<uint32_t>(scaled, cfg_.multi_backoff_max_ticks);
+      multi_backoff_ = std::max(multi_backoff_, backoff);
+      if (multi_backoff_level_ < 4u) ++multi_backoff_level_;
       if (have_pass_) {
         replay_est_ms_ += wait_ms * 0.5;
       }
@@ -126,8 +141,13 @@ class BudgetGuard {
   uint32_t AllowedExtraPasses(uint32_t target_extra) const {
     if (target_extra == 0) return 0;
     if (cooldown_ > 0) return 0;
-    // Before we have both estimates, allow 1 warm-up probe pass to measure actual GPU cost.
-    if (!have_real_ || !have_pass_) return 1;
+    // Before we have both estimates, allow 1 warm-up probe pass to measure actual GPU cost —
+    // unless we already observed a heavy real fight frame (e.g. cold GPU boost clock) that leaves
+    // no plausible room for even one full replay pass.
+    if (!have_real_ || !have_pass_) {
+      if (have_real_ && real_est_ms_ * 1.85 + cfg_.margin_one_ms > cfg_.tick_ms) return 0;
+      return 1;
+    }
 
     const double avail_one = cfg_.tick_ms - cfg_.margin_one_ms - real_est_ms_ - start_est_ms_;
     if (pass_est_ms_ <= avail_one) {
@@ -191,6 +211,7 @@ class BudgetGuard {
   uint32_t last_extra_ = 1;
   uint32_t max_extra_cap_ = 3;
   uint32_t multi_backoff_ = 0;
+  uint32_t multi_backoff_level_ = 0;
   uint64_t skips_ = 0;
   uint64_t hold_wait_bumps_ = 0;
 };

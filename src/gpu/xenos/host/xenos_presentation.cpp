@@ -113,7 +113,8 @@ bool XenosPresentation::CanPresentDirectly() const {
                           .has_overlay = draw_data_ != nullptr,
                           .present_vsync = driver_.IsPresentVSyncEnabled(),
                           .frame_limit = driver_.GetFrameLimit(),
-                          .active_rate = unlocked::ActiveRate()});
+                          .active_rate = unlocked::ActiveRate(),
+                          .unlocked_stood_down = unlocked::StoodDown()});
 }
 
 void XenosPresentation::StopDirectPresent() {

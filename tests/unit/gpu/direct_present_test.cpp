@@ -257,6 +257,14 @@ REX_TEST_CASE("direct present needs every condition", "[gpu][direct_present]") {
   STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.frame_limit = 30.0}));
   STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.active_rate = 120}));
   STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.active_rate = 0}));
+  STATIC_REQUIRE(IsDirectPresent(PresentRoute{.active_rate = 120, .unlocked_stood_down = true}));
+  STATIC_REQUIRE(IsDirectPresent(PresentRoute{.active_rate = 0, .unlocked_stood_down = true}));
+  STATIC_REQUIRE_FALSE(IsDirectPresent(
+      PresentRoute{.has_overlay = true, .active_rate = 0, .unlocked_stood_down = true}));
+  STATIC_REQUIRE_FALSE(IsDirectPresent(
+      PresentRoute{.present_vsync = true, .active_rate = 0, .unlocked_stood_down = true}));
+  STATIC_REQUIRE_FALSE(IsDirectPresent(
+      PresentRoute{.frame_limit = 60.0, .active_rate = 0, .unlocked_stood_down = true}));
 }
 
 #if REX_PLATFORM_WIN32
@@ -352,6 +360,37 @@ REX_TEST_CASE("predicted frames are never presented by the guest thread",
     f.Swap();
     f.Present();
     f.CheckOnePaint(true, false, 2);
+  }
+  SECTION("when unlocked stands down in pause or menus, direct present resumes cleanly") {
+    rex::gpu::unlocked::SetActiveRate(0);
+    rex::gpu::unlocked::SetStoodDown(true);
+    f.Present();
+    f.presenter().Take();
+    // Paused / menu: real frames present directly on the guest thread.
+    f.Swap();
+    f.Present();
+    f.CheckOnePaint(true, false, 1);
+
+    // Entering a fight switches back to the present thread before predicted frames arrive.
+    rex::gpu::unlocked::SetStoodDown(false);
+    f.Present();
+    f.presenter().Take();
+    f.Swap(false);
+    CHECK(f.presenter().Take().empty());
+    f.Present();
+    f.CheckOnePaint(false, true, 2);
+    f.Swap(true);
+    CHECK(f.presenter().Take().empty());
+    f.Present();
+    f.CheckOnePaint(false, true, 3);
+
+    // Pausing again returns to direct present cleanly.
+    rex::gpu::unlocked::SetStoodDown(true);
+    f.Present();
+    f.CheckOnePaint(false, false, 3);
+    f.Swap();
+    f.Present();
+    f.CheckOnePaint(true, false, 4);
   }
 }
 

@@ -29,6 +29,18 @@ inline constexpr uint64_t kRangeCap = 256ull << 20;  // bytes per tick (mx@9d961
 // A tick's saved bytes are allowed up to and including the cap.
 constexpr bool RangeBytesAllowed(uint64_t bytes) { return bytes <= kRangeCap; }
 
+// Geometric growth for D3D12 unit save/start/ring buffers (1.5x, rounded up to 1 MiB) so
+// expanding working sets at 3x/4x scale do not trigger repeated linear 1 MiB reallocations.
+inline constexpr uint64_t kUnitBufferAlign = 1ull << 20;
+constexpr uint64_t GrowBufferBytes(uint64_t current, uint64_t needed) {
+  if (needed == 0 || current >= needed) return current;
+  const uint64_t rounded = (needed + kUnitBufferAlign - 1) & ~(kUnitBufferAlign - 1);
+  if (current == 0) return rounded;
+  const uint64_t geom = current + (current >> 1);
+  const uint64_t geom_rounded = (geom + kUnitBufferAlign - 1) & ~(kUnitBufferAlign - 1);
+  return rounded > geom_rounded ? rounded : geom_rounded;
+}
+
 struct GuestRange {
   uint32_t address = 0;
   uint32_t length = 0;
@@ -118,6 +130,12 @@ inline uint32_t CountMissingTextures(const std::vector<TexKey>& have, const std:
   }
   return missing;
 }
+
+// A texture destination that begins the tick in D3D12_RESOURCE_STATE_COPY_DEST (freshly created in
+// D3D12TextureCache during tick N) had no readable content at StartTick(N) and is overwritten in
+// full by LoadTextureData before its first transition to a shader-readable state, so it needs no
+// start-save rewind before replaying tick N.
+constexpr bool TexNeedsStartRewind(bool starts_in_copy_dest) { return !starts_in_copy_dest; }
 
 // Review fix round 1 (I1): tick N's texture start set is every destination of tick N-1 (`newer`), then each one of
 // tick N-2 (`older`) not already in it, as the ranges use N-2 and N-1 (a title alternating two frontbuffers loads each

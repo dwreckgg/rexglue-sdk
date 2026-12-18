@@ -283,8 +283,9 @@ struct TexItem {
   D3D12_RESOURCE_STATES start = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES end = D3D12_RESOURCE_STATE_COMMON;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
-  uint64_t start_offset = 0;  // (4b-ii) its start copy's footprint offset in the start buffer
-  uint64_t bytes = 0;         // Task 5b: GetCopyableFootprints' total (the copy_mb tally)
+  uint64_t start_offset = 0;       // (4b-ii) its start copy's footprint offset in the start buffer
+  uint64_t bytes = 0;              // Task 5b: GetCopyableFootprints' total (the copy_mb tally)
+  bool needs_start_rewind = true;  // false when x.start == COPY_DEST (newly created in tick N)
 };
 
 // B3b: an RT (or the EDRAM buffer) the pass saves whole (or owned row band for single-sampled color RTs).
@@ -508,6 +509,11 @@ struct UnitState {
   // Batch 4: adaptive GPU/CPU budget guard and per-tick pass count ring (for normalizing multi-pass GPU time).
   neutral::BudgetGuard guard;
   uint32_t pass_extra_ring[16] = {};
+  uint32_t fight_tick_ring[16] = {
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+  bool in_fight = false;
+  uint32_t fight_enter_swap = 0;
   uint32_t guard_drained_to = 0;
   uint32_t last_scale_area = 0;  // reset guard on scale change
   // Batch 4: track RTs that were covered-cleared-first in tick N-1 so we only elide save/restore for steady-state
@@ -1478,11 +1484,19 @@ void GpuHarvest(D3D12CommandProcessor& cp) {
   if (go.cal.gpu_freq > 0) {
     const double ms_per_tick = 1000.0 / double(go.cal.gpu_freq);
     dev::Gpu().ledger.DrainCompletedForGuard(
-        [&](uint32_t, uint64_t real_ticks) { s.guard.ObserveReal(double(real_ticks) * ms_per_tick); },
+        [&](uint32_t tick, uint64_t real_ticks) {
+          // Only feed fight-scene real GPU durations from the current fight into BudgetGuard so
+          // lightweight menu/loading frames or prior stages never pollute real_est_ms_.
+          if (s.in_fight && tick >= s.fight_enter_swap && s.fight_tick_ring[tick & 15u] == tick) {
+            s.guard.ObserveReal(double(real_ticks) * ms_per_tick);
+          }
+        },
         [&](uint32_t tick, uint64_t pass_ticks, uint64_t start_ticks) {
-          const uint32_t extra = s.pass_extra_ring[tick & 15u];
-          s.guard.ObservePass(double(pass_ticks) * ms_per_tick, double(start_ticks) * ms_per_tick,
-                              extra ? extra : 1u);
+          if (s.in_fight && tick >= s.fight_enter_swap) {
+            const uint32_t extra = s.pass_extra_ring[tick & 15u];
+            s.guard.ObservePass(double(pass_ticks) * ms_per_tick, double(start_ticks) * ms_per_tick,
+                                extra ? extra : 1u);
+          }
         });
   }
 }
@@ -1629,6 +1643,12 @@ void StartTick(D3D12CommandProcessor& cp) {
     s.last_scale_area = area;
     s.guard.Reset();
   }
+  if (!s.in_fight) {
+    s.in_fight = true;
+    s.fight_enter_swap = swap;
+    s.guard.OnSceneEnter();
+  }
+  s.fight_tick_ring[swap & 15u] = swap;
   // The hold's decisions are HoldMachine::StartKeptTick's: the fence is asked only while holding, the wait only when
   // the pass is not complete.
   const neutral::HoldStart held = s.hold.StartKeptTick(
@@ -1911,12 +1931,13 @@ ID3D12GraphicsCommandList* PassList(size_t i, ID3D12GraphicsCommandList1** out_l
   return o.lists[i].Get();
 }
 
-// A unit buffer of at least `bytes` (rounded up to 1 MiB), grown only when the last user is complete (see PassObjects).
+// A unit buffer of at least `bytes` (geometric 1.5x growth rounded up to 1 MiB), grown only when the last user is
+// complete (see PassObjects).
 bool EnsureBuffer(UnitBuffer& b, uint64_t bytes, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES initial) {
   if (!bytes || b.size >= bytes) return true;
+  const uint64_t rounded = neutral::GrowBufferBytes(b.size, bytes);
   b.resource.Reset();
   b.size = 0;
-  const uint64_t rounded = (bytes + (1ull << 20) - 1) & ~((1ull << 20) - 1);
   D3D12_HEAP_PROPERTIES heap = {};
   heap.Type = type;
   D3D12_RESOURCE_DESC desc = {};
@@ -3212,23 +3233,39 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   // (4b-ii) the start save's coverage (M4): every range and texture destination of this tick inside it.
   const bool have_start = s.start_swap == swap;
   uint32_t missing_ranges = 0, missing_texs = 0, missing_scaled = 0;
+  uint32_t first_missing_tex_start = 0, first_missing_tex_end = 0;
+  bool need_start_texs = false;
   if (have_start) {
     missing_ranges = neutral::CountUncoveredRanges(s.start_ranges, sc.ranges);
     // Task 5b: the scaled extents inside the start save's, and none of its bytes left out (clip or refusal there).
     missing_scaled = neutral::CountUncoveredRanges(s.start_scaled, sc.scaled);
     if (!sc.scaled.empty() && s.start_scaled_incomplete && missing_scaled == 0) missing_scaled = 1;
     // Fix round 1 (I2): the tested neutral rule (pass_rules.h FindTexture / CountMissingTextures).
+    // Newly created D3D12TextureCache textures start the tick in COPY_DEST (never readable before LoadTextureData
+    // fills the full subresource) and did not exist at StartTick, so they need no start-save rewind.
     const size_t hcap = s.keys_have.capacity(), ncap = s.keys_need.capacity();
     s.keys_have.clear();
     for (const StartTex& st : s.start_tex) s.keys_have.push_back(neutral::TexKey{uintptr_t(st.resource.Get()), st.sub});
     s.keys_need.clear();
-    for (const TexItem& x : sc.texs) s.keys_need.push_back(neutral::TexKey{uintptr_t(x.resource), x.sub});
+    for (TexItem& x : sc.texs) {
+      x.needs_start_rewind = neutral::TexNeedsStartRewind(x.start == D3D12_RESOURCE_STATE_COPY_DEST);
+      if (x.needs_start_rewind) {
+        s.keys_need.push_back(neutral::TexKey{uintptr_t(x.resource), x.sub});
+      }
+    }
     Grew(s.keys_have, hcap);
     Grew(s.keys_need, ncap);
+    need_start_texs = !s.keys_need.empty();
     missing_texs = neutral::CountMissingTextures(s.keys_have, s.keys_need);
-    for (size_t i = 0; i < sc.texs.size(); ++i) {
-      const size_t at = neutral::FindTexture(s.keys_have, s.keys_need[i]);
-      if (at != neutral::kNoTexture) sc.texs[i].start_offset = s.start_tex[at].footprint.Offset;
+    for (TexItem& x : sc.texs) {
+      if (!x.needs_start_rewind) continue;
+      const size_t at = neutral::FindTexture(s.keys_have, neutral::TexKey{uintptr_t(x.resource), x.sub});
+      if (at != neutral::kNoTexture) {
+        x.start_offset = s.start_tex[at].footprint.Offset;
+      } else if (first_missing_tex_start == 0 && first_missing_tex_end == 0) {
+        first_missing_tex_start = uint32_t(x.start);
+        first_missing_tex_end = uint32_t(x.end);
+      }
     }
   }
   // The rest of m3's order (unmapped RT write, no start save, uncovered start save, range cap), then the checks only
@@ -3254,7 +3291,8 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
       } else if (missing_scaled) {
         std::snprintf(text, text_size, "start save missing scaled %u", missing_scaled);  // Task 5b
       } else {
-        std::snprintf(text, text_size, "start save missing texture %u", missing_texs);
+        std::snprintf(text, text_size, "start save missing texture %u (start=0x%x end=0x%x)", missing_texs,
+                      first_missing_tex_start, first_missing_tex_end);
       }
       return PassBlock::kStartSaveMissing;
     case PassBlock::kRangeCap:
@@ -3272,7 +3310,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   ID3D12Resource* start_resolve = o.start_resolve.resource.Get();
   ID3D12Resource* start_texture = o.start_texture.resource.Get();
   ID3D12Resource* start_scaled = o.start_scaled.resource.Get();  // Task 5b
-  if ((!sc.ranges.empty() && !start_resolve) || (!sc.texs.empty() && !start_texture) ||
+  if ((!sc.ranges.empty() && !start_resolve) || (need_start_texs && !start_texture) ||
       (!sc.scaled.empty() && !start_scaled)) {
     return block(PassBlock::kNoStartSave, "no start save");
   }
@@ -3375,11 +3413,13 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   constexpr D3D12_RESOURCE_STATES kSrc = D3D12_RESOURCE_STATE_COPY_SOURCE, kDst = D3D12_RESOURCE_STATE_COPY_DEST,
                                   kCommon = D3D12_RESOURCE_STATE_COMMON;
   // Per (texture, record subresource) once: the batch must not name a subresource twice.
-  auto tex_barriers = [&](bool use_end, D3D12_RESOURCE_STATES target, bool to_target) {
+  auto tex_barriers = [&](bool use_end, D3D12_RESOURCE_STATES target, bool to_target, bool rewind_only = false) {
     for (size_t i = 0; i < sc.texs.size(); ++i) {
       const TexItem& x = sc.texs[i];
+      if (rewind_only && !x.needs_start_rewind) continue;
       bool dup = false;
       for (size_t j = 0; j < i && !dup; ++j) {
+        if (rewind_only && !sc.texs[j].needs_start_rewind) continue;
         dup = sc.texs[j].resource == x.resource && sc.texs[j].state_sub == x.state_sub;
       }
       if (dup) continue;
@@ -3418,8 +3458,8 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
       ScaledBufBarriers(sc, false, kDst, true);
       PushTransition(sc.to, start_scaled, kAll, kCommon, kSrc);
     }
-    if (have_texs) {
-      tex_barriers(false, kDst, true);
+    if (need_start_texs) {
+      tex_barriers(false, kDst, true, true);
       PushTransition(sc.to, start_texture, kAll, kCommon, kSrc);
     }
     FlushBarriers(l, sc.to);
@@ -3435,6 +3475,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
                 RecordScaledCopies(l, sc, start_scaled, true, true));
     }
     for (const TexItem& x : sc.texs) {
+      if (!x.needs_start_rewind) continue;
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = x.footprint;
       fp.Offset = x.start_offset;  // the same description, so the same layout at the start copy's offset
       TexCopy(l, x.resource, x.sub, start_texture, fp, true);
@@ -3448,8 +3489,8 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
       ScaledBufBarriers(sc, false, kDst, false);
       PushTransition(sc.to, start_scaled, kAll, kSrc, kCommon);
     }
-    if (have_texs) {
-      tex_barriers(false, kDst, false);
+    if (need_start_texs) {
+      tex_barriers(false, kDst, false, true);
       PushTransition(sc.to, start_texture, kAll, kSrc, kCommon);
     }
     FlushBarriers(l, sc.to);
@@ -4275,6 +4316,10 @@ void Start(D3D12CommandProcessor& cp) {
   }
   const int rate_num = l.rate == neutral::Rate::k240 ? 240 : (l.rate == neutral::Rate::kUnlocked ? 0 : (l.enabled ? 120 : 60));
   neutral::SetActiveRate(rate_num);
+  neutral::SetStoodDown(l.enabled);  // starts in menus/boot: allow direct present until a fight begins
+  if (l.enabled) {
+    if (ID3D12Device* dev = CpAccess::Device(cp)) EnsureObjects(dev);
+  }
   REXGPU_INFO("unlocked: rate={}", rate_num);
   // B3a: the exit line's writer at the shutdown start (ReXApp::OnDestroy, before the app's OnShutdown and its watchdog).
   neutral::SetShutdownWriter(&ShutdownStart);
@@ -4440,7 +4485,16 @@ PassResult MakePredicted(const Context& ctx, float t) {
   StandDown reason = StandDown::kScene;
   if (before_from) {
     ++s.counts.before_from;
+    s.in_fight = false;
+    neutral::SetStoodDown(true);
   } else if (gate) {
+    if (!s.in_fight) {
+      s.in_fight = true;
+      s.fight_enter_swap = swap;
+      s.guard.OnSceneEnter();
+    }
+    s.fight_tick_ring[swap & 15u] = swap;
+    neutral::SetStoodDown(false);
     if (s.counts.fight_ticks > 0) {
       if (s.last_tick_presented_any) {
         s.current_gap = 0;
@@ -4455,6 +4509,8 @@ PassResult MakePredicted(const Context& ctx, float t) {
     if (DryMode() && reason == StandDown::kNone) s.last_tick_presented_any = true;
   } else {
     ClearPendingPresents();
+    s.in_fight = false;
+    neutral::SetStoodDown(true);
     s.current_gap = 0;
     s.last_tick_presented_any = false;
   }
@@ -4922,6 +4978,7 @@ void Finish(D3D12CommandProcessor& cp) {
   if (g_finished) return;
   g_finished = true;
   g_gpu_time = false;  // B3d (B1, m5): stamping stops here, before the final harvest
+  neutral::SetStoodDown(true);
   const LatchState& l = Latch();
   if (Enabled() || Dev()) {
     CountHook();

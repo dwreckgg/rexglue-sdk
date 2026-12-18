@@ -2552,6 +2552,87 @@ void TestBatch4() {
     const std::vector<uint32_t> id = {0};
     CHECK(CountReversing(vn, vp, vpp, id, id) == 1u);
   }
+  CASE("b4.budget_guard_scene_enter_and_cold_start");
+  {
+    BudgetConfig cfg;
+    cfg.multi_backoff_ticks = 10;
+    cfg.multi_backoff_max_ticks = 30;
+    BudgetGuard g(cfg);
+    // Simulate stale fast estimates + a prior skip before entering a heavy fight scene.
+    g.ObserveReal(0.4);
+    g.ObservePass(0.5, 0.02, 1);
+    CHECK(g.AllowedExtraPasses(3) == 3u);
+    g.NoteSkipped();
+    CHECK(g.skips() == 1u);
+
+    // Entering a new fight scene clears stale menu/stage estimates while keeping lifetime stats.
+    g.OnSceneEnter();
+    CHECK(!g.have_real());
+    CHECK(!g.have_pass());
+    CHECK(g.skips() == 1u);
+    CHECK(g.max_extra_cap() == 3u);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+
+    // Cold-start GPU clock ramp: real frame alone takes 10.0 ms -> do NOT probe into a stall!
+    g.ObserveReal(10.0);
+    CHECK(g.AllowedExtraPasses(3) == 0u);
+    CHECK(!g.WantStartSave(3));
+
+    // Once GPU boosts and real frame drops to 4.0 ms, allow the 1-pass warm-up probe.
+    for (int i = 0; i < 12; ++i) g.ObserveReal(4.0);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+    CHECK(g.WantStartSave(3));
+
+    // Measure 1-pass cost -> fits 180/240; test tighter multi-pass hold_wait threshold (>= 1.0 ms)
+    // and exponential backoff + single-step recovery.
+    g.ObservePass(3.2, 0.5, 1);
+    CHECK(g.AllowedExtraPasses(3) >= 2u);
+    g.NoteSubmittedExtra(3);
+    g.NoteHoldWait(1.2);  // >= 1.0 ms multi-pass stall steps down 3 -> 2
+    CHECK(g.max_extra_cap() == 2u);
+    CHECK(g.cooldown() == 0u);
+    // Backoff expires after 10 ticks -> steps up +1 (2 -> 3).
+    for (int i = 0; i < 9; ++i) g.NoteSubmittedExtra(2);
+    CHECK(g.max_extra_cap() == 2u);
+    g.NoteSubmittedExtra(2);
+    CHECK(g.max_extra_cap() == 3u);
+    // Second multi-pass stall doubles backoff (20 ticks).
+    g.NoteSubmittedExtra(3);
+    g.NoteHoldWait(1.2);
+    CHECK(g.max_extra_cap() == 2u);
+    for (int i = 0; i < 19; ++i) g.NoteSubmittedExtra(2);
+    CHECK(g.max_extra_cap() == 2u);
+    g.NoteSubmittedExtra(2);
+    CHECK(g.max_extra_cap() == 3u);
+    // Third multi-pass stall caps at multi_backoff_max_ticks (30 ticks).
+    g.NoteSubmittedExtra(3);
+    g.NoteHoldWait(1.2);
+    CHECK(g.max_extra_cap() == 2u);
+    for (int i = 0; i < 29; ++i) g.NoteSubmittedExtra(2);
+    CHECK(g.max_extra_cap() == 2u);
+    g.NoteSubmittedExtra(2);
+    CHECK(g.max_extra_cap() == 3u);
+  }
+  CASE("b4.grow_buffer_bytes");
+  {
+    constexpr uint64_t kMiB = 1ull << 20;
+    CHECK(GrowBufferBytes(0, 0) == 0u);
+    CHECK(GrowBufferBytes(4 * kMiB, 3 * kMiB) == 4 * kMiB);
+    CHECK(GrowBufferBytes(4 * kMiB, 4 * kMiB) == 4 * kMiB);
+    CHECK(GrowBufferBytes(0, 1) == 1 * kMiB);
+    CHECK(GrowBufferBytes(0, 3 * kMiB + 1) == 4 * kMiB);
+    CHECK(GrowBufferBytes(1 * kMiB, 1 * kMiB + 1) == 2 * kMiB);
+    CHECK(GrowBufferBytes(10 * kMiB, 10 * kMiB + 1) == 15 * kMiB);
+    CHECK(GrowBufferBytes(10 * kMiB, 30 * kMiB) == 30 * kMiB);
+  }
+  CASE("b4.tex_needs_start_rewind");
+  {
+    // A texture starting the tick in COPY_DEST (newly created in D3D12TextureCache) has no prior
+    // shader-readable state and is overwritten in full by LoadTextureData: needs no start-save rewind.
+    CHECK(!TexNeedsStartRewind(true));
+    // An existing texture starting in a readable state (e.g. PSR) still requires start-save coverage.
+    CHECK(TexNeedsStartRewind(false));
+  }
 }
 
 }  // namespace
