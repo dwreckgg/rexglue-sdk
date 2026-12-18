@@ -102,13 +102,6 @@ struct CpAccess {
     x = cp.texture_cache_ ? cp.texture_cache_->GetDrawResolutionScaleX() : 1;
     y = cp.texture_cache_ ? cp.texture_cache_->GetDrawResolutionScaleY() : 1;
   }
-  static void ShmUsage(const VulkanSharedMemory& shm, VkPipelineStageFlags& stage_out,
-                       VkAccessFlags& access_out) {
-    shm.GetUsageMasks(shm.last_usage_, stage_out, access_out);
-    if (shm.last_usage_ == VulkanSharedMemory::Usage::kComputeWrite) {
-      access_out |= VK_ACCESS_SHADER_WRITE_BIT;
-    }
-  }
   static void ReadbackSet(const VulkanCommandProcessor& cp, std::vector<VkBuffer>& out) {
     out.clear();
     auto add = [&](VkBuffer b) {
@@ -4514,12 +4507,15 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
 
       // Pass 0 saved RTs into staging_rt (TRANSFER_DST_OPTIMAL), while pass `extra - 1`'s
       // RecordPostPassRestore was NOT submitted: reset CPU tracking to TRANSFER_DST_OPTIMAL
-      // before recording recovery restore.
-      for (const PassState::RtEntry& re : s.pass_state.rts) {
-        if (re.staging_idx < o.staging_rt_images.size()) {
-          o.staging_rt_images[re.staging_idx].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      // before recording recovery restore (and again if recovery fails to submit).
+      auto reset_staging_to_dst = [&]() {
+        for (const PassState::RtEntry& re : s.pass_state.rts) {
+          if (re.staging_idx < o.staging_rt_images.size()) {
+            o.staging_rt_images[re.staging_idx].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          }
         }
-      }
+      };
+      reset_staging_to_dst();
 
       VkCommandPool rec_pool = o.pass_cmd_pools[pass_idx];
       bool recovered = false;
@@ -4555,6 +4551,7 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
         }
       }
       if (!recovered) {
+        reset_staging_to_dst();
         (void)WaitAllPassFences(vulkan_device);
         GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
       }
@@ -4644,6 +4641,7 @@ void OnSwapEntry(VulkanCommandProcessor& cp) {
   if (!Enabled()) return;
   ClearPendingPresents(true);
   if (neutral::ShutdownRequested()) {
+    WaitPassFencesAndResetInternal(&cp, true, false);
     g_finished = true;
     neutral::SetStoodDown(true);
     WriteRateEnabledLine();
@@ -5116,7 +5114,7 @@ void NoteMemexportRanges(const std::vector<draw_state::MemExportRange>& ranges) 
 void NoteRenderTargetUsed(VkImage image, VkFormat format, VkExtent2D extent,
                           VkSampleCountFlagBits samples, VkImageAspectFlags aspect,
                           VkImageLayout start_layout, VkImageLayout end_layout,
-                          bool covered_cleared_first, u32 owned_min_row, u32 owned_max_row) {
+                          bool covered_cleared_first, u32 clear_min_row, u32 clear_max_row) {
   if (!Enabled() || g_finished) return;
   CountHook();
   UnitState& s = St();
@@ -5137,8 +5135,8 @@ void NoteRenderTargetUsed(VkImage image, VkFormat format, VkExtent2D extent,
   rec.start_layout = start_layout;
   rec.end_layout = end_layout;
   rec.first_use = covered_cleared_first ? 1u : 2u;
-  rec.clear_min_row = owned_min_row;
-  rec.clear_max_row = owned_max_row;
+  rec.clear_min_row = clear_min_row;
+  rec.clear_max_row = clear_max_row;
   const size_t cap = t.rt_uses.capacity();
   t.rt_uses.push_back(rec);
   Grew(t.rt_uses, cap);
@@ -5244,6 +5242,20 @@ void NoteTextureDestroyed(VkImage image) {
         s.tick.texture_destroyed = true;
       }
     }
+  }
+}
+
+void NoteSamplerDestroyed(VulkanCommandProcessor& cp) {
+  if (!Enabled() || g_finished) return;
+  CountHook();
+  UnitState& s = St();
+  const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
+  if (PassInFlight() || !ArePassFencesComplete(dev)) {
+    ++s.counts.sampler_reuse;
+    WaitPassFencesAndResetInternal(&cp, false, false);
+  }
+  if (s.tick_kept) {
+    s.tick.pool_reset = true;
   }
 }
 

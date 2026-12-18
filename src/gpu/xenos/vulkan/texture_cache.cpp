@@ -750,6 +750,9 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
         --custom_border_color_sampler_count_;
       }
     }
+    if (unlocked::Enabled()) {  // unlocked
+      unlocked::NoteSamplerDestroyed(command_processor_);
+    }  // unlocked
     dfn.vkDestroySampler(device, sampler_used_first_->second.sampler, nullptr);
     if (sampler_used_first_->second.used_next) {
       sampler_used_first_->second.used_next->second.used_previous =

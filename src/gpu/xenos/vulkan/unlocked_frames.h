@@ -128,13 +128,14 @@ void NoteMemexportRanges(const std::vector<draw_state::MemExportRange>& ranges);
 void NoteRenderTargetUsed(VkImage image, VkFormat format, VkExtent2D extent,
                           VkSampleCountFlagBits samples, VkImageAspectFlags aspect,
                           VkImageLayout start_layout, VkImageLayout end_layout,
-                          bool covered_cleared_first, u32 owned_min_row, u32 owned_max_row);
+                          bool covered_cleared_first, u32 clear_min_row, u32 clear_max_row);
 void NoteRenderTargetDestroyed(VkImage image);
 void NoteEDRAMModified();
 void NoteTextureUploaded(VkImage image, VkFormat format, VkExtent3D extent, u32 mip_level,
                          u32 array_layer, VkImageAspectFlags aspect, VkImageLayout start_layout,
                          VkImageLayout end_layout, bool start_was_guest_sampled = true);
 void NoteTextureDestroyed(VkImage image);
+void NoteSamplerDestroyed(VulkanCommandProcessor& cp);
 
 void NoteReadbackReleased(VkBuffer buffer);
 void NoteDescriptorPoolReset();
