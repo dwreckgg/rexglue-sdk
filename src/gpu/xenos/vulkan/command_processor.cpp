@@ -6361,9 +6361,6 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   constexpr u32 kAllConstantBuffersMask =
       (UINT32_C(1) << SPIRVShaderTranslator::kConstantBufferCount) - 1;
   REX_ASSERT((current_constant_buffers_up_to_date_ & ~kAllConstantBuffersMask) == 0);
-  bool vertex_float_constants_updated = false;
-  size_t vertex_float_constants_bytes = 0;
-  alignas(16) u8 vertex_float_constants_cpu[kMaxFloatConstantsSize];
   if ((current_constant_buffers_up_to_date_ & kAllConstantBuffersMask) != kAllConstantBuffersMask) {
     // At least one dynamic UBO offset changes, so set 1 must be rebound with updated offsets.
     current_graphics_descriptor_sets_bound_up_to_date_ &=
@@ -6412,8 +6409,10 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       buffer_info.range = static_cast<VkDeviceSize>(kMaxFloatConstantsSize);
       current_constant_buffer_dynamic_offsets_[SPIRVShaderTranslator::kConstantBufferFloatVertex] =
           static_cast<u32>(buffer_info.offset);
-      const bool record_vc = unlocked::Enabled();  // unlocked
-      u8* vc_cpu_dst = vertex_float_constants_cpu;
+      u8* vc_cpu_dst = unlocked::Enabled()
+                           ? unlocked::BeginVertexConstants(buffer_info.buffer, buffer_info.offset,
+                                                            float_constants_size)
+                           : nullptr;  // unlocked
       for (u32 i = 0; i < 4; ++i) {
         u64 float_constant_map_entry = current_float_constant_map_vertex_[i];
         u32 float_constant_index;
@@ -6424,15 +6423,11 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                     (float_constant_index << 2)];
           std::memcpy(mapping, src, sizeof(f32) * 4);
           mapping += sizeof(f32) * 4;
-          if (record_vc) {  // unlocked
+          if (vc_cpu_dst) {  // unlocked
             std::memcpy(vc_cpu_dst, src, sizeof(f32) * 4);
             vc_cpu_dst += sizeof(f32) * 4;
           }
         }
-      }
-      if (record_vc) {  // unlocked
-        vertex_float_constants_updated = true;
-        vertex_float_constants_bytes = static_cast<size_t>(vc_cpu_dst - vertex_float_constants_cpu);
       }
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                               << SPIRVShaderTranslator::kConstantBufferFloatVertex;
@@ -6517,13 +6512,6 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   for (u32 i = 0; i < SPIRVShaderTranslator::kConstantBufferCount; ++i) {
     constants_descriptor_set_key.buffers[i] = current_constant_buffer_infos_[i].buffer;
   }
-  if (vertex_float_constants_updated) {  // unlocked
-    const VkDescriptorBufferInfo& vc_info =
-        current_constant_buffer_infos_[SPIRVShaderTranslator::kConstantBufferFloatVertex];
-    unlocked::RecordVertexConstants(vc_info.buffer, vc_info.offset, vertex_float_constants_cpu,
-                                    vertex_float_constants_bytes,
-                                    constants_descriptor_set_key.buffers);
-  }  // unlocked
   bool write_constants = false;
   if (!(current_graphics_descriptor_set_values_up_to_date_ &
         (UINT32_C(1) << SPIRVShaderTranslator::kDescriptorSetConstants)) ||
@@ -6801,6 +6789,10 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     const bool binds_constants =
         descriptor_set_index <= SPIRVShaderTranslator::kDescriptorSetConstants &&
         descriptor_set_mask_tzcnt > SPIRVShaderTranslator::kDescriptorSetConstants;
+    if (binds_constants && unlocked::Enabled()) {  // unlocked
+      unlocked::NoteConstantsBind(deferred_command_buffer_.StreamSize(),
+                                  constants_descriptor_set_key.buffers);
+    }  // unlocked
     deferred_command_buffer_.CmdVkBindDescriptorSets(
         VK_PIPELINE_BIND_POINT_GRAPHICS,
         current_guest_graphics_pipeline_layout_->GetPipelineLayout(), descriptor_set_index,

@@ -10,16 +10,22 @@
 
 #include "rex_test.h"
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
 #include <vector>
 
+#include <rex/bit.h>
+#include <rex/gpu/unlocked/pairing.h>
+#include <rex/gpu/unlocked/pass_rules.h>
 #include "gpu/xenos/host/vulkan/vulkan_device.h"
 #include "gpu/xenos/host/vulkan/vulkan_presenter.h"
 #include "gpu/xenos/pipeline/shader/spirv_translator.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
+#include "gpu/xenos/vulkan/unlocked_frames.h"
 
 using rex::gpu::SPIRVShaderTranslator;
 using rex::gpu::vulkan::DeferredCommandBuffer;
@@ -400,6 +406,257 @@ REX_TEST_CASE("DeferredCommandBuffer ExecuteSlice replays hooks and skips querie
   CHECK(log.descriptor_binds[2].sets[0] == set_shared);
   CHECK(log.descriptor_binds[3].sets[0] == set_shared);
   CHECK(log.descriptor_binds[3].sets[1] == set_const_a);
+
+  g_mock_log = nullptr;
+}
+
+REX_TEST_CASE("Vulkan unlocked packed float constant register map unpack and repack",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_unlocked = rex::gpu::vulkan::unlocked;
+  namespace neutral = rex::gpu::unlocked;
+
+  // Build a synthetic 256-register vertex float constant file where register r holds
+  // (r*10 + 0, r*10 + 1, r*10 + 2, r*10 + 3).
+  std::array<float, 256 * 4> reg_file{};
+  for (uint32_t r = 0; r < 256; ++r) {
+    for (uint32_t k = 0; k < 4; ++k) {
+      reg_file[r * 4 + k] = static_cast<float>(r * 10 + k);
+    }
+  }
+
+  auto pack_like_update_bindings = [&](const rex::gpu::Shader::ConstantRegisterMap& cmap) {
+    std::vector<uint8_t> packed;
+    for (uint32_t i = 0; i < 4; ++i) {
+      uint64_t bits = cmap.float_bitmap[i];
+      uint32_t bit = 0;
+      while (rex::bit_scan_forward(bits, &bit)) {
+        bits &= ~(uint64_t{1} << bit);
+        const uint32_t reg = i * 64 + bit;
+        const size_t off = packed.size();
+        packed.resize(off + 16);
+        std::memcpy(packed.data() + off, &reg_file[reg * 4], 16);
+      }
+    }
+    return packed;
+  };
+
+  // Case 1: Sparse register map mixing non-predicted registers with subsets of all 7 groups
+  // (c12-15 shadow, c21-24 camera, c29-32 skinned VP, c50-53 bone0, c58-65 bones 2-3).
+  {
+    rex::gpu::Shader::ConstantRegisterMap cmap{};
+    const uint32_t active_regs[] = {
+        0,  5,  12, 13, 14, 15,  // non-pred + shadow MVP (group 6)
+        19, 21, 22, 23, 24,      // non-pred + camera VP (group 0)
+        25, 29, 30, 31, 32,      // non-pred + skinned VP (group 5)
+        40, 50, 51, 52, 53,      // non-pred + bone 0 (group 1)
+        58, 59, 60, 61,          // bone 2 (group 3; bone 1 c54-57 intentionally omitted)
+        62, 63, 64, 65,          // bone 3 (group 4)
+        70, 128, 255             // trailing non-pred registers
+    };
+    for (uint32_t r : active_regs) {
+      cmap.float_bitmap[r / 64] |= (uint64_t{1} << (r % 64));
+      ++cmap.float_count;
+    }
+
+    std::vector<uint8_t> block = pack_like_update_bindings(cmap);
+    REQUIRE(block.size() == cmap.float_count * 16);
+
+    uint32_t used = 0;
+    uint32_t packed_idx[neutral::kPredRegCount]{};
+    vk_unlocked::detail::ResolvePredPackedIndices(cmap, used, packed_idx);
+
+    // Every predicted register in active_regs must map to the exact packed float4 slot written by
+    // UpdateBindings's bit_scan_forward loop.
+    for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
+      const uint32_t reg = vk_unlocked::detail::kPredRegs[i];
+      const bool in_map = (cmap.float_bitmap[reg / 64] & (uint64_t{1} << (reg % 64))) != 0;
+      if (!in_map) {
+        CHECK((used & (1u << i)) == 0);
+        CHECK(packed_idx[i] == UINT32_MAX);
+      } else {
+        REQUIRE((used & (1u << i)) != 0);
+        REQUIRE(packed_idx[i] < cmap.float_count);
+        float unpacked[4]{};
+        std::memcpy(unpacked, block.data() + static_cast<size_t>(packed_idx[i]) * 16, 16);
+        for (uint32_t k = 0; k < 4; ++k) {
+          CHECK(unpacked[k] == reg_file[reg * 4 + k]);
+        }
+      }
+    }
+
+    // Repack predicted values for camera (group 0: bits 0..3), bone 2 (group 3: bits 12..15),
+    // and shadow MVP (group 6: bits 24..27), leaving all other registers bit-for-bit untouched.
+    std::array<uint32_t, neutral::kPredFloatCount> pred_bits{};
+    for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
+      for (uint32_t k = 0; k < 4; ++k) {
+        const float val = 9000.0f + static_cast<float>(i * 10 + k);
+        pred_bits[i * 4 + k] = std::bit_cast<uint32_t>(val);
+      }
+    }
+    const uint32_t rows_mask = 0x0000000Fu | (0xFu << 12) | (0xFu << 24);
+    const std::vector<uint8_t> orig_block = block;
+    vk_unlocked::detail::ApplyPredRowsToPackedBlock(block.data(), block.size(), rows_mask,
+                                                    packed_idx, pred_bits.data());
+
+    // Verify every slot in the packed block.
+    for (uint32_t slot = 0; slot < cmap.float_count; ++slot) {
+      int patched_pred_idx = -1;
+      for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
+        if ((rows_mask & (1u << i)) && packed_idx[i] == slot) {
+          patched_pred_idx = static_cast<int>(i);
+          break;
+        }
+      }
+      if (patched_pred_idx >= 0) {
+        float got[4]{};
+        std::memcpy(got, block.data() + static_cast<size_t>(slot) * 16, 16);
+        for (uint32_t k = 0; k < 4; ++k) {
+          CHECK(got[k] == 9000.0f + static_cast<float>(patched_pred_idx * 10 + k));
+        }
+      } else {
+        CHECK(std::memcmp(block.data() + static_cast<size_t>(slot) * 16,
+                          orig_block.data() + static_cast<size_t>(slot) * 16, 16) == 0);
+      }
+    }
+  }
+
+  // Case 2: Dynamic addressing (all 256 registers present; packed_idx[i] == kPredRegs[i]).
+  {
+    rex::gpu::Shader::ConstantRegisterMap cmap{};
+    cmap.float_dynamic_addressing = true;
+    cmap.float_count = 256;
+    for (uint32_t i = 0; i < 4; ++i) cmap.float_bitmap[i] = UINT64_MAX;
+
+    std::vector<uint8_t> block = pack_like_update_bindings(cmap);
+    REQUIRE(block.size() == 4096);
+
+    uint32_t used = 0;
+    uint32_t packed_idx[neutral::kPredRegCount]{};
+    vk_unlocked::detail::ResolvePredPackedIndices(cmap, used, packed_idx);
+    CHECK(used == ((uint32_t{1} << neutral::kPredRegCount) - 1u));
+    for (uint32_t i = 0; i < neutral::kPredRegCount; ++i) {
+      CHECK(packed_idx[i] == vk_unlocked::detail::kPredRegs[i]);
+    }
+
+    // Truncated block_size must not write out of bounds.
+    std::array<uint8_t, 32> tiny{};
+    std::array<uint32_t, neutral::kPredFloatCount> pred_bits{};
+    pred_bits.fill(0x3F800000u);
+    vk_unlocked::detail::ApplyPredRowsToPackedBlock(tiny.data(), tiny.size(), used, packed_idx,
+                                                    pred_bits.data());
+    // Lowest predicted register is c12 (byte offset 192 >= 32), so tiny must remain all zero.
+    for (uint8_t b : tiny) {
+      CHECK(b == 0);
+    }
+  }
+}
+
+REX_TEST_CASE("Vulkan unlocked ReplaySubContext hooks patch multi-pass binds and drop readbacks",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_unlocked = rex::gpu::vulkan::unlocked;
+
+  alignas(std::max_align_t) std::byte dummy_cp_storage[64]{};
+  const auto& dummy_cp = *reinterpret_cast<const VulkanCommandProcessor*>(dummy_cp_storage);
+
+  DeferredCommandBuffer cmd_buf(dummy_cp, 4096);
+  const VkPipelineLayout layout = MakeFakeHandle<VkPipelineLayout>(0x5200);
+  const VkDescriptorSet set_shared = MakeFakeHandle<VkDescriptorSet>(0x6100);
+  const VkDescriptorSet set_const_orig = MakeFakeHandle<VkDescriptorSet>(0x6101);
+  const VkDescriptorSet set_const_patched_a = MakeFakeHandle<VkDescriptorSet>(0x7101);
+  const VkDescriptorSet set_const_patched_b = MakeFakeHandle<VkDescriptorSet>(0x7102);
+  const VkBuffer buf_src = MakeFakeHandle<VkBuffer>(0x8100);
+  const VkBuffer buf_keep = MakeFakeHandle<VkBuffer>(0x8101);
+  const VkBuffer buf_rb_sub = MakeFakeHandle<VkBuffer>(0x8102);
+  const VkBuffer buf_rb_now = MakeFakeHandle<VkBuffer>(0x8103);
+
+  const uint32_t dyn_init[SPIRVShaderTranslator::kConstantBufferCount] = {16, 32, 48, 64, 80};
+
+  // Bind 0: sets [0, 1], patched -> set_const_patched_a, base pred_offset 256.
+  const size_t off_bind_0 = cmd_buf.StreamSize();
+  {
+    const VkDescriptorSet sets[2] = {set_shared, set_const_orig};
+    cmd_buf.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets,
+                                    SPIRVShaderTranslator::kConstantBufferCount, dyn_init);
+  }
+  cmd_buf.CmdVkDraw(3, 1, 0, 0);
+
+  // Bind 1: set [1] only, unpatched (not in binds list) -> stays set_const_orig & dyn_init[1]=32.
+  {
+    const VkDescriptorSet sets[1] = {set_const_orig};
+    cmd_buf.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                    SPIRVShaderTranslator::kDescriptorSetConstants, 1, sets,
+                                    SPIRVShaderTranslator::kConstantBufferCount, dyn_init);
+  }
+  cmd_buf.CmdVkDraw(3, 1, 0, 0);
+
+  // Bind 2: set [1] only, patched -> set_const_patched_b, base pred_offset 512.
+  const size_t off_bind_2 = cmd_buf.StreamSize();
+  {
+    const VkDescriptorSet sets[1] = {set_const_orig};
+    cmd_buf.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                    SPIRVShaderTranslator::kDescriptorSetConstants, 1, sets,
+                                    SPIRVShaderTranslator::kConstantBufferCount, dyn_init);
+  }
+  cmd_buf.CmdVkDraw(3, 1, 0, 0);
+
+  const VkBufferCopy copy_region{0, 0, 64};
+  cmd_buf.CmdVkCopyBuffer(buf_src, buf_keep, 1, &copy_region);
+  cmd_buf.CmdVkCopyBuffer(buf_src, buf_rb_sub, 1, &copy_region);
+  cmd_buf.CmdVkCopyBuffer(buf_src, buf_rb_now, 1, &copy_region);
+
+  const std::vector<vk_unlocked::PatchedBind> binds = {
+      {0, off_bind_0, set_const_patched_a, 256},
+      {0, off_bind_2, set_const_patched_b, 512},
+  };
+  const std::vector<VkBuffer> sub_rb = {buf_rb_sub};
+  const std::vector<VkBuffer> now_rb = {buf_rb_now};
+  uint64_t redirected = 0;
+
+  // Replay pass 2 with pass_byte_offset = 4096 (verifying multi-pass offset stride).
+  vk_unlocked::detail::ReplaySubContext rctx{};
+  rctx.binds_begin = binds.data();
+  rctx.binds_count = binds.size();
+  rctx.pass_byte_offset = 4096;
+  rctx.sub_readback = &sub_rb;
+  rctx.now_readback = &now_rb;
+  rctx.redirected_count = &redirected;
+
+  DeferredCommandBuffer::ReplayHooks hooks{};
+  hooks.rewrite_constants_set = &vk_unlocked::detail::RewriteConstantsSetForBind;
+  hooks.skip_copy_buffer = &vk_unlocked::detail::ShouldSkipCopyBuffer;
+  hooks.user = &rctx;
+
+  MockCommandLog log;
+  g_mock_log = &log;
+  const VulkanDevice::Functions dfn = MakeMockFunctions();
+  DeferredCommandBuffer::ExecuteSliceWithFunctions(dfn, VK_NULL_HANDLE, cmd_buf.StreamData(),
+                                                   cmd_buf.StreamSize(), cmd_buf.SegmentCopies(),
+                                                   &hooks);
+
+  CHECK(redirected == 2);
+  CHECK(log.draw_calls == 3);
+  REQUIRE(log.copy_buffers.size() == 1);
+  CHECK(log.copy_buffers[0].dst == buf_keep);
+
+  REQUIRE(log.descriptor_binds.size() == 3);
+  // Bind 0: set 1 rewritten, dynamic offset[1] = 256 + 4096 = 4352, other 4 offsets untouched.
+  CHECK(log.descriptor_binds[0].sets[0] == set_shared);
+  CHECK(log.descriptor_binds[0].sets[1] == set_const_patched_a);
+  REQUIRE(log.descriptor_binds[0].dynamic_offsets.size() ==
+          SPIRVShaderTranslator::kConstantBufferCount);
+  CHECK(log.descriptor_binds[0].dynamic_offsets[0] == 16);
+  CHECK(log.descriptor_binds[0].dynamic_offsets[1] == 256 + 4096);
+  CHECK(log.descriptor_binds[0].dynamic_offsets[2] == 48);
+  CHECK(log.descriptor_binds[0].dynamic_offsets[3] == 64);
+  CHECK(log.descriptor_binds[0].dynamic_offsets[4] == 80);
+
+  // Bind 1: untouched.
+  CHECK(log.descriptor_binds[1].sets[0] == set_const_orig);
+  CHECK(log.descriptor_binds[1].dynamic_offsets[1] == 32);
+
+  // Bind 2: set 1 rewritten, dynamic offset[1] = 512 + 4096 = 4608.
+  CHECK(log.descriptor_binds[2].sets[0] == set_const_patched_b);
+  CHECK(log.descriptor_binds[2].dynamic_offsets[1] == 512 + 4096);
 
   g_mock_log = nullptr;
 }
