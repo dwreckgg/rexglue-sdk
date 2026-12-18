@@ -62,10 +62,13 @@ inline constexpr double kPairMargin = 0.5;
 // Key groups of more records than this keep the occurrence mapping (the greedy pass is n^2 in the group).
 inline constexpr uint32_t kPairGroupCap = 64;
 
-// Max per-component relative step (|a - b| / max(1, |a|)) allowed when pairing a key group whose record count
-// changed between ticks (e.g. frustum-culled repeated stage props). Keeps surviving props paired while refusing
-// false cross-pairs between unrelated props on opposite edges of the viewport.
-inline constexpr float kUnequalPairMaxStep = 0.5f;
+// Cap for unequal-count groups (e.g. repeated stage props with >64 instances such as Biolab Core cloning-tube panels).
+inline constexpr uint32_t kUnequalPairGroupCap = 256;
+
+// Max per-component relative step (|a - b| / max(1, |a|)) allowed when pairing across frustum-entry/exit shifts
+// (unequal-count groups and 1-in/1-out equal-count cycles). Keeps surviving props paired while refusing false
+// cross-pairs between unrelated props.
+inline constexpr float kUnequalPairMaxStep = 0.25f;
 
 // Sum of |a - b| over the 4 components of every register both use, counting a component only when it is finite
 // on both sides.
@@ -125,6 +128,23 @@ inline void BuildSorted(std::span<const DrawConsts> tick, std::vector<PairScratc
     out[i] = PairScratch::Entry{tick[i].key, i};
   }
   std::sort(out.begin(), out.end(), EntryLess);
+}
+
+// Max |a - b| / max(1, |a|) over shared used registers; +inf on any non-finite shared component.
+inline float RelativeStep(const DrawConsts& a, const DrawConsts& b) {
+  const uint32_t both = uint32_t(a.used) & uint32_t(b.used);
+  float step = 0.0f;
+  for (uint32_t i = 0; i < kPredRegCount; ++i) {
+    if (!(both & (1u << i))) continue;
+    for (uint32_t k = 0; k < 4; ++k) {
+      const float x = a.regs[i * 4 + k];
+      const float y = b.regs[i * 4 + k];
+      if (!std::isfinite(x) || !std::isfinite(y)) return std::numeric_limits<float>::infinity();
+      const float s = std::fabs(x - y) / std::max(1.0f, std::fabs(x));
+      if (s > step) step = s;
+    }
+  }
+  return step;
 }
 
 // Re-pairs one key group of equal counts (2 <= n <= kPairGroupCap) using stack arrays + reusable cands.
@@ -192,27 +212,39 @@ inline void RepairGroup(std::span<const DrawConsts> cur, std::span<const DrawCon
       }
       x = next;
     }
-    if (!closed || !(c_cur > 0.0) || c_new > kPairMargin * c_cur) continue;
-    for (uint32_t k = 0; k < cycle_len; ++k) fin[cycle[k]] = to[cycle[k]];
-  }
-  for (uint32_t x = 0; x < n; ++x) partner_out[ia[x].index] = ib[fin[x]].index;
-}
-
-// Max |a - b| / max(1, |a|) over shared used registers; +inf on any non-finite shared component.
-inline float RelativeStep(const DrawConsts& a, const DrawConsts& b) {
-  const uint32_t both = uint32_t(a.used) & uint32_t(b.used);
-  float step = 0.0f;
-  for (uint32_t i = 0; i < kPredRegCount; ++i) {
-    if (!(both & (1u << i))) continue;
-    for (uint32_t k = 0; k < 4; ++k) {
-      const float x = a.regs[i * 4 + k];
-      const float y = b.regs[i * 4 + k];
-      if (!std::isfinite(x) || !std::isfinite(y)) return std::numeric_limits<float>::infinity();
-      const float s = std::fabs(x - y) / std::max(1.0f, std::fabs(x));
-      if (s > step) step = s;
+    if (!closed || !(c_cur > 0.0)) continue;
+    if (c_new <= kPairMargin * c_cur) {
+      for (uint32_t k = 0; k < cycle_len; ++k) fin[cycle[k]] = to[cycle[k]];
+      continue;
+    }
+    // 1-in / 1-out frustum shift salvage: when a cycle of length >= 3 is rejected only because one or more leftover
+    // edges pair a newly-entered prop with an exited prop on the opposite edge (RelativeStep > kUnequalPairMaxStep),
+    // keep the surviving edges (if they beat kPairMargin on their own) and leave only the mismatched edge(s) unpaired.
+    if (cycle_len >= 3) {
+      double g_cur = 0.0, g_new = 0.0;
+      uint32_t good_cnt = 0, bad_cnt = 0;
+      std::array<uint8_t, kPairGroupCap> is_good{};
+      for (uint32_t k = 0; k < cycle_len; ++k) {
+        const uint32_t x = cycle[k];
+        if (RelativeStep(cur[ia[x].index], prev[ib[to[x]].index]) <= kUnequalPairMaxStep) {
+          is_good[k] = 1;
+          ++good_cnt;
+          g_cur += rd[size_t(x) * n + x];
+          g_new += rd[size_t(x) * n + to[x]];
+        } else {
+          ++bad_cnt;
+        }
+      }
+      if (good_cnt >= 2 && bad_cnt >= 1 && g_cur > 0.0 && g_new <= kPairMargin * g_cur) {
+        for (uint32_t k = 0; k < cycle_len; ++k) {
+          fin[cycle[k]] = is_good[k] ? to[cycle[k]] : kNoPartner;
+        }
+      }
     }
   }
-  return step;
+  for (uint32_t x = 0; x < n; ++x) {
+    partner_out[ia[x].index] = (fin[x] == kNoPartner) ? kNoPartner : ib[fin[x]].index;
+  }
 }
 
 // Greedily pairs surviving draws in a key group whose record count changed between ticks (cn != pn, both <= cap),
@@ -238,8 +270,8 @@ inline void PairUnequalGroup(std::span<const DrawConsts> cur, std::span<const Dr
     if (l.own != r.own) return l.own < r.own;
     return l.x != r.x ? l.x < r.x : l.y < r.y;
   });
-  std::array<uint8_t, kPairGroupCap> cur_taken{};
-  std::array<uint8_t, kPairGroupCap> prev_taken{};
+  std::array<uint8_t, kUnequalPairGroupCap> cur_taken{};
+  std::array<uint8_t, kUnequalPairGroupCap> prev_taken{};
   for (const PairScratch::Candidate& c : cands) {
     if (cur_taken[c.x] || prev_taken[c.y]) continue;
     cur_taken[c.x] = 1;
@@ -280,7 +312,7 @@ inline void PairByConstants(std::span<const DrawConsts> cur, std::span<const Dra
       if (cn >= 2 && cn <= kPairGroupCap) {
         pairing_detail::RepairGroup(cur, prev, &cs[ci], &ps[pi], cn, scratch.cands, partner_out);
       }
-    } else if (cn <= kPairGroupCap && pn <= kPairGroupCap) {
+    } else if (cn <= kUnequalPairGroupCap && pn <= kUnequalPairGroupCap) {
       pairing_detail::PairUnequalGroup(cur, prev, &cs[ci], cn, &ps[pi], pn, scratch.cands, partner_out);
     }
     ci = ce;

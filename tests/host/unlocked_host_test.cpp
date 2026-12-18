@@ -687,13 +687,27 @@ void TestPairing() {
     prev.Add(At(C50, 2.5f));
     CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, N, 1}));
   }
-  CASE("pair.7f_unequal_cap");  // unequal group exceeding kPairGroupCap stays all kNoPartner
+  CASE("pair.7f_unequal_cap");  // unequal group within kUnequalPairGroupCap (e.g. 72 vs 71) pairs; >256 stays kNoPartner
+  {
+    Tick cur72, prev71;
+    for (uint32_t i = 0; i < 72; ++i) cur72.Add(At(C50, 10.0f + float(i) * 5.0f));
+    for (uint32_t i = 0; i < 71; ++i) prev71.Add(At(C50, 10.0f + float(i) * 5.0f));
+    std::vector<uint32_t> want72(72, N);
+    for (uint32_t i = 0; i < 71; ++i) want72[i] = i;
+    CHECK(Pair(cur72, prev71) == want72);
+
+    Tick cur, prev;
+    for (uint32_t i = 0; i < kUnequalPairGroupCap + 1; ++i) cur.Add(At(C50, 1.5f + float(i)));
+    for (uint32_t i = 0; i < kUnequalPairGroupCap; ++i) prev.Add(At(C50, 1.5f + float(i)));
+    const std::vector<uint32_t> want(kUnequalPairGroupCap + 1, N);
+    CHECK(Pair(cur, prev) == want);
+  }
+  CASE("pair.7i_equal_1in_1out_salvage");  // cn == pn: 1 exited on left + 1 entered on right -> surviving 4 keep true partners, new edge stays kNoPartner
   {
     Tick cur, prev;
-    for (uint32_t i = 0; i < kPairGroupCap + 1; ++i) cur.Add(At(C50, 1.5f + float(i)));
-    for (uint32_t i = 0; i < kPairGroupCap; ++i) prev.Add(At(C50, 1.5f + float(i)));
-    const std::vector<uint32_t> want(kPairGroupCap + 1, N);
-    CHECK(Pair(cur, prev) == want);
+    for (float x : {-20.0f, -10.0f, 0.0f, 10.0f, 20.0f}) prev.Add(At(C21, x));
+    for (float x : {-9.9f, 0.1f, 10.1f, 20.1f, 30.1f}) cur.Add(At(C21, x));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{1, 2, 3, 4, N}));
   }
   CASE("pair.7g_unequal_used_mismatch");  // used == 0 or mismatched used mask is not paired in unequal group
   {
@@ -2495,6 +2509,36 @@ void TestBatch4() {
     CHECK(g.cooldown() == 0u);
     CHECK(g.max_extra_cap() == 1u);
     CHECK(g.AllowedExtraPasses(3) == 1u);
+    // Multi-pass hold_wait steps max_extra_cap down 3 -> 2 -> 1 and recovers all the way back 1 -> 2 -> 3!
+    BudgetConfig bcfg;
+    bcfg.multi_backoff_ticks = 4;
+    bcfg.multi_backoff_max_ticks = 16;
+    BudgetGuard g2(bcfg);
+    g2.ObserveReal(2.0);
+    g2.ObservePass(2.0, 0.05, 1);
+    g2.NoteSubmittedExtra(3);
+    g2.NoteHoldWait(2.0);
+    CHECK(g2.max_extra_cap() == 2u);
+    g2.NoteSubmittedExtra(2);
+    g2.NoteHoldWait(2.0);
+    CHECK(g2.max_extra_cap() == 1u);
+    // Backoff after 2nd overrun is 4 << 1 = 8 ticks -> recovers 1 -> 2 and re-arms 4 ticks -> recovers 2 -> 3.
+    for (int i = 0; i < 7; ++i) g2.NoteSubmittedExtra(1);
+    CHECK(g2.max_extra_cap() == 1u);
+    g2.NoteSubmittedExtra(1);
+    CHECK(g2.max_extra_cap() == 2u);
+    for (int i = 0; i < 3; ++i) g2.NoteSubmittedExtra(2);
+    CHECK(g2.max_extra_cap() == 2u);
+    g2.NoteSubmittedExtra(2);
+    CHECK(g2.max_extra_cap() == 3u);
+    // Exponential backoff level is preserved if tier 3 stalls again immediately (4 << 2 = 16 ticks).
+    g2.NoteSubmittedExtra(3);
+    g2.NoteHoldWait(2.0);
+    CHECK(g2.max_extra_cap() == 2u);
+    for (int i = 0; i < 15; ++i) g2.NoteSubmittedExtra(2);
+    CHECK(g2.max_extra_cap() == 2u);
+    g2.NoteSubmittedExtra(2);
+    CHECK(g2.max_extra_cap() == 3u);
   }
   CASE("b4.budget_guard_overrun_skip_and_probe");
   {

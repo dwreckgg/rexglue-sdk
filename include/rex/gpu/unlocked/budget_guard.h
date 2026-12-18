@@ -70,6 +70,9 @@ class BudgetGuard {
       --multi_backoff_;
       if (multi_backoff_ == 0 && max_extra_cap_ < 3u) {
         ++max_extra_cap_;
+        if (max_extra_cap_ < 3u) {
+          multi_backoff_ = cfg_.multi_backoff_ticks;
+        }
       }
     }
   }
