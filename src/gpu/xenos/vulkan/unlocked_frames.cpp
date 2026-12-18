@@ -6,7 +6,11 @@
 // - Task 5: state save/rewind/restore (shared memory, scaled resolve, host RTs via staging
 //   VkImages / EDRAM buffer, textures & layouts), HoldMachine reclaim guards, and drain/reset
 //   fence safety.
-// Swap tail, pacing, and multi-pass orchestration land in Tasks 6-7.
+// - Task 6: swap-tail apply-gamma/FXAA into unit-owned pred_output_images_[3], MakePredicted
+//   orchestration, cross-platform WaitForRegisterWake pacing & RefreshPredictedGuestOutput copy,
+//   and VkQueryPool GPU timing into Ledger + BudgetGuard with LateWindow fallback (Milestone 1:
+//   capped at 1 extra pass / 120 FPS).
+// Multi-pass (180/240/Unlocked) unlocks in Task 7.
 
 #include "gpu/xenos/vulkan/unlocked_frames.h"
 
@@ -22,7 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include <rex/gpu/unlocked/budget_guard.h>
 #include <rex/gpu/unlocked/const_copies.h>
+#include <rex/gpu/unlocked/gpu_time.h>
 #include <rex/gpu/unlocked/mode.h>
 #include <rex/gpu/unlocked/pacing.h>
 #include <rex/gpu/unlocked/pairing.h>
@@ -31,7 +37,9 @@
 #include <rex/gpu/unlocked/reclaim.h>
 #include <rex/gpu/unlocked/scene.h>
 #include <rex/logging/log_category.h>
+#include <rex/platform/sync.h>
 #include "gpu/xenos/host/vulkan/vulkan_objects.h"
+#include "gpu/xenos/host/vulkan/vulkan_presenter.h"
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include "gpu/xenos/vulkan/render_target_cache.h"
@@ -116,6 +124,80 @@ struct CpAccess {
       add(kv.second.buffers[1]);
     }
     add(cp.occlusion_query_readback_buffer_);
+  }
+  static rex::platform::Event* WakeEvent(VulkanCommandProcessor& cp) {
+    return cp.register_wait_wake_event_.get();
+  }
+  static void NotifyPredictedPresent(VulkanCommandProcessor& cp) {
+    if (cp.graphics_system_) {
+      cp.graphics_system_->NotifyPredictedPresent();
+    }
+  }
+  static void OnHostGPULoss(VulkanCommandProcessor& cp) {
+    if (!cp.device_lost_) {
+      cp.device_lost_ = true;
+      if (cp.graphics_system_) {
+        cp.graphics_system_->OnHostGPULossFromAnyThread(true);
+      }
+    }
+  }
+  static VkDescriptorSetLayout SwapLayoutSampledImage(const VulkanCommandProcessor& cp) {
+    return cp.swap_descriptor_set_layout_sampled_image_;
+  }
+  static VkDescriptorSetLayout SwapLayoutCombinedSampler(const VulkanCommandProcessor& cp) {
+    return cp.swap_descriptor_set_layout_combined_image_sampler_;
+  }
+  static VkDescriptorSetLayout SwapLayoutStorageImage(const VulkanCommandProcessor& cp) {
+    return cp.swap_descriptor_set_layout_storage_image_;
+  }
+  static VkSampler SwapSamplerLinearClamp(const VulkanCommandProcessor& cp) {
+    return cp.swap_sampler_linear_clamp_;
+  }
+  static VkPipelineLayout SwapApplyGammaPipelineLayout(const VulkanCommandProcessor& cp) {
+    return cp.swap_apply_gamma_pipeline_layout_;
+  }
+  static VkPipelineLayout SwapApplyGammaComputePipelineLayout(const VulkanCommandProcessor& cp) {
+    return cp.swap_apply_gamma_compute_pipeline_layout_;
+  }
+  static VkPipelineLayout SwapFxaaPipelineLayout(const VulkanCommandProcessor& cp) {
+    return cp.swap_fxaa_pipeline_layout_;
+  }
+  static VkRenderPass SwapApplyGammaRenderPass(const VulkanCommandProcessor& cp) {
+    return cp.swap_apply_gamma_render_pass_;
+  }
+  static VkPipeline SelectSwapApplyGammaComputePipeline(const VulkanCommandProcessor& cp,
+                                                        bool use_pwl, bool use_fxaa_luma,
+                                                        bool rb_swap) {
+    if (use_pwl) {
+      if (use_fxaa_luma) {
+        return rb_swap ? cp.swap_apply_gamma_compute_pwl_fxaa_luma_rb_swap_pipeline_
+                       : cp.swap_apply_gamma_compute_pwl_fxaa_luma_pipeline_;
+      }
+      return rb_swap ? cp.swap_apply_gamma_compute_pwl_rb_swap_pipeline_
+                     : cp.swap_apply_gamma_compute_pwl_pipeline_;
+    }
+    if (use_fxaa_luma) {
+      return rb_swap ? cp.swap_apply_gamma_compute_256_entry_table_fxaa_luma_rb_swap_pipeline_
+                     : cp.swap_apply_gamma_compute_256_entry_table_fxaa_luma_pipeline_;
+    }
+    return rb_swap ? cp.swap_apply_gamma_compute_256_entry_table_rb_swap_pipeline_
+                   : cp.swap_apply_gamma_compute_256_entry_table_pipeline_;
+  }
+  static VkPipeline SelectSwapApplyGammaGraphicsPipeline(const VulkanCommandProcessor& cp,
+                                                         bool use_pwl, bool rb_swap) {
+    VkPipeline pipeline = use_pwl ? cp.swap_apply_gamma_pwl_pipeline_
+                                  : cp.swap_apply_gamma_256_entry_table_pipeline_;
+    if (rb_swap) {
+      VkPipeline rb_pipeline = use_pwl ? cp.swap_apply_gamma_pwl_rb_swap_pipeline_
+                                       : cp.swap_apply_gamma_256_entry_table_rb_swap_pipeline_;
+      if (rb_pipeline != VK_NULL_HANDLE) {
+        pipeline = rb_pipeline;
+      }
+    }
+    return pipeline;
+  }
+  static VkPipeline SwapFxaaPipeline(const VulkanCommandProcessor& cp, bool extreme) {
+    return extreme ? cp.swap_fxaa_extreme_pipeline_ : cp.swap_fxaa_pipeline_;
   }
 };
 
@@ -273,7 +355,23 @@ struct LatchState {
   f64 damp = 1.0;
   bool damp_refused = false;
   f32 predict_t = 0.5f;
+  bool force_scene_on = false;
 };
+
+bool ParseForceSceneOn() {
+  if (!Instrumented()) return false;
+#if defined(_MSC_VER)
+  char buf[64] = {};
+  size_t required = 0;
+  if (getenv_s(&required, buf, sizeof(buf), "DOA4_UF_FORCE") != 0 || required == 0 || !buf[0]) {
+    return false;
+  }
+  return std::strcmp(buf, "scene_on") == 0;
+#else
+  const char* v = std::getenv("DOA4_UF_FORCE");
+  return v && std::strcmp(v, "scene_on") == 0;
+#endif
+}
 
 f32 ParsePredictT() {
 #if defined(_MSC_VER)
@@ -308,6 +406,7 @@ const LatchState& Latch() {
     l.damp = l.damp_refused ? 1.0 : l.damp_value;
     if (l.enabled) {
       l.predict_t = ParsePredictT();
+      l.force_scene_on = ParseForceSceneOn();
     }
     return l;
   }();
@@ -632,6 +731,14 @@ struct StagingRtImage {
   bool in_use = false;
 };
 
+struct PredOutputImage {
+  VkImage image = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkFramebuffer framebuffer = VK_NULL_HANDLE;
+  bool ever_written = false;
+};
+
 struct PassObjects {
   const gpu::vulkan::VulkanDevice* vulkan_device = nullptr;
   PredConstBuffer pred_const_buf;
@@ -651,8 +758,34 @@ struct PassObjects {
 
   std::vector<StagingRtImage> staging_rt_images;
 
+  std::array<PredOutputImage, neutral::kMaxExtraPasses> pred_output_images{};
+  u32 pred_out_width = 0;
+  u32 pred_out_height = 0;
+
+  VkImage pred_fxaa_image = VK_NULL_HANDLE;
+  VkDeviceMemory pred_fxaa_memory = VK_NULL_HANDLE;
+  VkImageView pred_fxaa_view = VK_NULL_HANDLE;
+  u32 pred_fxaa_width = 0;
+  u32 pred_fxaa_height = 0;
+  bool pred_fxaa_ever_written = false;
+
+  VkDescriptorPool pred_swap_desc_pool = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, neutral::kMaxExtraPasses> pred_swap_source_sets{};
+  std::array<VkDescriptorSet, neutral::kMaxExtraPasses> pred_gamma_dst_sets{};
+  VkDescriptorSet pred_fxaa_dst_storage_set = VK_NULL_HANDLE;
+  VkDescriptorSet pred_fxaa_src_set = VK_NULL_HANDLE;
+
+  std::array<VkCommandPool, neutral::kMaxExtraPasses> pass_cmd_pools{};
+  std::array<VkCommandBuffer, neutral::kMaxExtraPasses> pass_cmds{};
   std::array<VkFence, neutral::kMaxExtraPasses> pass_fences{};
   std::array<bool, neutral::kMaxExtraPasses> pass_fence_in_flight{};
+
+  VkCommandPool present_cmd_pool = VK_NULL_HANDLE;
+  VkCommandBuffer present_cmd = VK_NULL_HANDLE;
+  VkFence present_fence = VK_NULL_HANDLE;
+  bool present_fence_in_flight = false;
+
+  VkQueryPool gpu_query_pool = VK_NULL_HANDLE;
 
   bool EnsurePassFences(const gpu::vulkan::VulkanDevice* dev) {
     if (!dev) return false;
@@ -669,6 +802,358 @@ struct PassObjects {
       CountAlloc();
       pass_fence_in_flight[i] = false;
     }
+    return true;
+  }
+
+  bool EnsurePassCommands(const gpu::vulkan::VulkanDevice* dev) {
+    if (!EnsurePassFences(dev)) return false;
+    const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+    const VkDevice device = dev->GetDevice();
+    const u32 qf = dev->GetQueueFamilyGraphicsCompute();
+    for (u32 i = 0; i < neutral::kMaxExtraPasses; ++i) {
+      if (pass_cmd_pools[i] != VK_NULL_HANDLE && pass_cmds[i] != VK_NULL_HANDLE) continue;
+      VkCommandPoolCreateInfo pci{};
+      pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+      pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+      pci.queueFamilyIndex = qf;
+      if (dfn.vkCreateCommandPool(device, &pci, nullptr, &pass_cmd_pools[i]) != VK_SUCCESS) {
+        return false;
+      }
+      CountAlloc();
+      VkCommandBufferAllocateInfo ai{};
+      ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+      ai.commandPool = pass_cmd_pools[i];
+      ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      ai.commandBufferCount = 1;
+      if (dfn.vkAllocateCommandBuffers(device, &ai, &pass_cmds[i]) != VK_SUCCESS) {
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyCommandPool, device,
+                                                   pass_cmd_pools[i]);
+        pass_cmds[i] = VK_NULL_HANDLE;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool EnsurePresentObjects(const gpu::vulkan::VulkanDevice* dev) {
+    if (!dev) return false;
+    vulkan_device = dev;
+    const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+    const VkDevice device = dev->GetDevice();
+    if (present_fence == VK_NULL_HANDLE) {
+      VkFenceCreateInfo fci{};
+      fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+      if (dfn.vkCreateFence(device, &fci, nullptr, &present_fence) != VK_SUCCESS) {
+        return false;
+      }
+      CountAlloc();
+      present_fence_in_flight = false;
+    }
+    if (present_cmd_pool == VK_NULL_HANDLE || present_cmd == VK_NULL_HANDLE) {
+      VkCommandPoolCreateInfo pci{};
+      pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+      pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+      pci.queueFamilyIndex = dev->GetQueueFamilyGraphicsCompute();
+      if (dfn.vkCreateCommandPool(device, &pci, nullptr, &present_cmd_pool) != VK_SUCCESS) {
+        return false;
+      }
+      CountAlloc();
+      VkCommandBufferAllocateInfo ai{};
+      ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+      ai.commandPool = present_cmd_pool;
+      ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      ai.commandBufferCount = 1;
+      if (dfn.vkAllocateCommandBuffers(device, &ai, &present_cmd) != VK_SUCCESS) {
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyCommandPool, device,
+                                                   present_cmd_pool);
+        present_cmd = VK_NULL_HANDLE;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool EnsurePredSwapDescriptors(const VulkanCommandProcessor& cp,
+                                 const gpu::vulkan::VulkanDevice* dev) {
+    if (pred_swap_desc_pool != VK_NULL_HANDLE) {
+      return true;
+    }
+    if (!dev) return false;
+    const VkDescriptorSetLayout layout_sampled = CpAccess::SwapLayoutSampledImage(cp);
+    const VkDescriptorSetLayout layout_storage = CpAccess::SwapLayoutStorageImage(cp);
+    const VkDescriptorSetLayout layout_combined = CpAccess::SwapLayoutCombinedSampler(cp);
+    if (layout_sampled == VK_NULL_HANDLE || layout_storage == VK_NULL_HANDLE ||
+        layout_combined == VK_NULL_HANDLE) {
+      return false;
+    }
+    vulkan_device = dev;
+    const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+    const VkDevice device = dev->GetDevice();
+
+    VkDescriptorPoolSize pool_sizes[3]{};
+    pool_sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    pool_sizes[0].descriptorCount = neutral::kMaxExtraPasses;
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    pool_sizes[1].descriptorCount = neutral::kMaxExtraPasses + 1;
+    pool_sizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_sizes[2].descriptorCount = 1;
+
+    VkDescriptorPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pci.maxSets = neutral::kMaxExtraPasses * 2 + 2;
+    pci.poolSizeCount = 3;
+    pci.pPoolSizes = pool_sizes;
+    if (dfn.vkCreateDescriptorPool(device, &pci, nullptr, &pred_swap_desc_pool) != VK_SUCCESS) {
+      return false;
+    }
+    CountAlloc();
+
+    auto alloc_one = [&](VkDescriptorSetLayout layout, VkDescriptorSet& out_set) -> bool {
+      VkDescriptorSetAllocateInfo ai{};
+      ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+      ai.descriptorPool = pred_swap_desc_pool;
+      ai.descriptorSetCount = 1;
+      ai.pSetLayouts = &layout;
+      return dfn.vkAllocateDescriptorSets(device, &ai, &out_set) == VK_SUCCESS &&
+             out_set != VK_NULL_HANDLE;
+    };
+    for (u32 i = 0; i < neutral::kMaxExtraPasses; ++i) {
+      if (!alloc_one(layout_sampled, pred_swap_source_sets[i]) ||
+          !alloc_one(layout_storage, pred_gamma_dst_sets[i])) {
+        DestroyPredSwapDescriptors(dev);
+        return false;
+      }
+    }
+    if (!alloc_one(layout_storage, pred_fxaa_dst_storage_set) ||
+        !alloc_one(layout_combined, pred_fxaa_src_set)) {
+      DestroyPredSwapDescriptors(dev);
+      return false;
+    }
+    return true;
+  }
+
+  void DestroyPredSwapDescriptors(const gpu::vulkan::VulkanDevice* dev) {
+    pred_swap_source_sets.fill(VK_NULL_HANDLE);
+    pred_gamma_dst_sets.fill(VK_NULL_HANDLE);
+    pred_fxaa_dst_storage_set = VK_NULL_HANDLE;
+    pred_fxaa_src_set = VK_NULL_HANDLE;
+    if (dev) {
+      const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+      gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, dev->GetDevice(),
+                                                 pred_swap_desc_pool);
+    } else {
+      pred_swap_desc_pool = VK_NULL_HANDLE;
+    }
+  }
+
+  void DestroyPredFxaaImage(const gpu::vulkan::VulkanDevice* dev) {
+    if (dev) {
+      const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+      const VkDevice device = dev->GetDevice();
+      gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImageView, device, pred_fxaa_view);
+      gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImage, device, pred_fxaa_image);
+      gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, pred_fxaa_memory);
+    } else {
+      pred_fxaa_view = VK_NULL_HANDLE;
+      pred_fxaa_image = VK_NULL_HANDLE;
+      pred_fxaa_memory = VK_NULL_HANDLE;
+    }
+    pred_fxaa_width = 0;
+    pred_fxaa_height = 0;
+    pred_fxaa_ever_written = false;
+  }
+
+  void DestroyPredOutputImages(const gpu::vulkan::VulkanDevice* dev) {
+    DestroyPredFxaaImage(dev);
+    if (dev) {
+      const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+      const VkDevice device = dev->GetDevice();
+      for (PredOutputImage& out : pred_output_images) {
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyFramebuffer, device,
+                                                   out.framebuffer);
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImageView, device, out.view);
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImage, device, out.image);
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, out.memory);
+        out.ever_written = false;
+      }
+    } else {
+      for (PredOutputImage& out : pred_output_images) {
+        out = PredOutputImage{};
+      }
+    }
+    pred_out_width = 0;
+    pred_out_height = 0;
+  }
+
+  // Caller MUST await pass_fences and present_fence and clear pending presents before calling when
+  // dimensions change.
+  bool EnsurePredOutputImages(const VulkanCommandProcessor& cp,
+                              const gpu::vulkan::VulkanDevice* dev, u32 width, u32 height) {
+    if (!dev || width == 0 || height == 0) return false;
+    if (pred_out_width == width && pred_out_height == height &&
+        pred_output_images[0].image != VK_NULL_HANDLE) {
+      return true;
+    }
+    if (!EnsurePredSwapDescriptors(cp, dev)) {
+      return false;
+    }
+    DestroyPredOutputImages(dev);
+    vulkan_device = dev;
+    const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+    const VkDevice device = dev->GetDevice();
+    const VkRenderPass gamma_rp = CpAccess::SwapApplyGammaRenderPass(cp);
+
+    std::array<VkDescriptorImageInfo, neutral::kMaxExtraPasses> dst_infos{};
+    std::array<VkWriteDescriptorSet, neutral::kMaxExtraPasses> dst_writes{};
+
+    for (u32 i = 0; i < neutral::kMaxExtraPasses; ++i) {
+      PredOutputImage& out = pred_output_images[i];
+      VkImageCreateInfo ici{};
+      ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+      ici.imageType = VK_IMAGE_TYPE_2D;
+      ici.format = gpu::vulkan::VulkanPresenter::kGuestOutputFormat;
+      ici.extent = {width, height, 1};
+      ici.mipLevels = 1;
+      ici.arrayLayers = 1;
+      ici.samples = VK_SAMPLE_COUNT_1_BIT;
+      ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+      ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_STORAGE_BIT;
+      ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      if (!gpu::vulkan::objects::CreateDedicatedAllocationImage(
+              dev, ici, gpu::vulkan::objects::MemoryPurpose::kDeviceLocal, out.image,
+              out.memory)) {
+        DestroyPredOutputImages(dev);
+        return false;
+      }
+      CountAlloc();
+
+      VkImageViewCreateInfo vci{};
+      vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+      vci.image = out.image;
+      vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      vci.format = gpu::vulkan::VulkanPresenter::kGuestOutputFormat;
+      vci.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+      vci.subresourceRange = gpu::vulkan::objects::BuildSubresourceRange();
+      if (dfn.vkCreateImageView(device, &vci, nullptr, &out.view) != VK_SUCCESS) {
+        DestroyPredOutputImages(dev);
+        return false;
+      }
+
+      if (gamma_rp != VK_NULL_HANDLE) {
+        VkFramebufferCreateInfo fbci{};
+        fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbci.renderPass = gamma_rp;
+        fbci.attachmentCount = 1;
+        fbci.pAttachments = &out.view;
+        fbci.width = width;
+        fbci.height = height;
+        fbci.layers = 1;
+        if (dfn.vkCreateFramebuffer(device, &fbci, nullptr, &out.framebuffer) != VK_SUCCESS) {
+          DestroyPredOutputImages(dev);
+          return false;
+        }
+      }
+      out.ever_written = false;
+
+      dst_infos[i].sampler = VK_NULL_HANDLE;
+      dst_infos[i].imageView = out.view;
+      dst_infos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      dst_writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      dst_writes[i].dstSet = pred_gamma_dst_sets[i];
+      dst_writes[i].dstBinding = 0;
+      dst_writes[i].dstArrayElement = 0;
+      dst_writes[i].descriptorCount = 1;
+      dst_writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+      dst_writes[i].pImageInfo = &dst_infos[i];
+    }
+
+    dfn.vkUpdateDescriptorSets(device, static_cast<u32>(dst_writes.size()), dst_writes.data(), 0,
+                               nullptr);
+    pred_out_width = width;
+    pred_out_height = height;
+    return true;
+  }
+
+  // Caller MUST ensure no predicted pass is in flight before calling when dimensions change.
+  bool EnsurePredFxaaImage(const VulkanCommandProcessor& cp, const gpu::vulkan::VulkanDevice* dev,
+                           u32 width, u32 height) {
+    if (!dev || width == 0 || height == 0) return false;
+    if (pred_fxaa_image != VK_NULL_HANDLE && pred_fxaa_width == width &&
+        pred_fxaa_height == height) {
+      return true;
+    }
+    if (!EnsurePredSwapDescriptors(cp, dev)) return false;
+    const VkSampler sampler = CpAccess::SwapSamplerLinearClamp(cp);
+    if (sampler == VK_NULL_HANDLE) return false;
+
+    DestroyPredFxaaImage(dev);
+    vulkan_device = dev;
+    const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+    const VkDevice device = dev->GetDevice();
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!gpu::vulkan::objects::CreateDedicatedAllocationImage(
+            dev, ici, gpu::vulkan::objects::MemoryPurpose::kDeviceLocal, pred_fxaa_image,
+            pred_fxaa_memory)) {
+      DestroyPredFxaaImage(dev);
+      return false;
+    }
+    CountAlloc();
+
+    VkImageViewCreateInfo vci{};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = pred_fxaa_image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    vci.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+    vci.subresourceRange = gpu::vulkan::objects::BuildSubresourceRange();
+    if (dfn.vkCreateImageView(device, &vci, nullptr, &pred_fxaa_view) != VK_SUCCESS) {
+      DestroyPredFxaaImage(dev);
+      return false;
+    }
+
+    VkDescriptorImageInfo storage_info{};
+    storage_info.sampler = VK_NULL_HANDLE;
+    storage_info.imageView = pred_fxaa_view;
+    storage_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkDescriptorImageInfo combined_info{};
+    combined_info.sampler = sampler;
+    combined_info.imageView = pred_fxaa_view;
+    combined_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = pred_fxaa_dst_storage_set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[0].pImageInfo = &storage_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = pred_fxaa_src_set;
+    writes[1].dstBinding = 0;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &combined_info;
+    dfn.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+
+    pred_fxaa_width = width;
+    pred_fxaa_height = height;
+    pred_fxaa_ever_written = false;
     return true;
   }
 
@@ -731,6 +1216,8 @@ struct PassObjects {
 
   void DestroyAll(const gpu::vulkan::VulkanDevice* dev) {
     const gpu::vulkan::VulkanDevice* target = dev ? dev : vulkan_device;
+    DestroyPredOutputImages(target);
+    DestroyPredSwapDescriptors(target);
     DestroyPatchedConstDescriptors(target);
     pred_const_buf.Destroy(target);
     start_resolve_buf.Destroy(target);
@@ -754,12 +1241,28 @@ struct PassObjects {
       const gpu::vulkan::VulkanDevice::Functions& dfn = target->GetFunctions();
       const VkDevice device = target->GetDevice();
       for (u32 i = 0; i < neutral::kMaxExtraPasses; ++i) {
+        gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyCommandPool, device,
+                                                   pass_cmd_pools[i]);
+        pass_cmds[i] = VK_NULL_HANDLE;
         gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyFence, device, pass_fences[i]);
         pass_fence_in_flight[i] = false;
       }
+      gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyCommandPool, device,
+                                                 present_cmd_pool);
+      present_cmd = VK_NULL_HANDLE;
+      gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyFence, device, present_fence);
+      present_fence_in_flight = false;
+      gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyQueryPool, device, gpu_query_pool);
     } else {
+      pass_cmd_pools.fill(VK_NULL_HANDLE);
+      pass_cmds.fill(VK_NULL_HANDLE);
       pass_fences.fill(VK_NULL_HANDLE);
       pass_fence_in_flight.fill(false);
+      present_cmd_pool = VK_NULL_HANDLE;
+      present_cmd = VK_NULL_HANDLE;
+      present_fence = VK_NULL_HANDLE;
+      present_fence_in_flight = false;
+      gpu_query_pool = VK_NULL_HANDLE;
     }
     vulkan_device = nullptr;
   }
@@ -850,6 +1353,66 @@ struct UnitState {
   std::vector<StartTexRec> start_tex;
   u64 start_tex_bytes = 0;
 
+  // Adaptive budget guard (with VkQueryPool GPU timing) and LateWindow fallback.
+  neutral::BudgetGuard guard;
+  neutral::LateWindow late_window{neutral::kStage1LateWindow, neutral::kStage1LateLimit,
+                                  neutral::kStage1LateHold};
+  std::array<u32, 16> pass_extra_ring{};
+  std::array<u32, 16> fight_tick_ring{
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+  bool in_fight = false;
+  u32 fight_enter_swap = 0;
+  u32 last_scale_area = 0;
+  bool last_tick_made = false;
+  bool last_tick_late_or_dropped = false;
+  u64 current_gap = 0;
+  bool last_tick_presented_any = false;
+
+  // GPU timestamp ledger state (active only when driver supports valid timestamps).
+  bool gpu_time_tried = false;
+  bool gpu_time_enabled = false;
+  u32 gpu_ts_valid_bits = 0;
+  f64 gpu_ts_ms_per_tick = 0.0;
+  neutral::gpu::Calibration gpu_cal{};
+  neutral::gpu::Ledger gpu_ledger;
+  u32 gpu_cur_real_pair = neutral::gpu::kNoPair;
+  u32 gpu_unit_pair[2] = {neutral::gpu::kNoPair, neutral::gpu::kNoPair};
+  u32 guard_drained_to = 0;
+  struct PendingUnitStamp {
+    u64 seq = 0;
+    bool is_real_sub = false;
+    u64 real_sub = 0;
+    u32 pass_slot = 0;
+  };
+  static constexpr size_t kUnitStampRingSize = 32;
+  std::array<PendingUnitStamp, kUnitStampRingSize> unit_stamp_ring{};
+  size_t unit_stamp_head = 0;
+  size_t unit_stamp_count = 0;
+  u64 unit_seq_next = 0;
+  u64 unit_seq_completed = 0;
+
+  // Pacing & pending predicted presents (GPU command thread only).
+  i64 last_real_refresh_qpc = 0;
+  struct PendingPresents {
+    bool active = false;
+    u32 swap = 0;
+    u32 count = 0;
+    u32 next_idx = 0;
+    i64 ref_qpc = 0;
+    u32 width = 0;
+    u32 height = 0;
+    bool is_8bpc = false;
+    u32 aspect_x = 16;
+    u32 aspect_y = 9;
+    gpu::Presenter* presenter = nullptr;
+  } pending;
+
+  // Reusable per-pass replay state & bindings (allocated once, reused across ticks).
+  std::vector<PatchedBind> pass_binds;
+  PassState pass_state;
+
   PassScratch scratch;
   PassObjects obj;
 };
@@ -860,6 +1423,7 @@ UnitState& St() {
 }
 
 bool g_finished = false;
+bool g_destroyed = false;
 std::atomic<int> g_line_state{0};  // 0 not written, 1 formatting, 2 published
 char g_line[1024] = {};
 
@@ -1068,28 +1632,48 @@ bool AddDedupImage(std::vector<VkImage>& seen, VkImage image) {
   return true;
 }
 
-bool ArePassFencesComplete(const gpu::vulkan::VulkanDevice* dev) {
+bool IsPassSlotComplete(const gpu::vulkan::VulkanDevice* dev, u32 slot) {
+  if (slot >= neutral::kMaxExtraPasses) return true;
   PassObjects& o = St().obj;
-  if (!dev) {
-    for (bool active : o.pass_fence_in_flight) {
-      if (active) return false;
-    }
+  if (!o.pass_fence_in_flight[slot] || o.pass_fences[slot] == VK_NULL_HANDLE) {
     return true;
   }
+  if (!dev) return false;
   const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
-  const VkDevice device = dev->GetDevice();
+  const VkResult res = dfn.vkGetFenceStatus(dev->GetDevice(), o.pass_fences[slot]);
+  if (res == VK_SUCCESS) {
+    o.pass_fence_in_flight[slot] = false;
+    return true;
+  }
+  return false;
+}
+
+bool ArePassFencesComplete(const gpu::vulkan::VulkanDevice* dev) {
   for (u32 i = 0; i < neutral::kMaxExtraPasses; ++i) {
-    if (!o.pass_fence_in_flight[i] || o.pass_fences[i] == VK_NULL_HANDLE) {
-      continue;
-    }
-    const VkResult res = dfn.vkGetFenceStatus(device, o.pass_fences[i]);
-    if (res == VK_SUCCESS) {
-      o.pass_fence_in_flight[i] = false;
-    } else {
-      return false;
-    }
+    if (!IsPassSlotComplete(dev, i)) return false;
   }
   return true;
+}
+
+bool WaitPresentFence(const gpu::vulkan::VulkanDevice* dev) {
+  UnitState& s = St();
+  PassObjects& o = s.obj;
+  if (!o.present_fence_in_flight || o.present_fence == VK_NULL_HANDLE) {
+    return true;
+  }
+  if (!dev) return false;
+  const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+  const VkResult res = dfn.vkWaitForFences(dev->GetDevice(), 1, &o.present_fence, VK_TRUE,
+                                           UINT64_MAX);
+  if (res == VK_SUCCESS) {
+    o.present_fence_in_flight = false;
+    return true;
+  }
+  if (!s.wait_failed_logged) {
+    s.wait_failed_logged = true;
+    REXGPU_INFO("unlocked: vulkan present fence wait failed ({})", static_cast<i32>(res));
+  }
+  return false;
 }
 
 bool WaitAllPassFences(const gpu::vulkan::VulkanDevice* dev) {
@@ -1120,6 +1704,210 @@ bool WaitAllPassFences(const gpu::vulkan::VulkanDevice* dev) {
     REXGPU_INFO("unlocked: vulkan pass fence wait failed ({})", static_cast<i32>(res));
   }
   return false;
+}
+
+bool WaitAllPassAndPresentFences(const gpu::vulkan::VulkanDevice* dev) {
+  const bool pass_ok = WaitAllPassFences(dev);
+  const bool pres_ok = WaitPresentFence(dev);
+  return pass_ok && pres_ok;
+}
+
+void ClearPendingPresents(bool count_dropped) {
+  UnitState& s = St();
+  if (count_dropped && s.pending.active && s.pending.next_idx < s.pending.count) {
+    s.counts.dropped += static_cast<u64>(s.pending.count - s.pending.next_idx);
+    s.last_tick_late_or_dropped = true;
+  }
+  s.pending.active = false;
+  s.pending.count = 0;
+  s.pending.next_idx = 0;
+  s.pending.presenter = nullptr;
+  s.pending_presents_active = false;
+}
+
+f64 StampMs(i64 ticks) {
+  const i64 freq = neutral::StampFrequency();
+  if (freq <= 0) return 0.0;
+  return static_cast<f64>(ticks) * (1000.0 / static_cast<f64>(freq));
+}
+
+// ---- VkQueryPool GPU timing helpers ----
+
+void GpuSetup(VulkanCommandProcessor& cp) {
+  UnitState& s = St();
+  if (s.gpu_time_tried) return;
+  s.gpu_time_tried = true;
+
+  const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
+  if (!dev) return;
+  const gpu::vulkan::VulkanInstance* inst = dev->GetVulkanInstance();
+  if (!inst) return;
+  const VkPhysicalDevice phys = dev->GetPhysicalDevice();
+  if (phys == VK_NULL_HANDLE) return;
+
+  const auto& ifn = inst->GetFunctions();
+  VkPhysicalDeviceProperties props{};
+  ifn.vkGetPhysicalDeviceProperties(phys, &props);
+
+  u32 qf_count = 0;
+  ifn.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, nullptr);
+  u32 valid_bits = 0;
+  const u32 gc_qf = dev->GetQueueFamilyGraphicsCompute();
+  if (qf_count > 0 && gc_qf < qf_count) {
+    std::vector<VkQueueFamilyProperties> qf_props(qf_count);
+    ifn.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, qf_props.data());
+    valid_bits = qf_props[gc_qf].timestampValidBits;
+  }
+
+  if (!detail::HasValidVulkanTimestamps(props.limits.timestampComputeAndGraphics != VK_FALSE,
+                                        valid_bits, props.limits.timestampPeriod)) {
+    REXGPU_INFO("unlocked: vulkan GPU timestamps unavailable (ts_cg={} bits={} period={}), using LateWindow fallback",
+                props.limits.timestampComputeAndGraphics != VK_FALSE, valid_bits,
+                props.limits.timestampPeriod);
+    return;
+  }
+
+  const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+  const VkDevice device = dev->GetDevice();
+  if (!dfn.vkCreateQueryPool || !dfn.vkCmdResetQueryPool || !dfn.vkCmdWriteTimestamp ||
+      !dfn.vkGetQueryPoolResults) {
+    REXGPU_WARN("unlocked: vulkan timestamp functions unavailable, using LateWindow fallback");
+    return;
+  }
+
+  VkQueryPoolCreateInfo qpci{};
+  qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+  qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  qpci.queryCount = neutral::gpu::kQueries;
+  if (dfn.vkCreateQueryPool(device, &qpci, nullptr, &s.obj.gpu_query_pool) != VK_SUCCESS ||
+      s.obj.gpu_query_pool == VK_NULL_HANDLE) {
+    REXGPU_WARN("unlocked: failed to create Vulkan timestamp VkQueryPool, using LateWindow fallback");
+    return;
+  }
+  CountAlloc();
+
+  s.obj.vulkan_device = dev;
+  s.gpu_ts_valid_bits = valid_bits;
+  s.gpu_ts_ms_per_tick = detail::VulkanTimestampPeriodMs(props.limits.timestampPeriod);
+  s.gpu_cal.gpu = 0;
+  s.gpu_cal.cpu = 0;
+  s.gpu_cal.gpu_freq = detail::VulkanTimestampFrequencyHz(props.limits.timestampPeriod);
+  s.gpu_cal.qpc_freq = std::max<i64>(1, neutral::StampFrequency());
+  s.gpu_time_enabled = true;
+}
+
+void AdvanceUnitStampCompletions(const gpu::vulkan::VulkanDevice* dev, u64 real_completed) {
+  UnitState& s = St();
+  while (s.unit_stamp_count > 0) {
+    const UnitState::PendingUnitStamp& head = s.unit_stamp_ring[s.unit_stamp_head];
+    const bool done = head.is_real_sub ? (real_completed >= head.real_sub)
+                                       : IsPassSlotComplete(dev, head.pass_slot);
+    if (!done) break;
+    if (head.seq > s.unit_seq_completed) {
+      s.unit_seq_completed = head.seq;
+    }
+    s.unit_stamp_head = (s.unit_stamp_head + 1) % UnitState::kUnitStampRingSize;
+    --s.unit_stamp_count;
+  }
+}
+
+void GpuHarvest(VulkanCommandProcessor& cp) {
+  UnitState& s = St();
+  if (!s.gpu_time_enabled || s.obj.gpu_query_pool == VK_NULL_HANDLE) return;
+  const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
+  if (!dev) return;
+
+  const u64 real_completed = cp.GetCompletedSubmission();
+  AdvanceUnitStampCompletions(dev, real_completed);
+
+  const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+  const VkDevice device = dev->GetDevice();
+  const VkQueryPool pool = s.obj.gpu_query_pool;
+  const u32 valid_bits = s.gpu_ts_valid_bits;
+
+  s.gpu_ledger.Harvest(
+      real_completed, s.unit_seq_completed,
+      [&](u32 pair_idx, u64& begin_out, u64& end_out) {
+        u64 raw[2] = {0, 0};
+        const VkResult r = dfn.vkGetQueryPoolResults(
+            device, pool, 2u * pair_idx, 2u, sizeof(raw), raw, sizeof(u64), VK_QUERY_RESULT_64_BIT);
+        if (r != VK_SUCCESS ||
+            !detail::NormalizeVulkanTimestampPair(raw[0], raw[1], valid_bits, begin_out, end_out)) {
+          // Force end < begin so Ledger marks the sample untimed without blocking.
+          begin_out = 1;
+          end_out = 0;
+        }
+      },
+      s.gpu_cal);
+
+  if (s.gpu_ts_ms_per_tick > 0.0) {
+    const f64 ms_per_tick = s.gpu_ts_ms_per_tick;
+    s.gpu_ledger.DrainCompletedForGuard(
+        [&](u32 tick, u64 real_ticks) {
+          // Only feed fight-scene real GPU durations from the current fight into BudgetGuard so
+          // lightweight menu/loading frames or prior stages never pollute real_est_ms_.
+          if (s.in_fight && tick >= s.fight_enter_swap && s.fight_tick_ring[tick & 15u] == tick) {
+            s.guard.ObserveReal(static_cast<f64>(real_ticks) * ms_per_tick);
+          }
+        },
+        [&](u32 tick, u64 pass_ticks, u64 start_ticks) {
+          if (s.in_fight && tick >= s.fight_enter_swap) {
+            const u32 extra = s.pass_extra_ring[tick & 15u];
+            s.guard.ObservePass(static_cast<f64>(pass_ticks) * ms_per_tick,
+                                static_cast<f64>(start_ticks) * ms_per_tick, extra ? extra : 1u);
+          }
+        });
+  }
+}
+
+void GpuUnitBegin(const gpu::vulkan::VulkanDevice* dev, VkCommandBuffer cmd,
+                  neutral::gpu::UnitPart part, u32 tick) {
+  UnitState& s = St();
+  if (!s.gpu_time_enabled || !dev || cmd == VK_NULL_HANDLE ||
+      s.obj.gpu_query_pool == VK_NULL_HANDLE) {
+    return;
+  }
+  const u32 p = s.gpu_ledger.ArmUnit(part, tick);
+  s.gpu_unit_pair[static_cast<u32>(part)] = p;
+  if (p != neutral::gpu::kNoPair) {
+    const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+    dfn.vkCmdResetQueryPool(cmd, s.obj.gpu_query_pool, 2u * p, 2u);
+    dfn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.obj.gpu_query_pool, 2u * p);
+  }
+}
+
+void GpuUnitEnd(const gpu::vulkan::VulkanDevice* dev, VkCommandBuffer cmd,
+                neutral::gpu::UnitPart part) {
+  UnitState& s = St();
+  if (!s.gpu_time_enabled || !dev || cmd == VK_NULL_HANDLE ||
+      s.obj.gpu_query_pool == VK_NULL_HANDLE) {
+    return;
+  }
+  const u32 p = s.gpu_unit_pair[static_cast<u32>(part)];
+  if (p == neutral::gpu::kNoPair) return;
+  const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+  dfn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.obj.gpu_query_pool,
+                          2u * p + 1u);
+}
+
+void GpuUnitSubmitted(neutral::gpu::UnitPart part, bool is_real_sub, u64 real_sub, u32 pass_slot) {
+  UnitState& s = St();
+  if (!s.gpu_time_enabled) return;
+  const u64 seq = ++s.unit_seq_next;
+  if (s.unit_stamp_count < UnitState::kUnitStampRingSize) {
+    const size_t tail = (s.unit_stamp_head + s.unit_stamp_count) % UnitState::kUnitStampRingSize;
+    s.unit_stamp_ring[tail] = UnitState::PendingUnitStamp{seq, is_real_sub, real_sub, pass_slot};
+    ++s.unit_stamp_count;
+  }
+  s.gpu_ledger.SubmitUnit(part, seq);
+  s.gpu_unit_pair[static_cast<u32>(part)] = neutral::gpu::kNoPair;
+}
+
+void GpuUnitDisarm(neutral::gpu::UnitPart part) {
+  UnitState& s = St();
+  if (!s.gpu_time_enabled) return;
+  s.gpu_ledger.DisarmUnit(part);
+  s.gpu_unit_pair[static_cast<u32>(part)] = neutral::gpu::kNoPair;
 }
 
 bool PassInFlight() {
@@ -1162,13 +1950,13 @@ void ResetTick(KeptTick& t, u32 swap, u64 first_frame);
 void WaitPassFencesAndResetInternal(VulkanCommandProcessor* cp, bool clear_active_tick,
                                     bool exiting) {
   UnitState& s = St();
+  ClearPendingPresents(false);
   const gpu::vulkan::VulkanDevice* dev = cp ? CpAccess::Device(*cp) : s.obj.vulkan_device;
-  if (!WaitAllPassFences(dev)) {
+  if (!WaitAllPassAndPresentFences(dev)) {
     ++s.counts.wait_failed;
   } else if (cp) {
     s.obj.ReclaimRetiredBuffers(dev, cp->GetCompletedSubmission(), true);
   }
-  s.pending_presents_active = false;
   if (exiting) {
     s.hold.pass_hold = false;
     s.hold.release_once = false;
@@ -1504,6 +2292,7 @@ size_t AcquireStagingRtImage(const gpu::vulkan::VulkanDevice* vulkan_device, VkI
 
 bool WantKeep() {
   if (!Latch().enabled) return false;
+  if (Latch().force_scene_on) return true;
   return neutral::SceneAllows(St().scene_prev);
 }
 
@@ -1544,13 +2333,33 @@ void StartTick(VulkanCommandProcessor& cp) {
     s.tick_kept = false;
     return;
   }
+  const u32 area = sx * sy;
+  if (s.last_scale_area != area) {
+    s.last_scale_area = area;
+    s.guard.Reset();
+    s.late_window.Reset();
+  }
+  if (!s.in_fight) {
+    s.in_fight = true;
+    s.fight_enter_swap = swap;
+    s.guard.OnSceneEnter();
+    s.late_window.Reset();
+  }
+  s.fight_tick_ring[swap & 15u] = swap;
+
   const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
   s.obj.vulkan_device = dev;
   const neutral::HoldStart held = s.hold.StartKeptTick(
       [&] { return ArePassFencesComplete(dev); },
       [&] {
+        const i64 wait_start = neutral::StampNow();
+        const bool reached = WaitAllPassFences(dev);
+        const i64 wait_ticks = neutral::StampNow() - wait_start;
         ++s.counts.hold_waits;
-        return WaitAllPassFences(dev);
+        if (reached && s.gpu_time_enabled) {
+          s.guard.NoteHoldWait(StampMs(wait_ticks));
+        }
+        return reached;
       },
       s.tick.lists);
   if (held == neutral::HoldStart::kWaitFailed) {
@@ -1572,7 +2381,13 @@ void StartTick(VulkanCommandProcessor& cp) {
     CountAlloc();
     s.tick.draws.reserve(kCaptureReserve);
   }
-  PrepareStartSave(cp, swap);
+  const bool want_start =
+      s.gpu_time_enabled ? s.guard.WantStartSave(Latch().target_extra) : s.late_window.Allowed();
+  if (want_start) {
+    PrepareStartSave(cp, swap);
+  } else {
+    ClearStartSaveState(s);
+  }
 }
 
 void KeepSubmission(const VulkanCommandProcessor& cp, const DeferredCommandBuffer& list,
@@ -3060,6 +3875,582 @@ void RecordPostPassRestore(VulkanCommandProcessor& cp, VkCommandBuffer cmd, cons
   barriers.Flush(dfn, cmd);
 }
 
+bool RecordSwapTail(VulkanCommandProcessor& cp, VkCommandBuffer cmd, u32 slot,
+                    const SwapInputs& in) {
+  if (!Enabled() || g_finished || cmd == VK_NULL_HANDLE || slot >= neutral::kMaxExtraPasses) {
+    return false;
+  }
+  if (in.swap_image == VK_NULL_HANDLE || in.swap_view == VK_NULL_HANDLE ||
+      in.gamma_ramp_set == VK_NULL_HANDLE || in.width == 0 || in.height == 0) {
+    return false;
+  }
+  const gpu::vulkan::VulkanDevice* vulkan_device = CpAccess::Device(cp);
+  if (!vulkan_device) {
+    return false;
+  }
+  UnitState& s = St();
+  PassObjects& o = s.obj;
+  PassScratch& sc = s.scratch;
+  o.vulkan_device = vulkan_device;
+
+  if (o.pred_out_width != in.width || o.pred_out_height != in.height ||
+      o.pred_output_images[slot].image == VK_NULL_HANDLE ||
+      o.pred_swap_source_sets[slot] == VK_NULL_HANDLE) {
+    return false;
+  }
+
+  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+  const VkDevice device = vulkan_device->GetDevice();
+
+  // Select compute vs graphics apply-gamma & optional FXAA (mirroring VulkanCommandProcessor::IssueSwap).
+  bool use_fxaa = in.use_fxaa;
+  VkPipeline compute_pipeline = CpAccess::SelectSwapApplyGammaComputePipeline(
+      cp, in.use_pwl_gamma_ramp, use_fxaa, in.swap_source_requires_compute_rb_swap);
+  VkPipeline fxaa_pipeline = CpAccess::SwapFxaaPipeline(cp, in.fxaa_extreme);
+  if (use_fxaa) {
+    if (compute_pipeline == VK_NULL_HANDLE || fxaa_pipeline == VK_NULL_HANDLE ||
+        CpAccess::SwapFxaaPipelineLayout(cp) == VK_NULL_HANDLE ||
+        !o.EnsurePredFxaaImage(cp, vulkan_device, in.width, in.height)) {
+      use_fxaa = false;
+      compute_pipeline = CpAccess::SelectSwapApplyGammaComputePipeline(
+          cp, in.use_pwl_gamma_ramp, false, in.swap_source_requires_compute_rb_swap);
+    }
+  }
+  const bool use_compute_gamma =
+      compute_pipeline != VK_NULL_HANDLE &&
+      CpAccess::SwapApplyGammaComputePipelineLayout(cp) != VK_NULL_HANDLE;
+
+  // Update this slot's dedicated swap-source descriptor set (safe: pass fence for `slot` is idle).
+  VkDescriptorImageInfo src_info{};
+  src_info.sampler = VK_NULL_HANDLE;
+  src_info.imageView = in.swap_view;
+  src_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VkWriteDescriptorSet src_write{};
+  src_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  src_write.dstSet = o.pred_swap_source_sets[slot];
+  src_write.dstBinding = 0;
+  src_write.dstArrayElement = 0;
+  src_write.descriptorCount = 1;
+  src_write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  src_write.pImageInfo = &src_info;
+  dfn.vkUpdateDescriptorSets(device, 1, &src_write, 0, nullptr);
+
+  PredOutputImage& dst_out = o.pred_output_images[slot];
+  const VkPipelineStageFlags guest_stages = CpAccess::GuestShaderStages(cp);
+  BarrierBatch barriers(sc.buf_barriers, sc.img_barriers);
+
+  // Explicitly ensure `swap_image` is in SHADER_READ_ONLY_OPTIMAL and visible to apply-gamma.
+  const VkImageLayout src_old_layout =
+      (in.swap_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+       in.swap_layout == VK_IMAGE_LAYOUT_PREINITIALIZED)
+          ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+          : in.swap_layout;
+  barriers.PushImage(
+      in.swap_image, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT | guest_stages | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      use_compute_gamma ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                        : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+      src_old_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+  constexpr VkPipelineStageFlags kDstPriorStages =
+      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  constexpr VkAccessFlags kDstPriorAccess =
+      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+  if (use_compute_gamma) {
+    barriers.PushImage(
+        dst_out.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        dst_out.ever_written ? kDstPriorStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_out.ever_written ? kDstPriorAccess : 0,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    dst_out.ever_written = true;
+
+    if (use_fxaa) {
+      barriers.PushImage(
+          o.pred_fxaa_image, VK_IMAGE_ASPECT_COLOR_BIT,
+          o.pred_fxaa_ever_written ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                   : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          o.pred_fxaa_ever_written ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_SHADER_WRITE_BIT,
+          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+      o.pred_fxaa_ever_written = true;
+    }
+    barriers.Flush(dfn, cmd);
+
+    const VkPipelineLayout gamma_layout = CpAccess::SwapApplyGammaComputePipelineLayout(cp);
+    const std::array<VkDescriptorSet, 3> gamma_sets = {
+        in.gamma_ramp_set,
+        o.pred_swap_source_sets[slot],
+        use_fxaa ? o.pred_fxaa_dst_storage_set : o.pred_gamma_dst_sets[slot],
+    };
+    dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gamma_layout, 0,
+                                static_cast<u32>(gamma_sets.size()), gamma_sets.data(), 0,
+                                nullptr);
+    const u32 gamma_constants[2] = {in.width, in.height};
+    dfn.vkCmdPushConstants(cmd, gamma_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(gamma_constants), gamma_constants);
+    dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
+    const u32 group_count_x = (in.width + 15u) / 16u;
+    const u32 group_count_y = (in.height + 7u) / 8u;
+    dfn.vkCmdDispatch(cmd, group_count_x, group_count_y, 1);
+
+    if (use_fxaa) {
+      barriers.PushImage(o.pred_fxaa_image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      barriers.Flush(dfn, cmd);
+
+      const VkPipelineLayout fxaa_layout = CpAccess::SwapFxaaPipelineLayout(cp);
+      const std::array<VkDescriptorSet, 2> fxaa_sets = {
+          o.pred_fxaa_src_set,
+          o.pred_gamma_dst_sets[slot],
+      };
+      dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fxaa_layout, 0,
+                                  static_cast<u32>(fxaa_sets.size()), fxaa_sets.data(), 0, nullptr);
+      struct FxaaPushConstants {
+        u32 size[2];
+        f32 size_inv[2];
+      } fxaa_constants = {{in.width, in.height},
+                          {1.0f / static_cast<f32>(in.width), 1.0f / static_cast<f32>(in.height)}};
+      dfn.vkCmdPushConstants(cmd, fxaa_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                             sizeof(fxaa_constants), &fxaa_constants);
+      dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fxaa_pipeline);
+      dfn.vkCmdDispatch(cmd, group_count_x, group_count_y, 1);
+    }
+
+    barriers.PushImage(dst_out.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barriers.Flush(dfn, cmd);
+    return true;
+  }
+
+  // Graphics apply-gamma fallback path.
+  const VkRenderPass gamma_rp = CpAccess::SwapApplyGammaRenderPass(cp);
+  const VkPipelineLayout gamma_layout = CpAccess::SwapApplyGammaPipelineLayout(cp);
+  const VkPipeline graphics_pipeline = CpAccess::SelectSwapApplyGammaGraphicsPipeline(
+      cp, in.use_pwl_gamma_ramp, in.swap_source_requires_compute_rb_swap);
+  if (gamma_rp == VK_NULL_HANDLE || gamma_layout == VK_NULL_HANDLE ||
+      graphics_pipeline == VK_NULL_HANDLE || dst_out.framebuffer == VK_NULL_HANDLE) {
+    return false;
+  }
+
+  if (dst_out.ever_written) {
+    barriers.PushImage(dst_out.image, VK_IMAGE_ASPECT_COLOR_BIT, kDstPriorStages,
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, kDstPriorAccess,
+                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  }
+  dst_out.ever_written = true;
+  barriers.Flush(dfn, cmd);
+
+  VkRenderPassBeginInfo rpbi{};
+  rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  rpbi.renderPass = gamma_rp;
+  rpbi.framebuffer = dst_out.framebuffer;
+  rpbi.renderArea.offset = {0, 0};
+  rpbi.renderArea.extent = {in.width, in.height};
+  dfn.vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+  VkViewport viewport{};
+  viewport.x = 0.0f;
+  viewport.y = 0.0f;
+  viewport.width = static_cast<f32>(in.width);
+  viewport.height = static_cast<f32>(in.height);
+  viewport.minDepth = 0.0f;
+  viewport.maxDepth = 1.0f;
+  dfn.vkCmdSetViewport(cmd, 0, 1, &viewport);
+
+  VkRect2D scissor{};
+  scissor.offset = {0, 0};
+  scissor.extent = {in.width, in.height};
+  dfn.vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+  dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipeline);
+  const std::array<VkDescriptorSet, 2> gamma_sets = {
+      in.gamma_ramp_set,
+      o.pred_swap_source_sets[slot],
+  };
+  dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gamma_layout, 0,
+                              static_cast<u32>(gamma_sets.size()), gamma_sets.data(), 0, nullptr);
+  dfn.vkCmdDraw(cmd, 3, 1, 0, 0);
+  dfn.vkCmdEndRenderPass(cmd);
+
+  barriers.PushImage(dst_out.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  barriers.Flush(dfn, cmd);
+  return true;
+}
+
+namespace {
+
+bool PresentPredicted(VulkanCommandProcessor& cp, u32 pass_idx) {
+  UnitState& s = St();
+  PassObjects& o = s.obj;
+  if (pass_idx >= neutral::kMaxExtraPasses || !s.pending.presenter) {
+    return false;
+  }
+  const gpu::vulkan::VulkanDevice* vulkan_device = CpAccess::Device(cp);
+  if (!vulkan_device) {
+    return false;
+  }
+  if (!detail::PendingPresentMatchesOutput(s.pending.width, s.pending.height, o.pred_out_width,
+                                           o.pred_out_height)) {
+    return false;
+  }
+  const VkImage src_image = o.pred_output_images[pass_idx].image;
+  if (src_image == VK_NULL_HANDLE) {
+    return false;
+  }
+  if (!o.EnsurePresentObjects(vulkan_device)) {
+    return false;
+  }
+
+  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+  const VkDevice device = vulkan_device->GetDevice();
+  const u32 width = s.pending.width;
+  const u32 height = s.pending.height;
+  const bool is_8bpc = s.pending.is_8bpc;
+
+  const bool ok = s.pending.presenter->RefreshPredictedGuestOutput(
+      width, height, s.pending.aspect_x, s.pending.aspect_y,
+      [&](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
+        auto& vk_ctx =
+            static_cast<gpu::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(context);
+        const VkImage dst_image = vk_ctx.GetImage();
+        if (dst_image == VK_NULL_HANDLE) {
+          return false;
+        }
+        context.SetIs8bpc(is_8bpc);
+
+        if (o.present_fence_in_flight) {
+          if (dfn.vkWaitForFences(device, 1, &o.present_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            return false;
+          }
+          o.present_fence_in_flight = false;
+        }
+        if (dfn.vkResetFences(device, 1, &o.present_fence) != VK_SUCCESS) {
+          return false;
+        }
+        if (dfn.vkResetCommandPool(device, o.present_cmd_pool, 0) != VK_SUCCESS) {
+          return false;
+        }
+
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (dfn.vkBeginCommandBuffer(o.present_cmd, &cbbi) != VK_SUCCESS) {
+          return false;
+        }
+
+        VkImageMemoryBarrier pre_b{};
+        pre_b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        pre_b.srcAccessMask = vk_ctx.HasImageBeenWritten()
+                                  ? gpu::vulkan::VulkanPresenter::kGuestOutputInternalAccessMask
+                                  : 0;
+        pre_b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        pre_b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        pre_b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        pre_b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_b.image = dst_image;
+        pre_b.subresourceRange = gpu::vulkan::objects::BuildSubresourceRange();
+        dfn.vkCmdPipelineBarrier(
+            o.present_cmd,
+            vk_ctx.HasImageBeenWritten()
+                ? gpu::vulkan::VulkanPresenter::kGuestOutputInternalStageMask
+                : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &pre_b);
+
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.srcOffset = {0, 0, 0};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstOffset = {0, 0, 0};
+        region.extent = {width, height, 1};
+        dfn.vkCmdCopyImage(o.present_cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+        VkImageMemoryBarrier post_b{};
+        post_b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        post_b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post_b.dstAccessMask = gpu::vulkan::VulkanPresenter::kGuestOutputInternalAccessMask;
+        post_b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        post_b.newLayout = gpu::vulkan::VulkanPresenter::kGuestOutputInternalLayout;
+        post_b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_b.image = dst_image;
+        post_b.subresourceRange = gpu::vulkan::objects::BuildSubresourceRange();
+        dfn.vkCmdPipelineBarrier(
+            o.present_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            gpu::vulkan::VulkanPresenter::kGuestOutputInternalStageMask, 0, 0, nullptr, 0, nullptr,
+            1, &post_b);
+
+        if (dfn.vkEndCommandBuffer(o.present_cmd) != VK_SUCCESS) {
+          return false;
+        }
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &o.present_cmd;
+        VkResult submit_res;
+        {
+          gpu::vulkan::VulkanDevice::Queue::Acquisition queue_acq =
+              vulkan_device->AcquireQueue(vulkan_device->GetQueueFamilyGraphicsCompute(), 0);
+          submit_res = dfn.vkQueueSubmit(queue_acq.GetQueue(), 1, &si, o.present_fence);
+        }
+        if (submit_res != VK_SUCCESS) {
+          if (submit_res == VK_ERROR_DEVICE_LOST) {
+            CpAccess::OnHostGPULoss(cp);
+          }
+          return false;
+        }
+        o.present_fence_in_flight = true;
+        return true;
+      });
+  if (ok) {
+    CpAccess::NotifyPredictedPresent(cp);
+  }
+  return ok;
+}
+
+void DrainDuePresents(VulkanCommandProcessor& cp) {
+  UnitState& s = St();
+  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished) return;
+  const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
+  const neutral::PaceLimits limits{neutral::StampFrequency()};
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+    const u32 idx = s.pending.next_idx;
+    const i64 now = neutral::StampNow();
+    if (now < neutral::SlotTarget(s.pending.ref_qpc, idx, s.pending.count, limits)) break;
+    const bool ready = IsPassSlotComplete(dev, idx);
+    const neutral::PaceAction act =
+        neutral::AtCheckSlot(now, s.pending.ref_qpc, idx, s.pending.count, ready, false, limits);
+    if (act == neutral::PaceAction::kPresent) {
+      if (PresentPredicted(cp, idx)) {
+        ++s.counts.presented;
+        neutral::AddPresentedCount(1);
+        s.last_tick_presented_any = true;
+      } else {
+        ++s.counts.dropped;
+        s.last_tick_late_or_dropped = true;
+      }
+      ++s.pending.next_idx;
+      continue;
+    }
+    if (act == neutral::PaceAction::kLate) {
+      ++s.counts.late;
+      s.last_tick_late_or_dropped = true;
+      ++s.pending.next_idx;
+      continue;
+    }
+    break;
+  }
+  if (s.pending.next_idx >= s.pending.count) {
+    s.pending.active = false;
+    s.pending_presents_active = false;
+  }
+}
+
+StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
+  UnitState& s = St();
+  PassObjects& o = s.obj;
+  ClearPendingPresents(false);
+
+  if (!ctx.cp) {
+    return StandDown::kPassFailed;
+  }
+  VulkanCommandProcessor& cp = *ctx.cp;
+  const gpu::vulkan::VulkanDevice* vulkan_device = CpAccess::Device(cp);
+  if (!vulkan_device) {
+    return StandDown::kPassFailed;
+  }
+  o.vulkan_device = vulkan_device;
+
+  u32 sx = 1, sy = 1;
+  CpAccess::Scale(cp, sx, sy);
+  if (!neutral::ScaleOffered(sx, sy)) {
+    return StandDown::kPassFailed;
+  }
+
+  const u32 target_extra = Latch().target_extra;
+  const u32 guard_allowed =
+      s.gpu_time_enabled ? s.guard.AllowedExtraPasses(target_extra) : target_extra;
+  const u32 extra = detail::ChooseAllowedExtraPasses(
+      s.gpu_time_enabled, target_extra, guard_allowed, s.late_window.Allowed(),
+      detail::kMilestone1MaxExtraPasses);
+  if (extra == 0) {
+    if (s.gpu_time_enabled) {
+      s.guard.NoteSkipped();
+      return StandDown::kNoHeadroom;
+    }
+    return StandDown::kLate;
+  }
+
+  neutral::PassFacts facts{};
+  facts.stopped = g_finished;
+  facts.not_kept = !s.tick_kept || s.tick.lists == 0;
+  facts.not_closed = s.tick_kept && s.tick.swap != swap;
+  facts.cache_clear = s.tick_kept && s.tick.cache_clear;
+  facts.no_swap_tail =
+      s.tick_kept && (!s.tick.swap_tail_set || s.tick.swap_tail_list + 1u != s.tick.lists);
+  facts.no_swap_inputs = s.swap_in_swap != swap || s.swap_in.swap_image == VK_NULL_HANDLE ||
+                         s.swap_in.swap_view == VK_NULL_HANDLE ||
+                         s.swap_in.gamma_ramp_set == VK_NULL_HANDLE || s.swap_in.width == 0 ||
+                         s.swap_in.height == 0;
+  facts.objects = s.tick.pool_reset || s.tick.readback_destroyed || s.tick.texture_destroyed ||
+                  s.tick.rt_destroyed;
+  const neutral::PassBlock basic_block = neutral::FirstBlock(facts);
+  if (basic_block != neutral::PassBlock::kNone) {
+    return neutral::StandDownFor(basic_block);
+  }
+
+  // Ensure previous pass work is complete before overwriting pred_const_buf or descriptors.
+  if (!ArePassFencesComplete(vulkan_device)) {
+    if (!WaitAllPassFences(vulkan_device)) {
+      ++s.counts.wait_failed;
+      return StandDown::kPassFailed;
+    }
+  }
+
+  // Resize predicted output images safely: await BOTH pass_fences and present_fence first.
+  const bool need_output_recreate = o.pred_out_width != s.swap_in.width ||
+                                    o.pred_out_height != s.swap_in.height ||
+                                    o.pred_output_images[0].image == VK_NULL_HANDLE;
+  if (need_output_recreate) {
+    ClearPendingPresents(false);
+    if (!WaitAllPassAndPresentFences(vulkan_device)) {
+      ++s.counts.wait_failed;
+      return StandDown::kPassFailed;
+    }
+    if (!o.EnsurePredOutputImages(cp, vulkan_device, s.swap_in.width, s.swap_in.height)) {
+      return StandDown::kPassFailed;
+    }
+  }
+
+  if (!o.EnsurePassCommands(vulkan_device) || !o.EnsurePresentObjects(vulkan_device)) {
+    return StandDown::kPassFailed;
+  }
+
+  u64 pass_stride = 0;
+  const StandDown pred_res =
+      PreparePredictedConstantsMultiPass(cp, swap, extra, t, s.pass_binds, pass_stride);
+  if (pred_res != StandDown::kNone) {
+    return pred_res;
+  }
+
+  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+  const VkDevice device = vulkan_device->GetDevice();
+
+  for (u32 pass_idx = 0; pass_idx < extra; ++pass_idx) {
+    const bool is_first = pass_idx == 0;
+    const bool is_last = (pass_idx + 1u) == extra;
+    VkCommandPool pool = o.pass_cmd_pools[pass_idx];
+    VkCommandBuffer cmd = o.pass_cmds[pass_idx];
+    VkFence fence = o.pass_fences[pass_idx];
+
+    if (dfn.vkResetCommandPool(device, pool, 0) != VK_SUCCESS) {
+      if (is_first) GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      return StandDown::kPassFailed;
+    }
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (dfn.vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS) {
+      if (is_first) GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      return StandDown::kPassFailed;
+    }
+
+    if (is_first) {
+      GpuUnitBegin(vulkan_device, cmd, neutral::gpu::UnitPart::kPass, swap);
+    }
+
+    if (!RecordPrePassSaveAndRewind(cp, cmd, is_first, s.pass_state)) {
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      (void)dfn.vkEndCommandBuffer(cmd);
+      return neutral::StandDownFor(s.pass_state.block);
+    }
+
+    ReplayTickDrawsForPass(cp, cmd, s.pass_binds, static_cast<u64>(pass_idx) * pass_stride);
+
+    if (!RecordSwapTail(cp, cmd, pass_idx, s.swap_in)) {
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      (void)dfn.vkEndCommandBuffer(cmd);
+      return StandDown::kPassFailed;
+    }
+
+    if (is_last) {
+      RecordPostPassRestore(cp, cmd, s.pass_state);
+      GpuUnitEnd(vulkan_device, cmd, neutral::gpu::UnitPart::kPass);
+    }
+
+    if (dfn.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      return StandDown::kPassFailed;
+    }
+
+    if (dfn.vkResetFences(device, 1, &fence) != VK_SUCCESS) {
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      return StandDown::kPassFailed;
+    }
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VkResult submit_res;
+    {
+      gpu::vulkan::VulkanDevice::Queue::Acquisition queue_acq =
+          vulkan_device->AcquireQueue(vulkan_device->GetQueueFamilyGraphicsCompute(), 0);
+      submit_res = dfn.vkQueueSubmit(queue_acq.GetQueue(), 1, &si, fence);
+    }
+    if (submit_res != VK_SUCCESS) {
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      if (submit_res == VK_ERROR_DEVICE_LOST) {
+        CpAccess::OnHostGPULoss(cp);
+      }
+      return StandDown::kPassFailed;
+    }
+    o.pass_fence_in_flight[pass_idx] = true;
+
+    if (is_last) {
+      GpuUnitSubmitted(neutral::gpu::UnitPart::kPass, false, 0, pass_idx);
+      s.pass_extra_ring[swap & 15u] = extra;
+      if (s.gpu_time_enabled) {
+        s.guard.NoteSubmittedExtra(extra);
+      }
+    }
+  }
+
+  if (ctx.presenter && ctx.refreshed && s.last_real_refresh_qpc != 0) {
+    s.pending.active = true;
+    s.pending.swap = swap;
+    s.pending.count = extra;
+    s.pending.next_idx = 0;
+    s.pending.ref_qpc = s.last_real_refresh_qpc;
+    s.pending.width = s.swap_in.width;
+    s.pending.height = s.swap_in.height;
+    s.pending.is_8bpc = !s.swap_in.use_pwl_gamma_ramp && !s.swap_in.use_fxaa;
+    s.pending.aspect_x = s.swap_in.display_aspect_ratio_x;
+    s.pending.aspect_y = s.swap_in.display_aspect_ratio_y;
+    s.pending.presenter = ctx.presenter;
+    s.pending_presents_active = true;
+  }
+
+  return StandDown::kNone;
+}
+
+}  // namespace
+
 void WaitPassFencesAndReset(VulkanCommandProcessor& cp) {
   if (!Enabled()) return;
   WaitPassFencesAndResetInternal(&cp, true, false);
@@ -3092,7 +4483,8 @@ void Start(VulkanCommandProcessor& cp) {
 }
 
 void AtExit(VulkanCommandProcessor& cp) {
-  if (g_finished) return;
+  if (g_destroyed) return;
+  g_destroyed = true;
   g_finished = true;
   neutral::SetStoodDown(true);
   neutral::SetShutdownWriter(nullptr);
@@ -3107,10 +4499,29 @@ void AtExit(VulkanCommandProcessor& cp) {
 }
 
 void OnSwapEntry(VulkanCommandProcessor& cp) {
-  (void)cp;
   if ((!Enabled() && !Instrumented()) || g_finished) return;
   CountHook();
-  (void)neutral::NoteSwapEntry();
+  const u32 swap = neutral::NoteSwapEntry();
+  if (!Enabled()) return;
+  ClearPendingPresents(true);
+  if (neutral::ShutdownRequested()) {
+    g_finished = true;
+    neutral::SetStoodDown(true);
+    WriteRateEnabledLine();
+    return;
+  }
+  UnitState& s = St();
+  if (!s.gpu_time_tried) {
+    GpuSetup(cp);
+  }
+  if (s.gpu_time_enabled) {
+    GpuHarvest(cp);
+    s.gpu_ledger.ClearLast();
+    const u32 drain_to = neutral::gpu::FlushBound(swap, true);
+    while (s.guard_drained_to < drain_to) {
+      (void)s.gpu_ledger.Take(s.guard_drained_to++);
+    }
+  }
 }
 
 void MarkSwapTail(const DeferredCommandBuffer& list) {
@@ -3147,50 +4558,162 @@ void NoteCacheClear(bool cache_clear_requested) {
 void AfterRefresh(VulkanCommandProcessor& cp, gpu::Presenter* presenter, bool refreshed) {
   (void)cp;
   (void)presenter;
-  (void)refreshed;
   if ((!Enabled() && !Instrumented()) || g_finished) return;
   CountHook();
+  if (!Enabled()) return;
+  UnitState& s = St();
+  if (refreshed) {
+    s.last_real_refresh_qpc = neutral::StampNow();
+    if (s.gpu_time_enabled) {
+      const u32 swaps = neutral::SwapsEntered();
+      if (swaps > 0) {
+        s.gpu_ledger.MarkRefresh(swaps - 1u);
+      }
+    }
+  }
 }
 
 PassResult MakePredicted(const Context& ctx, float t) {
-  (void)t;
   if (!Enabled() || g_finished) return {StandDown::kOff, 0};
   CountHook();
   UnitState& s = St();
   const u32 swaps = neutral::SwapsEntered();
-  const u32 swap = swaps > 0 ? (swaps - 1) : 0;
+  const u32 swap = swaps > 0 ? (swaps - 1u) : 0;
+  if (Latch().force_scene_on) {
+    neutral::SetSceneAllows(true, swap);
+  }
   const u64 now = neutral::ReadScene();
-  const bool gate = neutral::SceneGate(now, s.scene_prev);
+  const bool gate = Latch().force_scene_on ? (swap >= 2u) : neutral::SceneGate(now, s.scene_prev);
   s.scene_prev = now;
 
   StandDown reason = StandDown::kScene;
   if (gate) {
+    if (!s.in_fight) {
+      s.in_fight = true;
+      s.fight_enter_swap = swap;
+      s.guard.OnSceneEnter();
+      s.late_window.Reset();
+    }
+    s.fight_tick_ring[swap & 15u] = swap;
+    neutral::SetStoodDown(false);
+    if (s.counts.fight_ticks > 0) {
+      if (s.last_tick_presented_any) {
+        s.current_gap = 0;
+      } else {
+        ++s.current_gap;
+        if (s.current_gap > s.counts.longest_gap) {
+          s.counts.longest_gap = s.current_gap;
+        }
+      }
+    }
+    s.last_tick_presented_any = false;
+    if (!s.gpu_time_enabled) {
+      s.late_window.Note(s.last_tick_made, s.last_tick_late_or_dropped);
+    }
+    s.last_tick_made = false;
+    s.last_tick_late_or_dropped = false;
     ++s.counts.fight_ticks;
-    if (s.tick_kept && s.tick.cache_clear) {
-      reason = StandDown::kCacheClear;
-    } else {
-      // Task 6 wires swap-tail execution, pacing, and predicted pass submission.
-      reason = StandDown::kPassFailed;
+    reason = RunPredictedPass(ctx, swap, t);
+  } else {
+    ClearPendingPresents(false);
+    s.in_fight = false;
+    s.late_window.Reset();
+    neutral::SetStoodDown(true);
+    s.current_gap = 0;
+    s.last_tick_presented_any = false;
+    s.last_tick_made = false;
+    s.last_tick_late_or_dropped = false;
+  }
+
+  const bool made = reason == StandDown::kNone;
+  if (made) {
+    ++s.counts.made;
+    s.last_tick_made = true;
+  } else {
+    const u32 r = static_cast<u32>(reason);
+    if (r < neutral::kStandDownCount) {
+      ++s.counts.standdown[r];
     }
   }
-  const u32 r = static_cast<u32>(reason);
-  if (r < neutral::kStandDownCount) {
-    ++s.counts.standdown[r];
-  }
   CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
-  return {reason, 0};
+  return {reason, made ? s.unit_seq_next : 0};
 }
 
 bool HasPendingPresents() {
   if (!Enabled() || g_finished) return false;
-  return St().pending_presents_active;
+  const UnitState& s = St();
+  return s.pending_presents_active && s.pending.active && s.pending.next_idx < s.pending.count;
 }
 
 void WaitForRegisterWake(VulkanCommandProcessor& cp, std::chrono::milliseconds timeout) {
-  (void)cp;
-  (void)timeout;
   if (!Enabled() || g_finished) return;
   CountHook();
+  UnitState& s = St();
+  rex::platform::Event* wake_event = CpAccess::WakeEvent(cp);
+  if (!s.pending.active || !wake_event) {
+    if (wake_event) {
+      rex::platform::Wait(wake_event, false, timeout);
+    }
+    return;
+  }
+
+  const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
+  const i64 qpc_freq = neutral::StampFrequency();
+  const neutral::PaceLimits limits{qpc_freq};
+  const i64 enter_qpc = neutral::StampNow();
+  const i64 timeout_end_qpc =
+      enter_qpc + (static_cast<i64>(std::max<i64>(0, timeout.count())) * qpc_freq) / 1000;
+
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+    const u32 idx = s.pending.next_idx;
+    const i64 now = neutral::StampNow();
+    if (now >= timeout_end_qpc) break;
+    const bool ready = IsPassSlotComplete(dev, idx);
+    const neutral::PaceAction act =
+        neutral::AtCheckSlot(now, s.pending.ref_qpc, idx, s.pending.count, ready, false, limits);
+    if (act == neutral::PaceAction::kPresent) {
+      if (PresentPredicted(cp, idx)) {
+        ++s.counts.presented;
+        neutral::AddPresentedCount(1);
+        s.last_tick_presented_any = true;
+      } else {
+        ++s.counts.dropped;
+        s.last_tick_late_or_dropped = true;
+      }
+      ++s.pending.next_idx;
+      continue;
+    }
+    if (act == neutral::PaceAction::kLate) {
+      ++s.counts.late;
+      s.last_tick_late_or_dropped = true;
+      ++s.pending.next_idx;
+      continue;
+    }
+
+    const i64 target = neutral::SlotTarget(s.pending.ref_qpc, idx, s.pending.count, limits);
+    const i64 slice_ms = detail::ComputeWaitSliceMs(now, target, timeout_end_qpc, qpc_freq);
+    if (slice_ms <= 0) break;
+    const rex::platform::WaitResult wr =
+        rex::platform::Wait(wake_event, false, std::chrono::milliseconds(slice_ms));
+    if (wr == rex::platform::WaitResult::kSuccess) {
+      // Guest vblank woke the GPU thread: drain any due slots non-blockingly and return immediately.
+      DrainDuePresents(cp);
+      return;
+    }
+  }
+
+  if (s.pending.next_idx >= s.pending.count) {
+    s.pending.active = false;
+    s.pending_presents_active = false;
+  }
+
+  const i64 now = neutral::StampNow();
+  if (now < timeout_end_qpc && qpc_freq > 0) {
+    const i64 rem_ms = ((timeout_end_qpc - now) * 1000 + qpc_freq - 1) / qpc_freq;
+    if (rem_ms > 0) {
+      rex::platform::Wait(wake_event, false, std::chrono::milliseconds(rem_ms));
+    }
+  }
 }
 
 void OnBeginSubmission(VulkanCommandProcessor& cp) {
@@ -3198,6 +4721,9 @@ void OnBeginSubmission(VulkanCommandProcessor& cp) {
   CountHook();
   UnitState& s = St();
   s.cp = &cp;
+  if (s.pending.active) {
+    DrainDuePresents(cp);
+  }
   const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
   s.obj.vulkan_device = dev;
   s.openings.BeginOpening();
@@ -3258,20 +4784,48 @@ void OnEndSubmission(const DeferredCommandBuffer& list, bool is_swap) {
 }
 
 void BeforeRealExecute(VulkanCommandProcessor& cp, VkCommandBuffer cmd, bool is_swap) {
-  (void)is_swap;
   if (!Enabled() || g_finished) return;
   CountHook();
   UnitState& s = St();
+  const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
   if (s.start_save_pending && s.tick_kept && cmd != VK_NULL_HANDLE) {
-    (void)TakeStartSave(cp, cmd);
+    GpuUnitBegin(dev, cmd, neutral::gpu::UnitPart::kStartSave, s.tick.swap);
+    if (TakeStartSave(cp, cmd)) {
+      GpuUnitEnd(dev, cmd, neutral::gpu::UnitPart::kStartSave);
+      GpuUnitSubmitted(neutral::gpu::UnitPart::kStartSave, true, cp.GetCurrentSubmission(), 0);
+    } else {
+      GpuUnitDisarm(neutral::gpu::UnitPart::kStartSave);
+    }
+  }
+  if (s.gpu_time_enabled && dev && cmd != VK_NULL_HANDLE && s.obj.gpu_query_pool != VK_NULL_HANDLE) {
+    const u32 tick = neutral::gpu::SubmissionTick(is_swap, neutral::SwapsEntered());
+    const u32 pair = s.gpu_ledger.BeginReal(cp.GetCurrentSubmission(), tick, is_swap);
+    s.gpu_cur_real_pair = pair;
+    if (pair != neutral::gpu::kNoPair) {
+      const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+      dfn.vkCmdResetQueryPool(cmd, s.obj.gpu_query_pool, 2u * pair, 2u);
+      dfn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.obj.gpu_query_pool,
+                              2u * pair);
+    }
   }
 }
 
 void AfterRealExecute(VulkanCommandProcessor& cp, VkCommandBuffer cmd) {
-  (void)cp;
-  (void)cmd;
   if (!Enabled() || g_finished) return;
   CountHook();
+  UnitState& s = St();
+  if (!s.gpu_time_enabled || cmd == VK_NULL_HANDLE || s.obj.gpu_query_pool == VK_NULL_HANDLE) {
+    s.gpu_cur_real_pair = neutral::gpu::kNoPair;
+    return;
+  }
+  const u32 pair = s.gpu_cur_real_pair;
+  s.gpu_cur_real_pair = neutral::gpu::kNoPair;
+  if (pair == neutral::gpu::kNoPair) return;
+  const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
+  if (!dev) return;
+  const gpu::vulkan::VulkanDevice::Functions& dfn = dev->GetFunctions();
+  dfn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.obj.gpu_query_pool,
+                          2u * pair + 1u);
 }
 
 void OnDraw(VulkanCommandProcessor& cp, const VulkanShader* vs, const VulkanShader* ps,

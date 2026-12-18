@@ -525,6 +525,110 @@ inline bool PlanVulkanScaledCopies(const std::vector<::rex::gpu::unlocked::Merge
   return true;
 }
 
+inline constexpr u32 kMilestone1MaxExtraPasses = 1;
+
+// True iff the Vulkan device and graphics+compute queue family support valid GPU timestamps.
+constexpr bool HasValidVulkanTimestamps(bool timestamp_compute_and_graphics,
+                                        u32 timestamp_valid_bits, f32 timestamp_period_ns) {
+  return timestamp_compute_and_graphics && timestamp_valid_bits > 0 &&
+         timestamp_period_ns > 0.0f && timestamp_period_ns < 1e12f;
+}
+
+// Converts VkPhysicalDeviceLimits::timestampPeriod (ns/tick) to milliseconds per GPU tick.
+constexpr f64 VulkanTimestampPeriodMs(f32 timestamp_period_ns) {
+  return (timestamp_period_ns > 0.0f && timestamp_period_ns < 1e12f)
+             ? static_cast<f64>(timestamp_period_ns) * 1e-6
+             : 0.0;
+}
+
+// Converts VkPhysicalDeviceLimits::timestampPeriod (ns/tick) to approximate Hz (>= 1 when valid,
+// 0 when invalid) for Calibration::gpu_freq (avoiding division by zero in gpu_time.h::ToStamp).
+constexpr u64 VulkanTimestampFrequencyHz(f32 timestamp_period_ns) {
+  if (!(timestamp_period_ns > 0.0f && timestamp_period_ns < 1e12f)) {
+    return 0;
+  }
+  const f64 hz = 1e9 / static_cast<f64>(timestamp_period_ns);
+  if (!(hz >= 1.0)) {
+    return 1;
+  }
+  if (hz >= 1e18) {
+    return static_cast<u64>(1000000000000000000ull);
+  }
+  return static_cast<u64>(hz + 0.5);
+}
+
+// Masks raw Vulkan timestamp counter values to `valid_bits` and unwraps a single narrow counter
+// wraparound when `valid_bits < 64`. Returns true iff `out_end >= out_begin`.
+constexpr bool NormalizeVulkanTimestampPair(u64 raw_begin, u64 raw_end, u32 valid_bits,
+                                            u64& out_begin, u64& out_end) {
+  if (valid_bits == 0) {
+    out_begin = 1;
+    out_end = 0;
+    return false;
+  }
+  if (valid_bits >= 64) {
+    out_begin = raw_begin;
+    out_end = raw_end;
+    return out_end >= out_begin;
+  }
+  const u64 modulus = u64{1} << valid_bits;
+  const u64 mask = modulus - 1u;
+  const u64 b = raw_begin & mask;
+  const u64 e = raw_end & mask;
+  if (e >= b) {
+    out_begin = b;
+    out_end = e;
+    return true;
+  }
+  // Unwrap a single counter wrap when the wrapped forward delta is strictly less than half the
+  // counter range.
+  const u64 wrapped_delta = (modulus - b) + e;
+  if (wrapped_delta < (modulus >> 1)) {
+    out_begin = b;
+    out_end = b + wrapped_delta;
+    return true;
+  }
+  out_begin = b;
+  out_end = e;
+  return false;
+}
+
+// Selects extra predicted passes for a tick using BudgetGuard (when GPU timestamps are active)
+// or LateWindow fallback (when GPU timestamps are unavailable), clamped to `milestone_cap`.
+constexpr u32 ChooseAllowedExtraPasses(bool have_gpu_time, u32 target_extra, u32 guard_allowed,
+                                       bool late_window_allowed, u32 milestone_cap) {
+  if (target_extra == 0 || milestone_cap == 0) {
+    return 0;
+  }
+  const u32 raw = have_gpu_time ? guard_allowed : (late_window_allowed ? target_extra : 0u);
+  const u32 within_target = raw < target_extra ? raw : target_extra;
+  return ::rex::gpu::unlocked::ClampExtraPasses(within_target, milestone_cap);
+}
+
+// Returns true iff a queued predicted present's dimensions still match the allocated predicted
+// output images (false drops stale pending presents across resolution/resize changes).
+constexpr bool PendingPresentMatchesOutput(u32 pending_w, u32 pending_h, u32 pred_out_w,
+                                           u32 pred_out_h) {
+  return pending_w > 0 && pending_h > 0 && pending_w == pred_out_w && pending_h == pred_out_h;
+}
+
+// Computes the bounded WaitForRegisterWake sleep slice in milliseconds (>= 1 ms while time
+// remains before `timeout_end_qpc`, or 0 once `now_qpc >= timeout_end_qpc`).
+constexpr i64 ComputeWaitSliceMs(i64 now_qpc, i64 target_qpc, i64 timeout_end_qpc, i64 qpc_freq) {
+  if (qpc_freq <= 0 || now_qpc >= timeout_end_qpc) {
+    return 0;
+  }
+  const i64 rem_qpc = timeout_end_qpc - now_qpc;
+  const i64 rem_ms = std::max<i64>(1, (rem_qpc * 1000 + qpc_freq - 1) / qpc_freq);
+  if (now_qpc >= target_qpc) {
+    return 1;
+  }
+  const i64 wake_at = target_qpc < timeout_end_qpc ? target_qpc : timeout_end_qpc;
+  const i64 delta_qpc = wake_at - now_qpc;
+  const i64 delta_ms = std::max<i64>(1, (delta_qpc * 1000) / qpc_freq);
+  return std::min<i64>(rem_ms, delta_ms);
+}
+
 }  // namespace detail
 
 struct PassState {
@@ -615,6 +719,8 @@ bool TakeStartSave(VulkanCommandProcessor& cp, VkCommandBuffer cmd);
 bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd, bool is_first_pass,
                                 PassState& ps);
 void RecordPostPassRestore(VulkanCommandProcessor& cp, VkCommandBuffer cmd, const PassState& ps);
+bool RecordSwapTail(VulkanCommandProcessor& cp, VkCommandBuffer cmd, u32 slot,
+                    const SwapInputs& swap_inputs);
 void WaitPassFencesAndReset(VulkanCommandProcessor& cp);
 
 }  // namespace unlocked

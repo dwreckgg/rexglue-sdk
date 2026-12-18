@@ -12,9 +12,11 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -888,4 +890,97 @@ REX_TEST_CASE("Vulkan unlocked SanitizeStageAccess and retired buffer reclaim ga
   CHECK_FALSE(vk_detail::CanReclaimRetiredBuffer(5, 5, false));
   CHECK(vk_detail::CanReclaimRetiredBuffer(5, 5, true));
   CHECK(vk_detail::CanReclaimRetiredBuffer(5, 8, true));
+}
+
+REX_TEST_CASE("Vulkan unlocked timestamp validation, scaling, and wrap normalization",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+
+  // Compile-time check that core 1.0 timestamp query functions are loaded on VulkanDevice::Functions.
+  VulkanDevice::Functions dfn{};
+  CHECK(dfn.vkCmdWriteTimestamp == nullptr);
+  CHECK(dfn.vkGetQueryPoolResults == nullptr);
+
+  static_assert(vk_detail::HasValidVulkanTimestamps(true, 64, 1.0f));
+  static_assert(vk_detail::HasValidVulkanTimestamps(true, 36, 41.666668f));
+  static_assert(!vk_detail::HasValidVulkanTimestamps(false, 64, 1.0f));
+  static_assert(!vk_detail::HasValidVulkanTimestamps(true, 0, 1.0f));
+  static_assert(!vk_detail::HasValidVulkanTimestamps(true, 64, 0.0f));
+  static_assert(!vk_detail::HasValidVulkanTimestamps(true, 64, -1.0f));
+
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const float inf_f = std::numeric_limits<float>::infinity();
+  CHECK_FALSE(vk_detail::HasValidVulkanTimestamps(true, 64, nan_f));
+  CHECK_FALSE(vk_detail::HasValidVulkanTimestamps(true, 64, inf_f));
+  CHECK(vk_detail::VulkanTimestampPeriodMs(nan_f) == 0.0);
+  CHECK(vk_detail::VulkanTimestampFrequencyHz(nan_f) == 0u);
+
+  // 1 ns/tick -> 1e-6 ms/tick, 1 GHz.
+  CHECK(std::fabs(vk_detail::VulkanTimestampPeriodMs(1.0f) - 1e-6) < 1e-12);
+  CHECK(vk_detail::VulkanTimestampFrequencyHz(1.0f) == 1000000000ull);
+  // 40 ns/tick (25 MHz AMD/Intel-style counter) -> 4e-5 ms/tick, 25 MHz.
+  CHECK(std::fabs(vk_detail::VulkanTimestampPeriodMs(40.0f) - 4e-5) < 1e-12);
+  CHECK(vk_detail::VulkanTimestampFrequencyHz(40.0f) == 25000000ull);
+
+  // 64-bit normal and reversed pairs.
+  uint64_t b = 0, e = 0;
+  CHECK(vk_detail::NormalizeVulkanTimestampPair(1000, 5000, 64, b, e));
+  CHECK(b == 1000);
+  CHECK(e == 5000);
+  CHECK_FALSE(vk_detail::NormalizeVulkanTimestampPair(5000, 1000, 64, b, e));
+
+  // 36-bit counter wraparound (modulus = 2^36): begin near top, end just wrapped past 0.
+  const uint64_t mod36 = uint64_t{1} << 36;
+  const uint64_t raw_b = (uint64_t{0xABCD} << 36) | (mod36 - 500);
+  const uint64_t raw_e = (uint64_t{0x1234} << 36) | 700;
+  REQUIRE(vk_detail::NormalizeVulkanTimestampPair(raw_b, raw_e, 36, b, e));
+  CHECK(b == mod36 - 500);
+  CHECK(e - b == 1200);
+
+  // 36-bit counter where end < begin by more than half the range is treated as invalid/reversed.
+  CHECK_FALSE(vk_detail::NormalizeVulkanTimestampPair(10000, 5000, 36, b, e));
+  CHECK_FALSE(vk_detail::NormalizeVulkanTimestampPair(100, 200, 0, b, e));
+}
+
+REX_TEST_CASE("Vulkan unlocked extra-pass selection, resize drop, and wait slice helpers",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+
+  // Milestone 1 caps extra passes to 1 even when user targets 240 / Unlocked (target_extra=3).
+  static_assert(vk_detail::kMilestone1MaxExtraPasses == 1);
+  static_assert(vk_detail::ChooseAllowedExtraPasses(true, 3, 3, true, 1) == 1);
+  static_assert(vk_detail::ChooseAllowedExtraPasses(true, 1, 1, false, 1) == 1);
+  static_assert(vk_detail::ChooseAllowedExtraPasses(true, 3, 0, true, 1) == 0);
+  // LateWindow fallback when GPU timestamps are unavailable.
+  static_assert(vk_detail::ChooseAllowedExtraPasses(false, 3, 0, true, 1) == 1);
+  static_assert(vk_detail::ChooseAllowedExtraPasses(false, 3, 3, false, 1) == 0);
+  static_assert(vk_detail::ChooseAllowedExtraPasses(false, 0, 1, true, 1) == 0);
+  // Milestone 2 (cap=3) allows full multi-pass when guard allows it.
+  static_assert(vk_detail::ChooseAllowedExtraPasses(true, 3, 2, true, 3) == 2);
+  static_assert(vk_detail::ChooseAllowedExtraPasses(true, 3, 3, true, 3) == 3);
+
+  CHECK(vk_detail::ChooseAllowedExtraPasses(true, 3, 3, true, 1) == 1);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(false, 3, 0, true, 1) == 1);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(false, 3, 3, false, 1) == 0);
+
+  // Pending present drops cleanly across resolution/resize changes.
+  static_assert(vk_detail::PendingPresentMatchesOutput(1280, 720, 1280, 720));
+  static_assert(!vk_detail::PendingPresentMatchesOutput(1280, 720, 3840, 2160));
+  static_assert(!vk_detail::PendingPresentMatchesOutput(0, 720, 0, 720));
+  CHECK(vk_detail::PendingPresentMatchesOutput(1280, 720, 1280, 720));
+  CHECK_FALSE(vk_detail::PendingPresentMatchesOutput(1280, 720, 2560, 1440));
+
+  // Wait slice calculation with 10 MHz QPC clock.
+  constexpr int64_t kFreq = 10'000'000;
+  constexpr int64_t kMs = kFreq / 1000;
+  // 5.5 ms until target, 16 ms until timeout -> 5 ms slice.
+  CHECK(vk_detail::ComputeWaitSliceMs(0, 5 * kMs + kMs / 2, 16 * kMs, kFreq) == 5);
+  // 0.3 ms until target -> 1 ms minimum slice.
+  CHECK(vk_detail::ComputeWaitSliceMs(0, 3 * kMs / 10, 16 * kMs, kFreq) == 1);
+  // Already past target (waiting on GPU fence), 4 ms until timeout -> 1 ms poll slice.
+  CHECK(vk_detail::ComputeWaitSliceMs(9 * kMs, 8 * kMs, 13 * kMs, kFreq) == 1);
+  // Target past timeout -> clamped to remaining timeout (3 ms).
+  CHECK(vk_detail::ComputeWaitSliceMs(0, 8 * kMs, 3 * kMs, kFreq) == 3);
+  // Expired timeout -> 0.
+  CHECK(vk_detail::ComputeWaitSliceMs(10 * kMs, 12 * kMs, 10 * kMs, kFreq) == 0);
 }
