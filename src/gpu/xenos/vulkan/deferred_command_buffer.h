@@ -19,6 +19,7 @@
 #include <rex/assert.h>
 #include <rex/math.h>
 #include "gpu/xenos/host/vulkan/api.h"
+#include "gpu/xenos/host/vulkan/vulkan_device.h"
 #include "gpu/xenos/host/deferred_stream.h"
 
 namespace rex::gpu::vulkan {
@@ -27,11 +28,40 @@ class VulkanCommandProcessor;
 
 class DeferredCommandBuffer {
  public:
+  struct SegmentCopy {
+    VkBuffer src_buffer;
+    VkDeviceSize src_offset;
+    VkDeviceSize dst_offset;
+    VkDeviceSize size;
+  };
+
+  struct ReplayHooks {
+    VkDescriptorSet (*rewrite_constants_set)(void* user, size_t cmd_elem_offset,
+                                             VkDescriptorSet orig_set, u32* dynamic_offsets,
+                                             u32 dynamic_offset_count) = nullptr;
+    bool (*skip_copy_buffer)(void* user, VkBuffer dst_buffer) = nullptr;
+    void* user = nullptr;
+  };
+
   DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                         size_t initial_size_bytes = size_t{1024} * 1024);
 
   void Reset();
   void Execute(VkCommandBuffer command_buffer);
+
+  size_t StreamSize() const { return command_stream_.Size(); }
+  const uintmax_t* StreamData() const { return command_stream_.Data(); }
+  const std::vector<SegmentCopy>& SegmentCopies() const { return segment_copies_; }
+
+  static void ExecuteSlice(const VulkanCommandProcessor& command_processor,
+                           VkCommandBuffer command_buffer, const uintmax_t* stream_data,
+                           size_t stream_size, const std::vector<SegmentCopy>& segment_copies,
+                           const ReplayHooks* hooks = nullptr);
+  static void ExecuteSliceWithFunctions(const VulkanDevice::Functions& dfn,
+                                        VkCommandBuffer command_buffer,
+                                        const uintmax_t* stream_data, size_t stream_size,
+                                        const std::vector<SegmentCopy>& segment_copies,
+                                        const ReplayHooks* hooks = nullptr);
 
   // render_pass_begin->pNext must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
@@ -525,13 +555,6 @@ class DeferredCommandBuffer {
     size_t copy_count;
   };
 
-  struct SegmentCopy {
-    VkBuffer src_buffer;
-    VkDeviceSize src_offset;
-    VkDeviceSize dst_offset;
-    VkDeviceSize size;
-  };
-
   struct ArgsVkCopyBufferToImage {
     VkBuffer src_buffer;
     VkImage dst_image;
@@ -632,6 +655,12 @@ class DeferredCommandBuffer {
     // Followed by aligned VkViewport[].
     static_assert(alignof(VkViewport) <= alignof(uintmax_t));
   };
+
+  static void ExecuteSliceImpl(const VulkanDevice::Functions& dfn, VkCommandBuffer command_buffer,
+                               const uintmax_t* stream_data, size_t stream_size,
+                               const std::vector<SegmentCopy>& segment_copies,
+                               std::vector<VkBufferCopy>* scratch_regions,
+                               const ReplayHooks* hooks);
 
   void* WriteCommand(Command command, size_t arguments_size_bytes);
 

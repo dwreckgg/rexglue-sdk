@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include <rex/bit.h>
@@ -917,8 +918,7 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   image_create_info.arrayLayers = 1;
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+  image_create_info.usage = VulkanGuestOutputImageUsage(rex::gpu::unlocked::ActiveRate());
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;

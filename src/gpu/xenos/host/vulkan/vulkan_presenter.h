@@ -33,6 +33,15 @@ namespace rex {
 namespace gpu {
 namespace vulkan {
 
+constexpr VkImageUsageFlags VulkanGuestOutputImageUsage(int32_t active_rate) {
+  VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+  if (active_rate != 60) {
+    usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  }
+  return usage;
+}
+
 class VulkanOverlayDrawContext final : public gpu::OverlayDrawContext {
  public:
   VulkanOverlayDrawContext(Presenter& presenter, u32 render_target_width, u32 render_target_height,

@@ -12,9 +12,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <vector>
 
 #include <rex/assert.h>
 #include <rex/platform/perf.h>
+#include "gpu/xenos/pipeline/shader/spirv_translator.h"
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include <rex/math.h>
@@ -38,11 +41,52 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
 
+  if (command_stream_.Size() == 0) {
+    return;
+  }
   const gpu::vulkan::VulkanDevice::Functions& dfn =
       command_processor_.GetVulkanDevice()->GetFunctions();
-  const uintmax_t* stream = command_stream_.Data();
-  size_t stream_remaining = command_stream_.Size();
+  ExecuteSliceImpl(dfn, command_buffer, command_stream_.Data(), command_stream_.Size(),
+                   segment_copies_, &segment_copy_regions_, nullptr);
+}
+
+void DeferredCommandBuffer::ExecuteSlice(const VulkanCommandProcessor& command_processor,
+                                         VkCommandBuffer command_buffer,
+                                         const uintmax_t* stream_data, size_t stream_size,
+                                         const std::vector<SegmentCopy>& segment_copies,
+                                         const ReplayHooks* hooks) {
+  if (stream_size == 0) {
+    return;
+  }
+  const gpu::vulkan::VulkanDevice::Functions& dfn =
+      command_processor.GetVulkanDevice()->GetFunctions();
+  ExecuteSliceWithFunctions(dfn, command_buffer, stream_data, stream_size, segment_copies, hooks);
+}
+
+void DeferredCommandBuffer::ExecuteSliceWithFunctions(
+    const VulkanDevice::Functions& dfn, VkCommandBuffer command_buffer,
+    const uintmax_t* stream_data, size_t stream_size,
+    const std::vector<SegmentCopy>& segment_copies, const ReplayHooks* hooks) {
+  if (stream_size == 0) {
+    return;
+  }
+  ExecuteSliceImpl(dfn, command_buffer, stream_data, stream_size, segment_copies, nullptr, hooks);
+}
+
+void DeferredCommandBuffer::ExecuteSliceImpl(const VulkanDevice::Functions& dfn,
+                                             VkCommandBuffer command_buffer,
+                                             const uintmax_t* stream_data, size_t stream_size,
+                                             const std::vector<SegmentCopy>& segment_copies,
+                                             std::vector<VkBufferCopy>* scratch_regions,
+                                             const ReplayHooks* hooks) {
+  std::vector<VkBufferCopy> local_segment_copy_regions;
+  std::vector<VkBufferCopy>& segment_copy_regions =
+      scratch_regions ? *scratch_regions : local_segment_copy_regions;
+  const uintmax_t* stream_begin = stream_data;
+  const uintmax_t* stream = stream_data;
+  size_t stream_remaining = stream_size;
   while (stream_remaining) {
+    const size_t cmd_elem_offset = static_cast<size_t>(stream - stream_begin);
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
     stream_remaining -= kCommandHeaderSizeElements;
@@ -70,8 +114,10 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       case Command::kVkBeginQuery: {
-        auto& args = *reinterpret_cast<const ArgsVkBeginQuery*>(stream);
-        dfn.vkCmdBeginQuery(command_buffer, args.query_pool, args.query, args.flags);
+        if (!hooks) {
+          auto& args = *reinterpret_cast<const ArgsVkBeginQuery*>(stream);
+          dfn.vkCmdBeginQuery(command_buffer, args.query_pool, args.query, args.flags);
+        }
       } break;
 
       case Command::kVkBindDescriptorSets: {
@@ -88,9 +134,49 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
               reinterpret_cast<const u32*>(reinterpret_cast<const u8*>(stream) + offset_bytes);
           offset_bytes += sizeof(u32) * args.dynamic_offset_count;
         }
-        dfn.vkCmdBindDescriptorSets(command_buffer, args.pipeline_bind_point, args.layout,
-                                    args.first_set, args.descriptor_set_count, descriptor_sets,
-                                    args.dynamic_offset_count, dynamic_offsets);
+        constexpr u32 kConstantsSet =
+            static_cast<u32>(SPIRVShaderTranslator::kDescriptorSetConstants);
+        if (hooks && hooks->rewrite_constants_set &&
+            args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+            args.first_set <= kConstantsSet &&
+            (kConstantsSet - args.first_set) < args.descriptor_set_count) {
+          const u32 constants_idx = kConstantsSet - args.first_set;
+          VkDescriptorSet sets_stack[8];
+          std::vector<VkDescriptorSet> sets_heap;
+          VkDescriptorSet* mutable_sets = sets_stack;
+          if (args.descriptor_set_count > std::size(sets_stack)) {
+            sets_heap.resize(args.descriptor_set_count);
+            mutable_sets = sets_heap.data();
+          }
+          std::memcpy(mutable_sets, descriptor_sets,
+                      sizeof(VkDescriptorSet) * args.descriptor_set_count);
+
+          u32 offsets_stack[16];
+          std::vector<u32> offsets_heap;
+          u32* mutable_offsets = nullptr;
+          if (args.dynamic_offset_count) {
+            mutable_offsets = offsets_stack;
+            if (args.dynamic_offset_count > std::size(offsets_stack)) {
+              offsets_heap.resize(args.dynamic_offset_count);
+              mutable_offsets = offsets_heap.data();
+            }
+            std::memcpy(mutable_offsets, dynamic_offsets, sizeof(u32) * args.dynamic_offset_count);
+          }
+
+          const VkDescriptorSet rewritten = hooks->rewrite_constants_set(
+              hooks->user, cmd_elem_offset, mutable_sets[constants_idx], mutable_offsets,
+              args.dynamic_offset_count);
+          if (rewritten != VK_NULL_HANDLE) {
+            mutable_sets[constants_idx] = rewritten;
+          }
+          dfn.vkCmdBindDescriptorSets(command_buffer, args.pipeline_bind_point, args.layout,
+                                      args.first_set, args.descriptor_set_count, mutable_sets,
+                                      args.dynamic_offset_count, mutable_offsets);
+        } else {
+          dfn.vkCmdBindDescriptorSets(command_buffer, args.pipeline_bind_point, args.layout,
+                                      args.first_set, args.descriptor_set_count, descriptor_sets,
+                                      args.dynamic_offset_count, dynamic_offsets);
+        }
       } break;
 
       case Command::kVkBindIndexBuffer: {
@@ -141,6 +227,10 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkCopyBuffer: {
         auto& args = *reinterpret_cast<const ArgsVkCopyBuffer*>(stream);
+        if (hooks && hooks->skip_copy_buffer &&
+            hooks->skip_copy_buffer(hooks->user, args.dst_buffer)) {
+          break;
+        }
         dfn.vkCmdCopyBuffer(command_buffer, args.src_buffer, args.dst_buffer, args.region_count,
                             reinterpret_cast<const VkBufferCopy*>(
                                 reinterpret_cast<const u8*>(stream) +
@@ -158,10 +248,12 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       case Command::kVkCopyQueryPoolResults: {
-        auto& args = *reinterpret_cast<const ArgsVkCopyQueryPoolResults*>(stream);
-        dfn.vkCmdCopyQueryPoolResults(command_buffer, args.query_pool, args.first_query,
-                                      args.query_count, args.dst_buffer, args.dst_offset,
-                                      args.stride, args.flags);
+        if (!hooks) {
+          auto& args = *reinterpret_cast<const ArgsVkCopyQueryPoolResults*>(stream);
+          dfn.vkCmdCopyQueryPoolResults(command_buffer, args.query_pool, args.first_query,
+                                        args.query_count, args.dst_buffer, args.dst_offset,
+                                        args.stride, args.flags);
+        }
       } break;
 
       case Command::kVkDispatch: {
@@ -183,8 +275,10 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       case Command::kVkEndQuery: {
-        auto& args = *reinterpret_cast<const ArgsVkEndQuery*>(stream);
-        dfn.vkCmdEndQuery(command_buffer, args.query_pool, args.query);
+        if (!hooks) {
+          auto& args = *reinterpret_cast<const ArgsVkEndQuery*>(stream);
+          dfn.vkCmdEndQuery(command_buffer, args.query_pool, args.query);
+        }
       } break;
 
       case Command::kVkEndRenderPass:
@@ -268,9 +362,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       case Command::kVkResetQueryPool: {
-        auto& args = *reinterpret_cast<const ArgsVkResetQueryPool*>(stream);
-        dfn.vkCmdResetQueryPool(command_buffer, args.query_pool, args.first_query,
-                                args.query_count);
+        if (!hooks) {
+          auto& args = *reinterpret_cast<const ArgsVkResetQueryPool*>(stream);
+          dfn.vkCmdResetQueryPool(command_buffer, args.query_pool, args.first_query,
+                                  args.query_count);
+        }
       } break;
 
       case Command::kVkSetBlendConstants: {
@@ -335,27 +431,27 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
               args.pre_src_stage_mask ? args.pre_src_stage_mask : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &pre_barrier, 0, nullptr);
         }
-        segment_copy_regions_.clear();
+        segment_copy_regions.clear();
         VkBuffer src_buffer_prev = VK_NULL_HANDLE;
         for (size_t i = 0; i < args.copy_count; ++i) {
-          const SegmentCopy& copy = segment_copies_[args.first_copy + i];
-          if (src_buffer_prev != copy.src_buffer && !segment_copy_regions_.empty()) {
+          const SegmentCopy& copy = segment_copies[args.first_copy + i];
+          if (src_buffer_prev != copy.src_buffer && !segment_copy_regions.empty()) {
             dfn.vkCmdCopyBuffer(command_buffer, src_buffer_prev, args.dst_buffer,
-                                static_cast<u32>(segment_copy_regions_.size()),
-                                segment_copy_regions_.data());
-            segment_copy_regions_.clear();
+                                static_cast<u32>(segment_copy_regions.size()),
+                                segment_copy_regions.data());
+            segment_copy_regions.clear();
           }
           src_buffer_prev = copy.src_buffer;
-          VkBufferCopy& region = segment_copy_regions_.emplace_back();
+          VkBufferCopy& region = segment_copy_regions.emplace_back();
           region.srcOffset = copy.src_offset;
           region.dstOffset = copy.dst_offset;
           region.size = copy.size;
         }
-        if (!segment_copy_regions_.empty()) {
+        if (!segment_copy_regions.empty()) {
           dfn.vkCmdCopyBuffer(command_buffer, src_buffer_prev, args.dst_buffer,
-                              static_cast<u32>(segment_copy_regions_.size()),
-                              segment_copy_regions_.data());
-          segment_copy_regions_.clear();
+                              static_cast<u32>(segment_copy_regions.size()),
+                              segment_copy_regions.data());
+          segment_copy_regions.clear();
         }
         VkBufferMemoryBarrier post_barrier = {};
         post_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;

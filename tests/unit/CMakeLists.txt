@@ -47,6 +47,7 @@ add_executable(
   gpu/shader_translation_test.cpp
   gpu/draw_path_benchmark_test.cpp
   gpu/tessellation_glsl_test.cpp
+  gpu/vulkan_unlocked_test.cpp
   kernel/be_ptr_test.cpp
   kernel/exit_title_test.cpp
   kernel/xam_input_test.cpp
@@ -286,6 +287,7 @@ target_sources(
           ${PROJECT_SOURCE_DIR}/tests/object_app.cpp
           ${PROJECT_SOURCE_DIR}/src/gpu/xenos/null/null_xenos_graphics_driver.cpp
           ${PROJECT_SOURCE_DIR}/src/gpu/xenos/vulkan/tessellation_glsl.cpp
+          ${PROJECT_SOURCE_DIR}/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
           $<TARGET_OBJECTS:rexglue-objects>
           $<TARGET_OBJECTS:rexcodegen-objects>
           $<TARGET_OBJECTS:rexkernel-objects>
@@ -335,6 +337,7 @@ target_link_libraries(
           xxHash::xxhash
           Catch2::Catch2WithMain
           SDL3::Headers
+          rex-vma
           rex-vulkan-headers
 )
 target_compile_definitions(
