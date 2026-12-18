@@ -57,16 +57,20 @@ struct PresentRoute {
   f64 frame_limit = 0.0;
   /** unlocked::ActiveRate, 60 when no predicted frames are made. */
   i32 active_rate = 60;
+  /** unlocked::StoodDown, true while unlocked is enabled but stood down (menus, loading, pause). */
+  bool unlocked_stood_down = false;
 };
 
 /**
  * Reports whether the guest output thread presents a frame itself, which saves the wake of the
  * present thread. Overlays are drawn by the present thread, display vsync and the frame limit wait
- * in it, and predicted frames are paced by it, so each of them keeps the present there.
+ * in it, and predicted frames are paced by it, so each of them keeps the present there. When
+ * unlocked frame rate is enabled but stood down (no predicted frames are being produced), direct
+ * present resumes cleanly so 60 Hz presentation cadence matches 60 fps mode.
  */
 constexpr bool IsDirectPresent(const PresentRoute& route) {
   return route.switched_on && !route.has_overlay && !route.present_vsync &&
-         route.frame_limit <= 0.0 && route.active_rate == 60;
+         route.frame_limit <= 0.0 && (route.active_rate == 60 || route.unlocked_stood_down);
 }
 
 enum class VulkanPresentMode : u8 {
