@@ -206,6 +206,7 @@ struct ReplaySubContext {
   u64 pass_byte_offset = 0;
   const std::vector<VkBuffer>* sub_readback = nullptr;
   const std::vector<VkBuffer>* now_readback = nullptr;
+  const std::vector<VkBuffer>* tick_released_readback = nullptr;
   u64* redirected_count = nullptr;
 };
 
@@ -258,6 +259,13 @@ inline bool ShouldSkipCopyBuffer(void* user, VkBuffer dst_buffer) {
   }
   if (ctx->now_readback) {
     for (VkBuffer b : *ctx->now_readback) {
+      if (b == dst_buffer) {
+        return true;
+      }
+    }
+  }
+  if (ctx->tick_released_readback) {
+    for (VkBuffer b : *ctx->tick_released_readback) {
       if (b == dst_buffer) {
         return true;
       }

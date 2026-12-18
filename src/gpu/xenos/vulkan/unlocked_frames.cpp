@@ -251,8 +251,10 @@ struct KeptTick {
   std::vector<DrawNote> draws;
   std::vector<u8> vc_cpu_buf;
   std::vector<ConstantsBindRec> const_binds;
+  std::vector<VkBuffer> released_readback;
   bool cache_clear = false;
   bool pool_reset = false;
+  bool readback_destroyed = false;
   bool swap_tail_set = false;
   u32 swap_tail_list = 0;
   size_t swap_tail_elements = 0;
@@ -404,7 +406,6 @@ struct UnitState {
   SwapInputs swap_in;
   u32 swap_in_swap = UINT32_MAX;
 
-  std::vector<VkBuffer> released_pending;
   std::vector<VkBuffer> readback_now;
 
   // Currently active vertex float constants block in the recording tick.
@@ -506,8 +507,10 @@ void ResetTick(KeptTick& t, u32 swap, u64 first_frame) {
   t.draws.clear();
   t.vc_cpu_buf.clear();
   t.const_binds.clear();
+  t.released_readback.clear();
   t.cache_clear = false;
   t.pool_reset = false;
+  t.readback_destroyed = false;
   t.swap_tail_set = false;
   t.swap_tail_list = 0;
   t.swap_tail_elements = 0;
@@ -540,7 +543,6 @@ void StartTick(VulkanCommandProcessor& cp) {
     CountAlloc();
     s.tick.draws.reserve(kCaptureReserve);
   }
-  s.released_pending.clear();
 }
 
 void KeepSubmission(const VulkanCommandProcessor& cp, const DeferredCommandBuffer& list,
@@ -574,22 +576,6 @@ void KeepSubmission(const VulkanCommandProcessor& cp, const DeferredCommandBuffe
 
   k.is_swap = is_swap;
   CpAccess::ReadbackSet(cp, k.readback);
-  for (VkBuffer released : s.released_pending) {
-    if (released == VK_NULL_HANDLE) continue;
-    bool present = false;
-    for (VkBuffer existing : k.readback) {
-      if (existing == released) {
-        present = true;
-        break;
-      }
-    }
-    if (!present) {
-      const size_t rcap = k.readback.capacity();
-      k.readback.push_back(released);
-      Grew(k.readback, rcap);
-    }
-  }
-  s.released_pending.clear();
   ++t.lists;
 }
 
@@ -715,7 +701,7 @@ StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swa
   if (tk.cache_clear) {
     return StandDown::kCacheClear;
   }
-  if (tk.pool_reset) {
+  if (tk.pool_reset || tk.readback_destroyed) {
     return StandDown::kPassFailed;
   }
   CaptureSlot& cn = s.caps[swap % kCaptureSlots];
@@ -898,11 +884,12 @@ StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swa
   PassObjects& o = s.obj;
   o.vulkan_device = vulkan_device;
   bool buf_reallocated = false;
-  if (!o.pred_const_buf.Ensure(vulkan_device, needed_bytes, buf_reallocated)) {
-    return StandDown::kPassFailed;
-  }
+  const bool buf_ready = o.pred_const_buf.Ensure(vulkan_device, needed_bytes, buf_reallocated);
   if (buf_reallocated) {
     o.DestroyPatchedConstDescriptors(vulkan_device);
+  }
+  if (!buf_ready) {
+    return StandDown::kPassFailed;
   }
   if (!neutral::UboSliceFits(final_last_dst, kMaxFloatConstantsSize, o.pred_const_buf.size)) {
     return StandDown::kPassFailed;
@@ -1005,6 +992,9 @@ void ReplayTickDrawsForPass(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
   }
   UnitState& s = St();
   const KeptTick& t = s.tick;
+  if (t.cache_clear || t.pool_reset || t.readback_destroyed) {
+    return;
+  }
   CpAccess::ReadbackSet(cp, s.readback_now);
 
   size_t bind_cursor = 0;
@@ -1025,6 +1015,7 @@ void ReplayTickDrawsForPass(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
     rctx.pass_byte_offset = pass_byte_offset;
     rctx.sub_readback = &k.readback;
     rctx.now_readback = &s.readback_now;
+    rctx.tick_released_readback = &t.released_readback;
     rctx.redirected_count = &s.pred.redirected;
 
     DeferredCommandBuffer::ReplayHooks hooks{};
@@ -1413,9 +1404,14 @@ void NoteReadbackReleased(VkBuffer buffer) {
   CountHook();
   UnitState& s = St();
   if (buffer == VK_NULL_HANDLE || !s.tick_kept) return;
-  const size_t cap = s.released_pending.capacity();
-  s.released_pending.push_back(buffer);
-  Grew(s.released_pending, cap);
+  KeptTick& t = s.tick;
+  t.readback_destroyed = true;
+  for (VkBuffer existing : t.released_readback) {
+    if (existing == buffer) return;
+  }
+  const size_t cap = t.released_readback.capacity();
+  t.released_readback.push_back(buffer);
+  Grew(t.released_readback, cap);
 }
 
 void NoteDescriptorPoolReset() {

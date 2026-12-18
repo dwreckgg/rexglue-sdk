@@ -568,6 +568,7 @@ REX_TEST_CASE("Vulkan unlocked ReplaySubContext hooks patch multi-pass binds and
   const VkBuffer buf_keep = MakeFakeHandle<VkBuffer>(0x8101);
   const VkBuffer buf_rb_sub = MakeFakeHandle<VkBuffer>(0x8102);
   const VkBuffer buf_rb_now = MakeFakeHandle<VkBuffer>(0x8103);
+  const VkBuffer buf_rb_tick_released = MakeFakeHandle<VkBuffer>(0x8104);
 
   const uint32_t dyn_init[SPIRVShaderTranslator::kConstantBufferCount] = {16, 32, 48, 64, 80};
 
@@ -603,6 +604,8 @@ REX_TEST_CASE("Vulkan unlocked ReplaySubContext hooks patch multi-pass binds and
   cmd_buf.CmdVkCopyBuffer(buf_src, buf_keep, 1, &copy_region);
   cmd_buf.CmdVkCopyBuffer(buf_src, buf_rb_sub, 1, &copy_region);
   cmd_buf.CmdVkCopyBuffer(buf_src, buf_rb_now, 1, &copy_region);
+  // Copy targeting an ephemeral readback buffer released AFTER this submission closed.
+  cmd_buf.CmdVkCopyBuffer(buf_src, buf_rb_tick_released, 1, &copy_region);
 
   const std::vector<vk_unlocked::PatchedBind> binds = {
       {0, off_bind_0, set_const_patched_a, 256},
@@ -610,6 +613,7 @@ REX_TEST_CASE("Vulkan unlocked ReplaySubContext hooks patch multi-pass binds and
   };
   const std::vector<VkBuffer> sub_rb = {buf_rb_sub};
   const std::vector<VkBuffer> now_rb = {buf_rb_now};
+  const std::vector<VkBuffer> tick_rel_rb = {buf_rb_tick_released};
   uint64_t redirected = 0;
 
   // Replay pass 2 with pass_byte_offset = 4096 (verifying multi-pass offset stride).
@@ -619,6 +623,7 @@ REX_TEST_CASE("Vulkan unlocked ReplaySubContext hooks patch multi-pass binds and
   rctx.pass_byte_offset = 4096;
   rctx.sub_readback = &sub_rb;
   rctx.now_readback = &now_rb;
+  rctx.tick_released_readback = &tick_rel_rb;
   rctx.redirected_count = &redirected;
 
   DeferredCommandBuffer::ReplayHooks hooks{};
