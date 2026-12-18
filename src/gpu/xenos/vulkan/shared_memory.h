@@ -23,9 +23,14 @@
 
 namespace rex::gpu::vulkan {
 
+namespace unlocked {  // unlocked
+struct CpAccess;      // unlocked
+}  // namespace unlocked
+
 class VulkanCommandProcessor;
 
 class VulkanSharedMemory : public SharedMemory {
+  friend struct unlocked::CpAccess;  // unlocked
  public:
   VulkanSharedMemory(VulkanCommandProcessor& command_processor, IPhysicalMemory& memory,
                      IPhysicalWriteWatch& watch, VkPipelineStageFlags guest_shader_pipeline_stages);

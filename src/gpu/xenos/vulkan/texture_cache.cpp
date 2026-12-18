@@ -1109,6 +1109,9 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  if (unlocked::Enabled()) {  // unlocked: texture start-save & end-save copy source
+    image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  }  // unlocked
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -1692,13 +1695,16 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     copy_region.imageExtent.depth = std::max(depth >> level, UINT32_C(1));
   }
   if (unlocked::Enabled()) {  // unlocked
+    const bool start_was_guest_sampled =
+        texture_old_usage == VulkanTexture::Usage::kGuestShaderSampled;
     for (u32 level = level_first; level <= level_last; ++level) {
       const VkBufferImageCopy& copy_region = copy_regions[level - level_first];
       for (u32 layer = 0; layer < array_size; ++layer) {
         unlocked::NoteTextureUploaded(vulkan_texture.GetImage(), host_format.format,
                                       copy_region.imageExtent, level, layer,
                                       VK_IMAGE_ASPECT_COLOR_BIT, texture_old_layout,
-                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      start_was_guest_sampled);
       }
     }
   }  // unlocked
@@ -1762,6 +1768,9 @@ VulkanTextureCache::VulkanTexture::VulkanTexture(VulkanTextureCache& texture_cac
 }
 
 VulkanTextureCache::VulkanTexture::~VulkanTexture() {
+  if (unlocked::Enabled()) {  // unlocked
+    unlocked::NoteTextureDestroyed(image_);
+  }  // unlocked
   const VulkanTextureCache& vulkan_texture_cache =
       static_cast<const VulkanTextureCache&>(GetTextureCache());
   const gpu::vulkan::VulkanDevice* const vulkan_device =
@@ -1892,7 +1901,9 @@ VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool i
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .usage = static_cast<VkImageUsageFlags>(
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            (unlocked::Enabled() ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)),  // unlocked
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
@@ -1993,12 +2004,17 @@ bool VulkanTextureCache::InitializeScaledResolveBuffer() {
   const VkBufferCreateFlags sparse_flags =
       VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
 
+  VkBufferUsageFlags scaled_resolve_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  if (unlocked::Enabled()) {  // unlocked: scaled resolve buffer save/rewind/restore
+    scaled_resolve_usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  }  // unlocked
+
   VkBufferCreateInfo buffer_create_info;
   buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   buffer_create_info.pNext = nullptr;
   buffer_create_info.flags = sparse_flags;
   buffer_create_info.size = scaled_resolve_buffer_size_;
-  buffer_create_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  buffer_create_info.usage = scaled_resolve_usage;
   buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   buffer_create_info.queueFamilyIndexCount = 0;
   buffer_create_info.pQueueFamilyIndices = nullptr;
@@ -2034,7 +2050,7 @@ bool VulkanTextureCache::InitializeScaledResolveBuffer() {
   if (scaled_resolve_buffer_ == VK_NULL_HANDLE) {
     buffer_create_info.flags = 0;
     if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
-            vulkan_device, scaled_resolve_buffer_size_, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            vulkan_device, scaled_resolve_buffer_size_, scaled_resolve_usage,
             gpu::vulkan::objects::MemoryPurpose::kDeviceLocal, scaled_resolve_buffer_,
             scaled_resolve_buffer_memory_.emplace_back(), &scaled_resolve_buffer_memory_type_)) {
       REXGPU_FAIL(false,

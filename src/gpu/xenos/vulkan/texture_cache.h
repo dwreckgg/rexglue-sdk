@@ -217,6 +217,8 @@ class VulkanTextureCache final : public TextureCache {
     ~VulkanTexture();
 
     VkImage GetImage() const { return image_; }
+    Usage GetUsage() const { return usage_; }
+    const VulkanTexture* GetTexture3DAs2D() const { return texture_3d_as_2d_.get(); }
 
     /**
      * Sets the usage without a transition, the caller inserts the barrier.

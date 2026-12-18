@@ -35,6 +35,10 @@
 
 namespace rex::gpu {
 
+namespace vulkan::unlocked {  // unlocked
+struct TcAccess;              // unlocked: src/gpu/xenos/vulkan/unlocked_frames.cpp reads live texture states
+}  // namespace vulkan::unlocked  // unlocked
+
 /**
  * Manages host copies of guest textures, untiling and converting format and endianness from the
  * shared memory, and handling invalidation.
@@ -45,6 +49,7 @@ namespace rex::gpu {
  * mipmapped with min/max LOD clamped to at least 1.
  */
 class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+  friend struct vulkan::unlocked::TcAccess;  // unlocked: textures_
  public:
   /**
    * The half pixel offset fill in the resolve shaders covers up to three pixels. The bit counts

@@ -665,3 +665,193 @@ REX_TEST_CASE("Vulkan unlocked ReplaySubContext hooks patch multi-pass binds and
 
   g_mock_log = nullptr;
 }
+
+REX_TEST_CASE("Vulkan unlocked texture slice byte sizing handles uncompressed, 422, BC, and mips",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+  namespace neutral = rex::gpu::unlocked;
+
+  // Uncompressed 2D & 3D slices.
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_R8_UNORM, {64, 32, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 2048);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_R8G8B8A8_UNORM, {128, 64, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 128u * 64u * 4u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_R16G16B16A16_SFLOAT, {16, 8, 4},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 16u * 8u * 4u * 8u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_R32G32B32A32_SFLOAT, {4, 4, 2},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 4u * 4u * 2u * 16u);
+
+  // YCbCr 422 packed (2x1 block, 4 bytes per block).
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_G8B8G8R8_422_UNORM, {16, 8, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 8u * 8u * 4u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_B8G8R8G8_422_UNORM, {1, 1, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 4u);
+
+  // Block-compressed BC1/BC4 (4x4 -> 8B) and BC2/BC3/BC5 (4x4 -> 16B), including tiny mips.
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {16, 16, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 4u * 4u * 8u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {1, 1, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 8u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {2, 2, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 8u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC3_UNORM_BLOCK, {5, 5, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 2u * 2u * 16u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC4_UNORM_BLOCK, {3, 7, 2},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 1u * 2u * 2u * 8u);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC5_UNORM_BLOCK, {8, 4, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 2u * 1u * 16u);
+
+  // Non-color aspects, depth/stencil formats, empty extents, and unknown formats must return 0.
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_D24_UNORM_S8_UINT, {64, 64, 1},
+                                        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) ==
+        0);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_R8G8B8A8_UNORM, {64, 64, 1},
+                                        VK_IMAGE_ASPECT_DEPTH_BIT) == 0);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_R8G8B8A8_UNORM, {0, 64, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 0);
+  CHECK(vk_detail::ComputeTexSliceBytes(VK_FORMAT_UNDEFINED, {64, 64, 1},
+                                        VK_IMAGE_ASPECT_COLOR_BIT) == 0);
+
+  // 256-byte alignment packing satisfies every Vulkan format's texel block alignment.
+  uint64_t off = 0;
+  const uint64_t s0 = vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {1, 1, 1},
+                                                      VK_IMAGE_ASPECT_COLOR_BIT);
+  const uint64_t off0 = neutral::AlignUpU64(off, vk_detail::kTexBufferOffsetAlignment);
+  off = off0 + s0;
+  const uint64_t s1 = vk_detail::ComputeTexSliceBytes(VK_FORMAT_BC3_UNORM_BLOCK, {8, 8, 1},
+                                                      VK_IMAGE_ASPECT_COLOR_BIT);
+  const uint64_t off1 = neutral::AlignUpU64(off, vk_detail::kTexBufferOffsetAlignment);
+  CHECK(off0 == 0);
+  CHECK(off1 == 256);
+  CHECK((off1 % 16) == 0);
+  CHECK(off1 + s1 == 256 + 64);
+}
+
+REX_TEST_CASE("Vulkan unlocked SafeBarrierNewLayout never emits UNDEFINED or PREINITIALIZED",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+
+  static_assert(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                VK_IMAGE_LAYOUT_UNDEFINED) ==
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  static_assert(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                VK_IMAGE_LAYOUT_PREINITIALIZED) ==
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  static_assert(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_UNDEFINED,
+                                                VK_IMAGE_LAYOUT_UNDEFINED) ==
+                VK_IMAGE_LAYOUT_GENERAL);
+  static_assert(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ==
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+  CHECK(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_UNDEFINED) ==
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  CHECK(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_UNDEFINED) ==
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+  CHECK(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED) ==
+        VK_IMAGE_LAYOUT_GENERAL);
+  CHECK(vk_detail::SafeBarrierNewLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ==
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+REX_TEST_CASE("Vulkan unlocked ChooseRtCopyBand selects partial owned band for 1x RTs only",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+
+  uint32_t y = 0, h = 0;
+  // Single-sampled RT with partial owned band [128, 720) out of 2048 -> partial copy.
+  CHECK(vk_detail::ChooseRtCopyBand(VK_SAMPLE_COUNT_1_BIT, 2048, true, 128, 720, y, h));
+  CHECK(y == 128);
+  CHECK(h == 592);
+
+  // Full-height band -> returns false and full height.
+  CHECK_FALSE(vk_detail::ChooseRtCopyBand(VK_SAMPLE_COUNT_1_BIT, 720, true, 0, 720, y, h));
+  CHECK(y == 0);
+  CHECK(h == 720);
+
+  // MSAA 2x and 4x -> full-height fallback.
+  CHECK_FALSE(vk_detail::ChooseRtCopyBand(VK_SAMPLE_COUNT_2_BIT, 2048, true, 0, 720, y, h));
+  CHECK(y == 0);
+  CHECK(h == 2048);
+  CHECK_FALSE(vk_detail::ChooseRtCopyBand(VK_SAMPLE_COUNT_4_BIT, 2048, true, 0, 720, y, h));
+  CHECK(y == 0);
+  CHECK(h == 2048);
+
+  // Missing/invalid band -> full-height fallback.
+  CHECK_FALSE(vk_detail::ChooseRtCopyBand(VK_SAMPLE_COUNT_1_BIT, 1024, false, 0, 512, y, h));
+  CHECK(y == 0);
+  CHECK(h == 1024);
+  CHECK_FALSE(vk_detail::ChooseRtCopyBand(VK_SAMPLE_COUNT_1_BIT, 1024, true, 600, 600, y, h));
+  CHECK(y == 0);
+  CHECK(h == 1024);
+}
+
+REX_TEST_CASE("Vulkan unlocked PlanVulkanScaledCopies clips sparse allocations and maps start offsets",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+  namespace neutral = rex::gpu::unlocked;
+
+  // Non-sparse 4x4 (area = 16) with 64-bit offsets exceeding 4 GiB (256 MiB * 16 = 4 GiB).
+  {
+    const uint32_t area = 16;
+    const uint64_t buf_size = neutral::ScaledSpace(area);  // 8 GiB
+    std::vector<neutral::MergedRange> start_ranges = {
+        {0x10000000u, 0x00400000u, 0},  // [256 MiB, 260 MiB) -> [4 GiB, 4 GiB + 64 MiB)
+    };
+    std::vector<neutral::MergedRange> need_ranges = {
+        {0x10100000u, 0x00200000u, 0},  // sub-span starting 1 MiB into start_ranges[0]
+    };
+    std::vector<vk_detail::VulkanScaledCopy> copies;
+    uint64_t clipped = 0;
+    REQUIRE(vk_detail::PlanVulkanScaledCopies(need_ranges, &start_ranges, area, buf_size, false, 0,
+                                              nullptr, 0, copies, clipped));
+    CHECK(clipped == 0);
+    REQUIRE(copies.size() == 1);
+    CHECK(copies[0].scaled_offset == uint64_t(0x10100000u) * 16ull);
+    CHECK(copies[0].length == uint64_t(0x00200000u) * 16ull);
+    CHECK(copies[0].packed_offset == 0);
+    CHECK(copies[0].start_packed_offset == uint64_t(0x00100000u) * 16ull);
+  }
+
+  // Sparse 2x2 (area = 4) with 4 MiB granularity (log2 = 22) and multi-word bitset (> 64 blocks).
+  {
+    const uint32_t area = 4;
+    const uint32_t gran_log2 = 22;  // 4 MiB per sparse block
+    const uint64_t buf_size = neutral::ScaledSpace(area);  // 2 GiB (512 blocks = 8 words)
+    std::array<uint64_t, 8> alloc_bits{};
+    // Commit blocks 64 and 65 (word 1 bits 0 & 1), leave block 66 uncommitted.
+    alloc_bits[1] = (uint64_t{1} << 0) | (uint64_t{1} << 1);
+
+    // Block 64 starts at scaled offset 64 * 4 MiB = 256 MiB -> unscaled 64 MiB (0x04000000).
+    // Request 3 MiB unscaled -> 12 MiB scaled (blocks 64, 65, 66) -> clips last 4 MiB (block 66).
+    std::vector<neutral::MergedRange> ranges = {
+        {0x04000000u, 0x00300000u, 0},
+    };
+    std::vector<vk_detail::VulkanScaledCopy> copies;
+    uint64_t clipped = 0;
+    REQUIRE(vk_detail::PlanVulkanScaledCopies(ranges, nullptr, area, buf_size, true, gran_log2,
+                                              alloc_bits.data(), alloc_bits.size(), copies,
+                                              clipped));
+    CHECK(clipped == (4ull << 20));
+    REQUIRE(copies.size() == 1);
+    CHECK(copies[0].scaled_offset == (256ull << 20));
+    CHECK(copies[0].length == (8ull << 20));
+    CHECK(copies[0].packed_offset == 0);
+  }
+
+  // Uncovered start range must fail cleanly and clear output copies.
+  {
+    const uint32_t area = 4;
+    const uint64_t buf_size = neutral::ScaledSpace(area);
+    std::vector<neutral::MergedRange> start_ranges = {{0x01000000u, 0x00100000u, 0}};
+    std::vector<neutral::MergedRange> need_ranges = {{0x02000000u, 0x00100000u, 0}};
+    std::vector<vk_detail::VulkanScaledCopy> copies;
+    uint64_t clipped = 0;
+    CHECK_FALSE(vk_detail::PlanVulkanScaledCopies(need_ranges, &start_ranges, area, buf_size, false,
+                                                  0, nullptr, 0, copies, clipped));
+    CHECK(copies.empty());
+  }
+}

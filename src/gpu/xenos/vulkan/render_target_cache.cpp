@@ -1772,6 +1772,9 @@ VkFormat VulkanRenderTargetCache::GetColorOwnershipTransferVulkanFormat(
 }
 
 VulkanRenderTargetCache::VulkanRenderTarget::~VulkanRenderTarget() {
+  if (unlocked::Enabled()) {  // unlocked
+    unlocked::NoteRenderTargetDestroyed(image_);
+  }  // unlocked
   const gpu::vulkan::VulkanDevice* const vulkan_device =
       render_target_cache_.command_processor_.GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
@@ -1834,6 +1837,9 @@ std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::Create
   }
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   image_create_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+  if (unlocked::Enabled()) {  // unlocked: host RT end-of-tick staging VkImage save/restore
+    image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  }  // unlocked
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -4434,14 +4440,19 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       if (unlocked::Enabled()) {  // unlocked
         const VkExtent2D rt_extent = dest_vulkan_rt.GetExtent();
         const bool covered_clear =
-            resolve_clear_needed && dest_transfers.empty() && resolve_clear_rect.rect.offset.x == 0 &&
-            resolve_clear_rect.rect.offset.y == 0 &&
-            resolve_clear_rect.rect.extent.width >= rt_extent.width &&
-            resolve_clear_rect.rect.extent.height >= rt_extent.height;
+            resolve_clear_needed && dest_transfers.empty() &&
+            resolve_clear_rect.rect.offset.x == 0 &&
+            resolve_clear_rect.rect.extent.width >= rt_extent.width;
+        const u32 clear_min_row =
+            covered_clear ? static_cast<u32>(std::max<i32>(0, resolve_clear_rect.rect.offset.y))
+                          : 0;
+        const u32 clear_max_row =
+            covered_clear ? (clear_min_row + resolve_clear_rect.rect.extent.height)
+                          : rt_extent.height;
         unlocked::NoteRenderTargetUsed(dest_vulkan_rt.GetImage(), dest_vulkan_rt.GetFormat(),
                                        rt_extent, dest_vulkan_rt.GetSamples(), dest_aspect,
-                                       dest_old_layout, dest_new_layout, covered_clear, 0,
-                                       rt_extent.height);
+                                       dest_old_layout, dest_new_layout, covered_clear,
+                                       clear_min_row, clear_max_row);
       }  // unlocked
     }
     for (const Transfer& transfer : dest_transfers) {
@@ -4552,13 +4563,18 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         const VkExtent2D rt_extent = dest_vulkan_rt.GetExtent();
         const bool covered_clear =
             resolve_clear_needed && current_transfers.empty() &&
-            resolve_clear_rect.rect.offset.x == 0 && resolve_clear_rect.rect.offset.y == 0 &&
-            resolve_clear_rect.rect.extent.width >= rt_extent.width &&
-            resolve_clear_rect.rect.extent.height >= rt_extent.height;
+            resolve_clear_rect.rect.offset.x == 0 &&
+            resolve_clear_rect.rect.extent.width >= rt_extent.width;
+        const u32 clear_min_row =
+            covered_clear ? static_cast<u32>(std::max<i32>(0, resolve_clear_rect.rect.offset.y))
+                          : 0;
+        const u32 clear_max_row =
+            covered_clear ? (clear_min_row + resolve_clear_rect.rect.extent.height)
+                          : rt_extent.height;
         unlocked::NoteRenderTargetUsed(dest_vulkan_rt.GetImage(), dest_vulkan_rt.GetFormat(),
                                        rt_extent, dest_vulkan_rt.GetSamples(), dest_aspect,
-                                       dest_old_layout, dest_new_layout, covered_clear, 0,
-                                       rt_extent.height);
+                                       dest_old_layout, dest_new_layout, covered_clear,
+                                       clear_min_row, clear_max_row);
       }  // unlocked
     }
 

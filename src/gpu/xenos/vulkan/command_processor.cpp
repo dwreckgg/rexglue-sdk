@@ -2222,6 +2222,7 @@ bool VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
     return false;
   }
   if (unlocked::Enabled()) {  // unlocked: after the frontbuffer load
+    SubmitBarriers(true);
     unlocked::MarkSwapTail(deferred_command_buffer_);
   }  // unlocked
   // Swap textures may be allocation padded, so the swap packet frontbuffer region is preferred.

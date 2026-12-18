@@ -18,6 +18,7 @@
 
 #include <rex/gpu/unlocked/mode.h>
 #include <rex/gpu/unlocked/pairing.h>
+#include <rex/gpu/unlocked/pass_rules.h>
 #include <rex/gpu/unlocked/scene.h>
 #include <rex/types.h>
 #include <rex/xenos/state.h>
@@ -127,10 +128,12 @@ void NoteRenderTargetUsed(VkImage image, VkFormat format, VkExtent2D extent,
                           VkSampleCountFlagBits samples, VkImageAspectFlags aspect,
                           VkImageLayout start_layout, VkImageLayout end_layout,
                           bool covered_cleared_first, u32 owned_min_row, u32 owned_max_row);
+void NoteRenderTargetDestroyed(VkImage image);
 void NoteEDRAMModified();
 void NoteTextureUploaded(VkImage image, VkFormat format, VkExtent3D extent, u32 mip_level,
                          u32 array_layer, VkImageAspectFlags aspect, VkImageLayout start_layout,
-                         VkImageLayout end_layout);
+                         VkImageLayout end_layout, bool start_was_guest_sampled = true);
+void NoteTextureDestroyed(VkImage image);
 
 void NoteReadbackReleased(VkBuffer buffer);
 void NoteDescriptorPoolReset();
@@ -274,7 +277,312 @@ inline bool ShouldSkipCopyBuffer(void* user, VkBuffer dst_buffer) {
   return false;
 }
 
+inline constexpr u64 kTexBufferOffsetAlignment = 256;
+
+struct FormatBlockInfo {
+  u32 block_width = 0;
+  u32 block_height = 0;
+  u32 bytes_per_block = 0;
+  constexpr bool Valid() const { return block_width > 0 && block_height > 0 && bytes_per_block > 0; }
+};
+
+// Returns block footprint metadata for single-aspect Vulkan texture formats used by
+// VulkanTextureCache, or an invalid {0, 0, 0} entry for unknown/depth-stencil formats.
+constexpr FormatBlockInfo GetVkFormatBlockInfo(VkFormat format) {
+  switch (format) {
+    case VK_FORMAT_R8_UNORM:
+    case VK_FORMAT_R8_SNORM:
+    case VK_FORMAT_R8_UINT:
+    case VK_FORMAT_R8_SINT:
+      return {1, 1, 1};
+    case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8_SNORM:
+    case VK_FORMAT_R8G8_UINT:
+    case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R5G6B5_UNORM_PACK16:
+    case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+    case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+    case VK_FORMAT_R16_UNORM:
+    case VK_FORMAT_R16_SNORM:
+    case VK_FORMAT_R16_SFLOAT:
+    case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16_SINT:
+      return {1, 1, 2};
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R16G16_UINT:
+    case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R32_UINT:
+    case VK_FORMAT_R32_SINT:
+      return {1, 1, 4};
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R32G32_UINT:
+    case VK_FORMAT_R32G32_SINT:
+      return {1, 1, 8};
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+    case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_R32G32B32A32_SINT:
+      return {1, 1, 16};
+    case VK_FORMAT_G8B8G8R8_422_UNORM:
+    case VK_FORMAT_B8G8R8G8_422_UNORM:
+      return {2, 1, 4};
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+      return {4, 4, 8};
+    case VK_FORMAT_BC2_UNORM_BLOCK:
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC5_UNORM_BLOCK:
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+    case VK_FORMAT_BC7_UNORM_BLOCK:
+    case VK_FORMAT_BC7_SRGB_BLOCK:
+      return {4, 4, 16};
+    default:
+      return {};
+  }
+}
+
+// Computes tightly-packed buffer bytes required for vkCmdCopyImageToBuffer / vkCmdCopyBufferToImage
+// with bufferRowLength=0 and bufferImageHeight=0. Returns 0 on unsupported format/aspect or overflow.
+constexpr u64 ComputeTexSliceBytes(VkFormat format, VkExtent3D extent, VkImageAspectFlags aspect) {
+  if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+    return 0;
+  }
+  if (extent.width == 0 || extent.height == 0 || extent.depth == 0) {
+    return 0;
+  }
+  const FormatBlockInfo info = GetVkFormatBlockInfo(format);
+  if (!info.Valid()) {
+    return 0;
+  }
+  const u64 bx = (static_cast<u64>(extent.width) + info.block_width - 1u) / info.block_width;
+  const u64 by = (static_cast<u64>(extent.height) + info.block_height - 1u) / info.block_height;
+  const u64 d = static_cast<u64>(extent.depth);
+  if (bx > UINT64_MAX / by) return 0;
+  const u64 blocks_xy = bx * by;
+  if (blocks_xy > UINT64_MAX / d) return 0;
+  const u64 total_blocks = blocks_xy * d;
+  if (total_blocks > UINT64_MAX / info.bytes_per_block) return 0;
+  return total_blocks * info.bytes_per_block;
+}
+
+// Guarantees VUID-VkImageMemoryBarrier-newLayout-01198: never returns UNDEFINED or PREINITIALIZED.
+constexpr VkImageLayout SafeBarrierNewLayout(VkImageLayout current_layout,
+                                             VkImageLayout desired_layout) {
+  if (desired_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+      desired_layout != VK_IMAGE_LAYOUT_PREINITIALIZED) {
+    return desired_layout;
+  }
+  if (current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+      current_layout != VK_IMAGE_LAYOUT_PREINITIALIZED) {
+    return current_layout;
+  }
+  return VK_IMAGE_LAYOUT_GENERAL;
+}
+
+// Chooses partial owned row-band copy region for single-sampled host RTs, or full RT height for
+// MSAA / full-height / invalid bands. Returns true iff a partial sub-band is selected.
+constexpr bool ChooseRtCopyBand(VkSampleCountFlagBits samples, u32 rt_height, bool have_band,
+                                u32 owned_top, u32 owned_bottom, u32& out_y, u32& out_height) {
+  if (samples == VK_SAMPLE_COUNT_1_BIT && have_band && owned_top < owned_bottom &&
+      owned_bottom <= rt_height && (owned_bottom - owned_top) < rt_height) {
+    out_y = owned_top;
+    out_height = owned_bottom - owned_top;
+    return true;
+  }
+  out_y = 0;
+  out_height = rt_height;
+  return false;
+}
+
+struct VulkanScaledCopy {
+  u64 scaled_offset = 0;
+  u64 length = 0;
+  u64 packed_offset = 0;
+  u64 start_packed_offset = 0;
+};
+
+// Clips a scaled resolve span [begin, end) against buffer_size and (when sparse) the committed
+// sparse allocation bitset in VulkanTextureCache.
+inline ::rex::gpu::unlocked::ClippedSpan ClipVulkanScaledSpan(u64 begin, u64 end, u64 buffer_size,
+                                                              bool sparse, u32 granularity_log2,
+                                                              const u64* allocated_bits,
+                                                              size_t allocated_words) {
+  ::rex::gpu::unlocked::ClippedSpan c{begin, begin, 0};
+  if (begin >= end) {
+    return c;
+  }
+  const u64 clamped_end = std::min(end, buffer_size);
+  if (begin >= clamped_end) {
+    c.clipped = end - begin;
+    return c;
+  }
+  if (!sparse) {
+    c.end = clamped_end;
+    c.clipped = end - clamped_end;
+    return c;
+  }
+  if (granularity_log2 == 0 || granularity_log2 >= 63 || !allocated_bits || allocated_words == 0) {
+    c.clipped = end - begin;
+    return c;
+  }
+  u64 pos = begin;
+  while (pos < clamped_end) {
+    const u64 block = pos >> granularity_log2;
+    const size_t word = static_cast<size_t>(block >> 6);
+    const u64 bit = u64{1} << (block & 63u);
+    if (word >= allocated_words || (allocated_bits[word] & bit) == 0) {
+      break;
+    }
+    const u64 block_end = (block + 1u) << granularity_log2;
+    pos = std::min(clamped_end, block_end);
+  }
+  c.end = pos;
+  c.clipped = end - pos;
+  return c;
+}
+
+// Plans Vulkan scaled resolve copies for a set of merged unscaled guest ranges against the single
+// Vulkan scaled_resolve_buffer_. When `start_ranges` is non-null, verifies each range is covered
+// by `start_ranges` and computes `start_packed_offset`.
+inline bool PlanVulkanScaledCopies(const std::vector<::rex::gpu::unlocked::MergedRange>& ranges,
+                                   const std::vector<::rex::gpu::unlocked::MergedRange>* start_ranges,
+                                   u32 area, u64 buffer_size, bool sparse, u32 granularity_log2,
+                                   const u64* allocated_bits, size_t allocated_words,
+                                   std::vector<VulkanScaledCopy>& out_copies, u64& out_clipped) {
+  out_copies.clear();
+  out_clipped = 0;
+  if (ranges.empty()) {
+    return true;
+  }
+  if (area <= 1 || buffer_size == 0) {
+    return false;
+  }
+  for (const auto& m : ranges) {
+    const auto span = ::rex::gpu::unlocked::ScaledSpan(m.address, m.length, area);
+    const auto c = ClipVulkanScaledSpan(span.begin, span.end, buffer_size, sparse, granularity_log2,
+                                        allocated_bits, allocated_words);
+    out_clipped += c.clipped;
+    u64 start_base = 0;
+    if (start_ranges) {
+      start_base = ::rex::gpu::unlocked::ScaledStartOffsetFor(*start_ranges, m.address, m.length,
+                                                              area);
+      if (start_base == ::rex::gpu::unlocked::kNotCovered) {
+        out_copies.clear();
+        return false;
+      }
+    }
+    if (c.end > c.begin) {
+      VulkanScaledCopy copy{};
+      copy.scaled_offset = c.begin;
+      copy.length = c.end - c.begin;
+      copy.packed_offset = static_cast<u64>(area) * m.offset;
+      copy.start_packed_offset = start_base;
+      out_copies.push_back(copy);
+    }
+  }
+  return true;
+}
+
 }  // namespace detail
+
+struct PassState {
+  u32 swap = UINT32_MAX;
+  bool valid = false;
+  ::rex::gpu::unlocked::PassBlock block = ::rex::gpu::unlocked::PassBlock::kNone;
+
+  std::vector<::rex::gpu::unlocked::MergedRange> shm_ranges;
+  u64 shm_bytes = 0;
+
+  std::vector<detail::VulkanScaledCopy> scaled_copies;
+  u64 scaled_bytes = 0;
+
+  struct TexEntry {
+    VkImage image = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent3D extent{0, 0, 0};
+    u32 mip_level = 0;
+    u32 array_layer = 0;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout start_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout end_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkPipelineStageFlags end_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkAccessFlags end_access_mask = 0;
+    u64 end_buf_offset = 0;
+    u64 start_buf_offset = 0;
+    u64 bytes = 0;
+    bool needs_start_rewind = false;
+    bool skip_contents = false;
+  };
+  std::vector<TexEntry> textures;
+  u64 tex_bytes = 0;
+  bool any_tex_rewind = false;
+
+  struct RtEntry {
+    VkImage image = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent{0, 0};
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout start_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout end_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkPipelineStageFlags end_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkAccessFlags end_access_mask = 0;
+    u32 copy_y = 0;
+    u32 copy_height = 0;
+    size_t staging_idx = SIZE_MAX;
+  };
+  std::vector<RtEntry> rts;
+
+  bool save_edram = false;
+  VkBuffer edram_buffer = VK_NULL_HANDLE;
+  u64 edram_bytes = 0;
+  VkPipelineStageFlags edram_end_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  VkAccessFlags edram_end_access_mask = 0;
+
+  void Clear() {
+    swap = UINT32_MAX;
+    valid = false;
+    block = ::rex::gpu::unlocked::PassBlock::kNone;
+    shm_ranges.clear();
+    shm_bytes = 0;
+    scaled_copies.clear();
+    scaled_bytes = 0;
+    textures.clear();
+    tex_bytes = 0;
+    any_tex_rewind = false;
+    rts.clear();
+    save_edram = false;
+    edram_buffer = VK_NULL_HANDLE;
+    edram_bytes = 0;
+    edram_end_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    edram_end_access_mask = 0;
+  }
+};
 
 StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swap, u32 extra_count,
                                              float single_t, std::vector<PatchedBind>& out_binds,
@@ -285,6 +593,12 @@ void ReplayTickDrawsForPass(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
                             const std::vector<PatchedBind>& binds, u64 pass_byte_offset);
 void ReplayTickDraws(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
                      const std::vector<PatchedBind>& binds);
+
+bool TakeStartSave(VulkanCommandProcessor& cp, VkCommandBuffer cmd);
+bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd, bool is_first_pass,
+                                PassState& ps);
+void RecordPostPassRestore(VulkanCommandProcessor& cp, VkCommandBuffer cmd, const PassState& ps);
+void WaitPassFencesAndReset(VulkanCommandProcessor& cp);
 
 }  // namespace unlocked
 }  // namespace rex::gpu::vulkan
