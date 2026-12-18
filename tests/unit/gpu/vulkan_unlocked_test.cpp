@@ -21,6 +21,9 @@
 #include <vector>
 
 #include <rex/bit.h>
+#include <rex/gpu/unlocked/gpu_time.h>
+#include <rex/gpu/unlocked/mode.h>
+#include <rex/gpu/unlocked/pacing.h>
 #include <rex/gpu/unlocked/pairing.h>
 #include <rex/gpu/unlocked/pass_rules.h>
 #include "gpu/xenos/host/vulkan/vulkan_device.h"
@@ -983,4 +986,94 @@ REX_TEST_CASE("Vulkan unlocked extra-pass selection, resize drop, and wait slice
   CHECK(vk_detail::ComputeWaitSliceMs(0, 8 * kMs, 3 * kMs, kFreq) == 3);
   // Expired timeout -> 0.
   CHECK(vk_detail::ComputeWaitSliceMs(10 * kMs, 12 * kMs, 10 * kMs, kFreq) == 0);
+}
+
+REX_TEST_CASE("Vulkan unlocked Milestone 2 multi-pass cap, fractions, deadlines, and ToStamp hygiene",
+              "[gpu][vulkan_unlocked]") {
+  namespace vk_detail = rex::gpu::vulkan::unlocked::detail;
+  namespace neutral = rex::gpu::unlocked;
+
+  // Backend cap unlocks full multi-pass (3) when GPU timestamps are enabled, and caps cleanly at 1
+  // (120 FPS + LateWindow fallback) when timestamps are unavailable.
+  static_assert(vk_detail::BackendMaxExtraPasses(true) == 3u);
+  static_assert(vk_detail::BackendMaxExtraPasses(false) == 1u);
+  CHECK(vk_detail::BackendMaxExtraPasses(true) == neutral::kMaxExtraPasses);
+  CHECK(vk_detail::BackendMaxExtraPasses(false) == 1u);
+
+  // Target rates: 60 -> 0, 120 -> 1, 240 -> 3, Unlocked (0) -> 3.
+  const uint32_t target_120 = neutral::TargetExtraPasses(neutral::ChooseRate(120).rate);
+  const uint32_t target_240 = neutral::TargetExtraPasses(neutral::ChooseRate(240).rate);
+  const uint32_t target_unlocked = neutral::TargetExtraPasses(neutral::ChooseRate(0).rate);
+  CHECK(target_120 == 1u);
+  CHECK(target_240 == 3u);
+  CHECK(target_unlocked == 3u);
+
+  // With GPU timestamps: BudgetGuard drives extra in 0..3 for 240 / Unlocked and 0..1 for 120.
+  CHECK(vk_detail::ChooseAllowedExtraPasses(true, target_120, 3u, false,
+                                            vk_detail::BackendMaxExtraPasses(true)) == 1u);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(true, target_240, 3u, false,
+                                            vk_detail::BackendMaxExtraPasses(true)) == 3u);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(true, target_unlocked, 2u, false,
+                                            vk_detail::BackendMaxExtraPasses(true)) == 2u);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(true, target_unlocked, 1u, false,
+                                            vk_detail::BackendMaxExtraPasses(true)) == 1u);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(true, target_unlocked, 0u, true,
+                                            vk_detail::BackendMaxExtraPasses(true)) == 0u);
+
+  // Without GPU timestamps: 240 / Unlocked cap cleanly at 1 when LateWindow allows, 0 when tripped.
+  CHECK(vk_detail::ChooseAllowedExtraPasses(false, target_240, 3u, true,
+                                            vk_detail::BackendMaxExtraPasses(false)) == 1u);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(false, target_unlocked, 3u, true,
+                                            vk_detail::BackendMaxExtraPasses(false)) == 1u);
+  CHECK(vk_detail::ChooseAllowedExtraPasses(false, target_240, 3u, false,
+                                            vk_detail::BackendMaxExtraPasses(false)) == 0u);
+
+  // Per-pass prediction fractions: single pass respects single_t; multi-pass uses (k+1)/(extra+1).
+  CHECK(vk_detail::PassFraction(0, 1, 0.5f) == 0.5f);
+  CHECK(vk_detail::PassFraction(0, 1, 0.35f) == 0.35f);
+  CHECK(std::fabs(vk_detail::PassFraction(0, 2, 0.5f) - (1.0f / 3.0f)) < 1e-6f);
+  CHECK(std::fabs(vk_detail::PassFraction(1, 2, 0.5f) - (2.0f / 3.0f)) < 1e-6f);
+  CHECK(vk_detail::PassFraction(0, 3, 0.5f) == 0.25f);
+  CHECK(vk_detail::PassFraction(1, 3, 0.5f) == 0.50f);
+  CHECK(vk_detail::PassFraction(2, 3, 0.5f) == 0.75f);
+
+  // Multi-slot pacing deadlines for extra = 1, 2, 3 on a 1 GHz clock (Linux steady_clock rate).
+  constexpr int64_t kFreqNs = 1'000'000'000LL;
+  constexpr int64_t kRef = 10'000'000'000LL;
+  constexpr int64_t kTickNs = kFreqNs / 60;
+  const neutral::PaceLimits limits{kFreqNs};
+  for (uint32_t extra = 1; extra <= neutral::kMaxExtraPasses; ++extra) {
+    int64_t prev_latest = kRef;
+    for (uint32_t slot = 0; slot < extra; ++slot) {
+      const int64_t target = neutral::SlotTarget(kRef, slot, extra, limits);
+      const int64_t latest = neutral::SlotLatest(kRef, slot, extra, limits);
+      CHECK(target > kRef);
+      CHECK(target < latest);
+      CHECK(latest < kRef + kTickNs);
+      if (slot > 0) {
+        CHECK(target >= prev_latest);
+      }
+      CHECK(neutral::AtCheckSlot(target - 1, kRef, slot, extra, true, false, limits) ==
+            neutral::PaceAction::kWait);
+      CHECK(neutral::AtCheckSlot(target, kRef, slot, extra, false, false, limits) ==
+            neutral::PaceAction::kWait);
+      CHECK(neutral::AtCheckSlot(target, kRef, slot, extra, true, false, limits) ==
+            neutral::PaceAction::kPresent);
+      CHECK(neutral::AtCheckSlot(latest, kRef, slot, extra, true, false, limits) ==
+            neutral::PaceAction::kPresent);
+      CHECK(neutral::AtCheckSlot(latest + 1, kRef, slot, extra, true, false, limits) ==
+            neutral::PaceAction::kLate);
+      CHECK(neutral::AtCheckSlot(target, kRef, slot, extra, true, true, limits) ==
+            neutral::PaceAction::kDrop);
+      prev_latest = latest;
+    }
+  }
+
+  // Linux 64-bit signed-overflow hygiene in gpu_time.h::ToStamp with qpc_freq = 1 + seeded base:
+  // large 64-bit GPU counters (e.g. RADV/NV 10^16..UINT64_MAX) never overflow signed int64.
+  constexpr uint64_t kLargeGpuBase = uint64_t{1} << 58;
+  constexpr uint64_t kGpuFreq = 1'000'000'000ULL;
+  CHECK(neutral::gpu::ToStamp(kLargeGpuBase, kLargeGpuBase, 0, kGpuFreq, 1) == 0);
+  CHECK(neutral::gpu::ToStamp(kLargeGpuBase + 3 * kGpuFreq, kLargeGpuBase, 0, kGpuFreq, 1) == 3);
+  CHECK(neutral::gpu::ToStamp(UINT64_MAX - 500, 0, 0, kGpuFreq, 1) == 0);
 }

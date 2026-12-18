@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rex/gpu/unlocked/mode.h>
+#include <rex/gpu/unlocked/pacing.h>
 #include <rex/gpu/unlocked/pairing.h>
 #include <rex/gpu/unlocked/pass_rules.h>
 #include <rex/gpu/unlocked/scene.h>
@@ -526,6 +527,22 @@ inline bool PlanVulkanScaledCopies(const std::vector<::rex::gpu::unlocked::Merge
 }
 
 inline constexpr u32 kMilestone1MaxExtraPasses = 1;
+inline constexpr u32 kMaxExtraPassesWithTimestamps = ::rex::gpu::unlocked::kMaxExtraPasses;
+inline constexpr u32 kMaxExtraPassesWithoutTimestamps = 1;
+
+// Backend cap on extra predicted passes per 60 Hz tick: full multi-pass (3 -> 240 FPS / Unlocked)
+// when GPU timestamps drive BudgetGuard, or capped at 1 (120 FPS + LateWindow fallback) when the
+// driver does not expose valid GPU timestamps.
+constexpr u32 BackendMaxExtraPasses(bool gpu_time_enabled) {
+  return gpu_time_enabled ? kMaxExtraPassesWithTimestamps : kMaxExtraPassesWithoutTimestamps;
+}
+
+// Prediction fraction t_k for pass `pass_idx` (0 .. extra_count - 1) of `extra_count` passes:
+// single pass honors `single_t` (DOA4_UF_T, default 0.5); multi-pass uses (k + 1) / (extra + 1).
+constexpr f32 PassFraction(u32 pass_idx, u32 extra_count, f32 single_t) {
+  const u32 n = extra_count == 0 ? 1u : extra_count;
+  return n == 1u ? single_t : static_cast<f32>(pass_idx + 1u) / static_cast<f32>(n + 1u);
+}
 
 // True iff the Vulkan device and graphics+compute queue family support valid GPU timestamps.
 constexpr bool HasValidVulkanTimestamps(bool timestamp_compute_and_graphics,
@@ -676,6 +693,7 @@ struct PassState {
     u32 copy_y = 0;
     u32 copy_height = 0;
     size_t staging_idx = SIZE_MAX;
+    VkImageLayout prev_staging_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   };
   std::vector<RtEntry> rts;
 

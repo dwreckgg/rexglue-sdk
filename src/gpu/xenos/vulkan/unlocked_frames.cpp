@@ -8,9 +8,11 @@
 //   fence safety.
 // - Task 6: swap-tail apply-gamma/FXAA into unit-owned pred_output_images_[3], MakePredicted
 //   orchestration, cross-platform WaitForRegisterWake pacing & RefreshPredictedGuestOutput copy,
-//   and VkQueryPool GPU timing into Ledger + BudgetGuard with LateWindow fallback (Milestone 1:
-//   capped at 1 extra pass / 120 FPS).
-// Multi-pass (180/240/Unlocked) unlocks in Task 7.
+//   and VkQueryPool GPU timing into Ledger + BudgetGuard with LateWindow fallback.
+// - Task 7: Milestone 2 full multi-pass parity (120 / 240 / Unlocked; extra = 1..3 when GPU
+//   timestamps are available, capped cleanly at 1 with LateWindow fallback when unavailable),
+//   per-slot command buffer recording & submission with post-pass recovery on mid-batch failure,
+//   and immediate timestamp harvest before fence reuse.
 
 #include "gpu/xenos/vulkan/unlocked_frames.h"
 
@@ -1358,6 +1360,10 @@ struct UnitState {
   neutral::LateWindow late_window{neutral::kStage1LateWindow, neutral::kStage1LateLimit,
                                   neutral::kStage1LateHold};
   std::array<u32, 16> pass_extra_ring{};
+  std::array<u32, 16> pass_extra_swap{
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
   std::array<u32, 16> fight_tick_ring{
       UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
       UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
@@ -1373,6 +1379,7 @@ struct UnitState {
   // GPU timestamp ledger state (active only when driver supports valid timestamps).
   bool gpu_time_tried = false;
   bool gpu_time_enabled = false;
+  bool gpu_cal_seeded = false;
   u32 gpu_ts_valid_bits = 0;
   f64 gpu_ts_ms_per_tick = 0.0;
   neutral::gpu::Calibration gpu_cal{};
@@ -1648,11 +1655,16 @@ bool IsPassSlotComplete(const gpu::vulkan::VulkanDevice* dev, u32 slot) {
   return false;
 }
 
-bool ArePassFencesComplete(const gpu::vulkan::VulkanDevice* dev) {
-  for (u32 i = 0; i < neutral::kMaxExtraPasses; ++i) {
+bool ArePassSlotsCompleteThrough(const gpu::vulkan::VulkanDevice* dev, u32 max_slot) {
+  const u32 limit = std::min(max_slot + 1u, neutral::kMaxExtraPasses);
+  for (u32 i = 0; i < limit; ++i) {
     if (!IsPassSlotComplete(dev, i)) return false;
   }
   return true;
+}
+
+bool ArePassFencesComplete(const gpu::vulkan::VulkanDevice* dev) {
+  return ArePassSlotsCompleteThrough(dev, neutral::kMaxExtraPasses - 1u);
 }
 
 bool WaitPresentFence(const gpu::vulkan::VulkanDevice* dev) {
@@ -1792,7 +1804,12 @@ void GpuSetup(VulkanCommandProcessor& cp) {
   s.gpu_cal.gpu = 0;
   s.gpu_cal.cpu = 0;
   s.gpu_cal.gpu_freq = detail::VulkanTimestampFrequencyHz(props.limits.timestampPeriod);
-  s.gpu_cal.qpc_freq = std::max<i64>(1, neutral::StampFrequency());
+  // Vulkan only consumes raw tick durations (real_ticks / pass_ticks / start_ticks) via
+  // DrainCompletedForGuard, never QPC-converted timestamps. Using qpc_freq = 1 and seeding
+  // gpu_cal.gpu on first valid harvest prevents signed int64 overflow in gpu_time.h::ToStamp on
+  // Linux where StampFrequency() is 1e9 and GPU counters may start at large 64-bit epochs.
+  s.gpu_cal.qpc_freq = 1;
+  s.gpu_cal_seeded = false;
   s.gpu_time_enabled = true;
 }
 
@@ -1801,7 +1818,7 @@ void AdvanceUnitStampCompletions(const gpu::vulkan::VulkanDevice* dev, u64 real_
   while (s.unit_stamp_count > 0) {
     const UnitState::PendingUnitStamp& head = s.unit_stamp_ring[s.unit_stamp_head];
     const bool done = head.is_real_sub ? (real_completed >= head.real_sub)
-                                       : IsPassSlotComplete(dev, head.pass_slot);
+                                       : ArePassSlotsCompleteThrough(dev, head.pass_slot);
     if (!done) break;
     if (head.seq > s.unit_seq_completed) {
       s.unit_seq_completed = head.seq;
@@ -1836,6 +1853,9 @@ void GpuHarvest(VulkanCommandProcessor& cp) {
           // Force end < begin so Ledger marks the sample untimed without blocking.
           begin_out = 1;
           end_out = 0;
+        } else if (!s.gpu_cal_seeded) {
+          s.gpu_cal.gpu = end_out;
+          s.gpu_cal_seeded = true;
         }
       },
       s.gpu_cal);
@@ -1851,10 +1871,11 @@ void GpuHarvest(VulkanCommandProcessor& cp) {
           }
         },
         [&](u32 tick, u64 pass_ticks, u64 start_ticks) {
-          if (s.in_fight && tick >= s.fight_enter_swap) {
+          if (s.in_fight && tick >= s.fight_enter_swap &&
+              s.pass_extra_swap[tick & 15u] == tick && s.pass_extra_ring[tick & 15u] > 0) {
             const u32 extra = s.pass_extra_ring[tick & 15u];
             s.guard.ObservePass(static_cast<f64>(pass_ticks) * ms_per_tick,
-                                static_cast<f64>(start_ticks) * ms_per_tick, extra ? extra : 1u);
+                                static_cast<f64>(start_ticks) * ms_per_tick, extra);
           }
         });
   }
@@ -1955,6 +1976,9 @@ void WaitPassFencesAndResetInternal(VulkanCommandProcessor* cp, bool clear_activ
   if (!WaitAllPassAndPresentFences(dev)) {
     ++s.counts.wait_failed;
   } else if (cp) {
+    if (s.gpu_time_enabled) {
+      AdvanceUnitStampCompletions(dev, cp->GetCompletedSubmission());
+    }
     s.obj.ReclaimRetiredBuffers(dev, cp->GetCompletedSubmission(), true);
   }
   if (exiting) {
@@ -2357,6 +2381,7 @@ void StartTick(VulkanCommandProcessor& cp) {
         const i64 wait_ticks = neutral::StampNow() - wait_start;
         ++s.counts.hold_waits;
         if (reached && s.gpu_time_enabled) {
+          AdvanceUnitStampCompletions(dev, cp.GetCompletedSubmission());
           s.guard.NoteHoldWait(StampMs(wait_ticks));
         }
         return reached;
@@ -2614,7 +2639,7 @@ StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swa
     return StandDown::kCut;
   }
 
-  const f32 t0 = extra_count == 1 ? single_t : (1.0f / static_cast<f32>(extra_count + 1));
+  const f32 t0 = detail::PassFraction(0, extra_count, single_t);
   const bool use_damp = damp < 1.0 && have_pp;
   const std::vector<u32>& prev_partner = s.partners[prev_parity];
   auto group_damp_for = [&](size_t i, u32 j, f64 out_gd[neutral::kPredGroupCount]) {
@@ -2751,9 +2776,7 @@ StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swa
   Grew(s.ring_stage, stage_cap);
 
   for (u32 pass_idx = 0; pass_idx < extra_count; ++pass_idx) {
-    const f32 t_p = extra_count == 1
-                        ? single_t
-                        : static_cast<f32>(pass_idx + 1) / static_cast<f32>(extra_count + 1);
+    const f32 t_p = detail::PassFraction(pass_idx, extra_count, single_t);
     const u64 pass_base = static_cast<u64>(pass_idx) * pass_stride;
     for (const CopyMapEntry& entry : s.copy_map) {
       const DrawNote& dn = tk.draws[entry.def_draw];
@@ -3478,9 +3501,10 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
       }
     }
-    for (const PassState::RtEntry& re : ps.rts) {
+    for (PassState::RtEntry& re : ps.rts) {
       if (re.staging_idx == SIZE_MAX) continue;
       StagingRtImage& st = o.staging_rt_images[re.staging_idx];
+      re.prev_staging_layout = st.layout;
       barriers.PushImage(re.image, re.aspect, re.end_stage_mask, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          re.end_access_mask, VK_ACCESS_TRANSFER_READ_BIT, re.end_layout,
                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -3591,10 +3615,16 @@ bool RecordPrePassSaveAndRewind(VulkanCommandProcessor& cp, VkCommandBuffer cmd,
     const bool saved_this_pass = is_first_pass && !te.skip_contents && te.bytes > 0;
     const VkImageLayout cur_layout =
         saved_this_pass ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : te.end_layout;
-    const VkPipelineStageFlags cur_stage =
+    VkPipelineStageFlags cur_stage =
         saved_this_pass ? VK_PIPELINE_STAGE_TRANSFER_BIT : te.end_stage_mask;
-    const VkAccessFlags cur_access =
+    VkAccessFlags cur_access =
         saved_this_pass ? VK_ACCESS_TRANSFER_READ_BIT : te.end_access_mask;
+    // On pass_idx > 0, RecordSwapTail of the preceding pass read s.swap_in.swap_image in compute
+    // or fragment shader; ensure that read completes before pass_idx rewrites or transitions it.
+    if (!saved_this_pass && te.image == s.swap_in.swap_image) {
+      cur_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      cur_access |= VK_ACCESS_SHADER_READ_BIT;
+    }
     if (!te.skip_contents && te.needs_start_rewind) {
       barriers.PushImage(te.image, te.aspect, cur_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, cur_access,
                          VK_ACCESS_TRANSFER_WRITE_BIT, cur_layout,
@@ -3767,8 +3797,14 @@ void RecordPostPassRestore(VulkanCommandProcessor& cp, VkCommandBuffer cmd, cons
     for (const PassState::TexEntry& te : ps.textures) {
       if (te.skip_contents || te.bytes == 0) continue;
       if (!AddDedupImage(sc.barrier_dedup, te.image)) continue;
-      barriers.PushImage(te.image, te.aspect, te.end_stage_mask, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         te.end_access_mask, VK_ACCESS_TRANSFER_WRITE_BIT, te.end_layout,
+      VkPipelineStageFlags src_stage = te.end_stage_mask;
+      VkAccessFlags src_access = te.end_access_mask;
+      if (te.image == s.swap_in.swap_image) {
+        src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        src_access |= VK_ACCESS_SHADER_READ_BIT;
+      }
+      barriers.PushImage(te.image, te.aspect, src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         src_access, VK_ACCESS_TRANSFER_WRITE_BIT, te.end_layout,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
   }
@@ -3974,8 +4010,8 @@ bool RecordSwapTail(VulkanCommandProcessor& cp, VkCommandBuffer cmd, u32 slot,
           o.pred_fxaa_ever_written ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                                    : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-          o.pred_fxaa_ever_written ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_SHADER_WRITE_BIT,
-          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+          o.pred_fxaa_ever_written ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : 0,
+          VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
       o.pred_fxaa_ever_written = true;
     }
     barriers.Flush(dfn, cmd);
@@ -4282,12 +4318,22 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
     return StandDown::kPassFailed;
   }
 
+  // Harvest any completed pass timestamps non-blockingly before querying BudgetGuard so the
+  // extra-pass decision uses the freshest GPU timings without a 1-tick lag.
+  bool pass_fences_harvested = false;
+  if (ArePassFencesComplete(vulkan_device)) {
+    if (s.gpu_time_enabled) {
+      GpuHarvest(cp);
+    }
+    pass_fences_harvested = true;
+  }
+
   const u32 target_extra = Latch().target_extra;
   const u32 guard_allowed =
       s.gpu_time_enabled ? s.guard.AllowedExtraPasses(target_extra) : target_extra;
   const u32 extra = detail::ChooseAllowedExtraPasses(
       s.gpu_time_enabled, target_extra, guard_allowed, s.late_window.Allowed(),
-      detail::kMilestone1MaxExtraPasses);
+      detail::BackendMaxExtraPasses(s.gpu_time_enabled));
   if (extra == 0) {
     if (s.gpu_time_enabled) {
       s.guard.NoteSkipped();
@@ -4314,11 +4360,17 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
     return neutral::StandDownFor(basic_block);
   }
 
-  // Ensure previous pass work is complete before overwriting pred_const_buf or descriptors.
-  if (!ArePassFencesComplete(vulkan_device)) {
-    if (!WaitAllPassFences(vulkan_device)) {
-      ++s.counts.wait_failed;
-      return StandDown::kPassFailed;
+  // Ensure previous pass work is complete before overwriting pred_const_buf, descriptors, or
+  // resetting pass fences, and harvest completed timestamps immediately before fence reuse.
+  if (!pass_fences_harvested) {
+    if (!ArePassFencesComplete(vulkan_device)) {
+      if (!WaitAllPassFences(vulkan_device)) {
+        ++s.counts.wait_failed;
+        return StandDown::kPassFailed;
+      }
+    }
+    if (s.gpu_time_enabled) {
+      GpuHarvest(cp);
     }
   }
 
@@ -4351,22 +4403,34 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
 
+  auto revert_staging_layouts = [&]() {
+    for (const PassState::RtEntry& re : s.pass_state.rts) {
+      if (re.staging_idx < o.staging_rt_images.size()) {
+        o.staging_rt_images[re.staging_idx].layout = re.prev_staging_layout;
+      }
+    }
+  };
+
+  // Phase 1: Record all `extra` pass command buffers before any submission so any recording
+  // failure leaves GPU state completely untouched and can cleanly disarm the pass timestamp.
+  bool pass_state_mutated = false;
   for (u32 pass_idx = 0; pass_idx < extra; ++pass_idx) {
     const bool is_first = pass_idx == 0;
     const bool is_last = (pass_idx + 1u) == extra;
     VkCommandPool pool = o.pass_cmd_pools[pass_idx];
     VkCommandBuffer cmd = o.pass_cmds[pass_idx];
-    VkFence fence = o.pass_fences[pass_idx];
 
     if (dfn.vkResetCommandPool(device, pool, 0) != VK_SUCCESS) {
-      if (is_first) GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      if (pass_state_mutated) revert_staging_layouts();
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
       return StandDown::kPassFailed;
     }
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (dfn.vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS) {
-      if (is_first) GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      if (pass_state_mutated) revert_staging_layouts();
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
       return StandDown::kPassFailed;
     }
 
@@ -4375,14 +4439,19 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
     }
 
     if (!RecordPrePassSaveAndRewind(cp, cmd, is_first, s.pass_state)) {
+      if (pass_state_mutated) revert_staging_layouts();
       GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
       (void)dfn.vkEndCommandBuffer(cmd);
       return neutral::StandDownFor(s.pass_state.block);
+    }
+    if (is_first) {
+      pass_state_mutated = true;
     }
 
     ReplayTickDrawsForPass(cp, cmd, s.pass_binds, static_cast<u64>(pass_idx) * pass_stride);
 
     if (!RecordSwapTail(cp, cmd, pass_idx, s.swap_in)) {
+      if (pass_state_mutated) revert_staging_layouts();
       GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
       (void)dfn.vkEndCommandBuffer(cmd);
       return StandDown::kPassFailed;
@@ -4394,14 +4463,25 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
     }
 
     if (dfn.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+      if (pass_state_mutated) revert_staging_layouts();
       GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
       return StandDown::kPassFailed;
     }
+  }
 
-    if (dfn.vkResetFences(device, 1, &fence) != VK_SUCCESS) {
-      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
-      return StandDown::kPassFailed;
-    }
+  // Reset all `extra` pass fences upfront before submitting pass 0 so a fence reset error cannot
+  // strand pass 0 in flight.
+  if (dfn.vkResetFences(device, extra, o.pass_fences.data()) != VK_SUCCESS) {
+    if (pass_state_mutated) revert_staging_layouts();
+    GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+    return StandDown::kPassFailed;
+  }
+
+  // Phase 2: Submit each pass independently on QueueFamilyGraphicsCompute queue 0 signaling its
+  // own fence so pass 0 can present at +4.17 ms while passes 1..2 render in parallel on the GPU.
+  for (u32 pass_idx = 0; pass_idx < extra; ++pass_idx) {
+    VkCommandBuffer cmd = o.pass_cmds[pass_idx];
+    VkFence fence = o.pass_fences[pass_idx];
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -4414,21 +4494,80 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
       submit_res = dfn.vkQueueSubmit(queue_acq.GetQueue(), 1, &si, fence);
     }
     if (submit_res != VK_SUCCESS) {
-      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      if (pass_idx == 0) {
+        if (pass_state_mutated) revert_staging_layouts();
+        GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+        if (submit_res == VK_ERROR_DEVICE_LOST) {
+          CpAccess::OnHostGPULoss(cp);
+        }
+        return StandDown::kPassFailed;
+      }
+
+      // Passes 0 .. pass_idx - 1 are already submitted on the GPU, leaving GPU state rewound and
+      // the kPass begin timestamp open. Never return leaving GPU state rewound or disarm kPass
+      // while pass 0 is in flight: submit a clean recovery command buffer running
+      // RecordPostPassRestore + GpuUnitEnd signaling `fence`.
       if (submit_res == VK_ERROR_DEVICE_LOST) {
         CpAccess::OnHostGPULoss(cp);
+        return StandDown::kPassFailed;
+      }
+
+      // Pass 0 saved RTs into staging_rt (TRANSFER_DST_OPTIMAL), while pass `extra - 1`'s
+      // RecordPostPassRestore was NOT submitted: reset CPU tracking to TRANSFER_DST_OPTIMAL
+      // before recording recovery restore.
+      for (const PassState::RtEntry& re : s.pass_state.rts) {
+        if (re.staging_idx < o.staging_rt_images.size()) {
+          o.staging_rt_images[re.staging_idx].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        }
+      }
+
+      VkCommandPool rec_pool = o.pass_cmd_pools[pass_idx];
+      bool recovered = false;
+      if (dfn.vkResetCommandPool(device, rec_pool, 0) == VK_SUCCESS) {
+        VkCommandBufferBeginInfo rec_bi{};
+        rec_bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        rec_bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (dfn.vkBeginCommandBuffer(cmd, &rec_bi) == VK_SUCCESS) {
+          RecordPostPassRestore(cp, cmd, s.pass_state);
+          GpuUnitEnd(vulkan_device, cmd, neutral::gpu::UnitPart::kPass);
+          if (dfn.vkEndCommandBuffer(cmd) == VK_SUCCESS &&
+              dfn.vkResetFences(device, 1, &fence) == VK_SUCCESS) {
+            VkSubmitInfo rec_si{};
+            rec_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            rec_si.commandBufferCount = 1;
+            rec_si.pCommandBuffers = &cmd;
+            VkResult rec_res;
+            {
+              gpu::vulkan::VulkanDevice::Queue::Acquisition queue_acq =
+                  vulkan_device->AcquireQueue(vulkan_device->GetQueueFamilyGraphicsCompute(), 0);
+              rec_res = dfn.vkQueueSubmit(queue_acq.GetQueue(), 1, &rec_si, fence);
+            }
+            if (rec_res == VK_SUCCESS) {
+              o.pass_fence_in_flight[pass_idx] = true;
+              // Close the kPass timestamp pair without recording pass_extra_swap so the partial
+              // recovery batch harvests & frees the query slot without polluting BudgetGuard.
+              GpuUnitSubmitted(neutral::gpu::UnitPart::kPass, false, 0, pass_idx);
+              recovered = true;
+            } else if (rec_res == VK_ERROR_DEVICE_LOST) {
+              CpAccess::OnHostGPULoss(cp);
+            }
+          }
+        }
+      }
+      if (!recovered) {
+        (void)WaitAllPassFences(vulkan_device);
+        GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
       }
       return StandDown::kPassFailed;
     }
     o.pass_fence_in_flight[pass_idx] = true;
+  }
 
-    if (is_last) {
-      GpuUnitSubmitted(neutral::gpu::UnitPart::kPass, false, 0, pass_idx);
-      s.pass_extra_ring[swap & 15u] = extra;
-      if (s.gpu_time_enabled) {
-        s.guard.NoteSubmittedExtra(extra);
-      }
-    }
+  GpuUnitSubmitted(neutral::gpu::UnitPart::kPass, false, 0, extra - 1u);
+  s.pass_extra_ring[swap & 15u] = extra;
+  s.pass_extra_swap[swap & 15u] = swap;
+  if (s.gpu_time_enabled) {
+    s.guard.NoteSubmittedExtra(extra);
   }
 
   if (ctx.presenter && ctx.refreshed && s.last_real_refresh_qpc != 0) {
