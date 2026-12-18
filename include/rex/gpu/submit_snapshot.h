@@ -107,6 +107,9 @@ class Learner {
   // Ages (D11), then admits the candidates the caps refused since the last BeginFrame (pending; cap eviction), then
   // clears the frame's notes and pass table.
   REX_GPU_SUBMIT_SNAPSHOT_API void BeginFrame(uint32_t frame);
+  // Advances past a discarded (e.g. rollback re-simulation) swap without aging ranges/bans or admitting pending.
+  // Shifts last_active_ and ban timestamps forward by (frame - frame_) so discarded frames consume zero age budget.
+  REX_GPU_SUBMIT_SNAPSHOT_API void SkipFrame(uint32_t frame);
   REX_GPU_SUBMIT_SNAPSHOT_API void NoteRequest(uint32_t address, uint32_t size, uint64_t bin_select,
                                                uint32_t uploaded_pages);
   REX_GPU_SUBMIT_SNAPSHOT_API void NoteChanged(const Range& r);  // a splice saw copy != live inside r: last_active = frame
@@ -182,6 +185,10 @@ class State {
   REX_GPU_SUBMIT_SNAPSHOT_API void GpuFrameBoundary(uint32_t swap_ordinal, bool on, InvalidateFn inv, void* inv_ctx,
                                                     GpuWrittenFn written, void* written_ctx,
                                                     uint32_t page_size_log2);  // kept spans invalidated FIRST, whatever `on`
+  // Discarded swap boundary (rollback re-simulation): invalidates kept spans and keeps frame_ aligned with
+  // swap_ordinal + 1 without counting a rendered frame or aging/evicting learned ranges.
+  REX_GPU_SUBMIT_SNAPSHOT_API void GpuDiscardedFrameBoundary(uint32_t swap_ordinal, bool on, InvalidateFn inv,
+                                                             void* inv_ctx);
   REX_GPU_SUBMIT_SNAPSHOT_API bool gpu_on() const;                       // the latch (D6)
   REX_GPU_SUBMIT_SNAPSHOT_API void GpuNoteRequest(uint32_t address, uint32_t size, uint64_t bin_select,
                                                   uint32_t uploaded_pages);

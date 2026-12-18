@@ -378,7 +378,8 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    * executed swap packet, after its IssueSwap block and before PrefetchFrameUploads (never at
    * PresentBeforeVblankWait's peek). swap_ordinal is the packet's VdSwap ordinal (0 if none).
    */
-  virtual void OnSubmitSnapshotFrameBoundary([[maybe_unused]] u32 swap_ordinal) {}
+  virtual void OnSubmitSnapshotFrameBoundary([[maybe_unused]] u32 swap_ordinal,
+                                             [[maybe_unused]] bool discarded = false) {}
   void ExecuteIndirectBuffer(u32 ptr, u32 length);
   bool ExecutePacket(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, u32 packet);

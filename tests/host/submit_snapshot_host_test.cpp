@@ -1772,6 +1772,79 @@ static void TestPublishUnderConcurrency() {
   CHECK(size_changes > 2);
 }
 
+// 42. Discarded rollback frames (GpuDiscardedFrameBoundary): keep kept-span invalidation and swap-ordinal alignment
+// without counting rendered frames or aging out learned ranges / bans.
+static void TestDiscardedFramesDoNotAgeOrEvict() {
+  Case("discarded_frames_do_not_age_or_evict");
+  auto s = std::make_unique<ss::State>();
+  FakeMem mem(0x10000);
+  InvLog inv;
+  Boundary(*s, 9, true, &inv);  // rendered frame 10
+  LearnS(*s, 0x1100, 64);
+  s->GuestSwap(10, MemRead, &mem, false);
+  Window w10(0x1000, 4096);
+  s->GpuSplice(0x1000, 4096, w10.dest(), w10.Live(), 12);  // differs -> kept span on page 1
+  CHECK(AllPat(w10, 0x1100, 64, true));
+  const uint64_t frames_before = StatField(*s, "frames");
+  CHECK(frames_before == 1);
+
+  // 150 discarded rollback swaps (> kAgeFrames = 120): first invalidates kept_, none count as rendered frames or age.
+  for (uint32_t ord = 10; ord < 160; ++ord) {
+    inv = InvLog{};
+    s->GpuDiscardedFrameBoundary(ord, true, InvFn, &inv);
+    if (ord == 10) {
+      CHECK(inv.n == 1 && inv.start[0] == 0x1000 && inv.length[0] == 0x1000);
+    } else {
+      CHECK(inv.n == 0);
+    }
+  }
+  CHECK(StatField(*s, "frames") == frames_before);
+  CHECK(StatField(*s, "ranges_now") == 1);
+
+  // Next rendered frame (swap_ordinal 160 -> frame 161): range survives and splices from copy 161.
+  s->GuestSwap(161, MemRead, &mem, false);
+  Boundary(*s, 160, true, &inv);  // rendered frame 161 (only 1 rendered frame elapsed since active!)
+  CHECK(StatField(*s, "frames") == frames_before + 1);
+  CHECK(StatField(*s, "ranges_now") == 1);
+  Window w161(0x1000, 4096);
+  s->GpuSplice(0x1000, 4096, w161.dest(), w161.Live(), 12);
+  CHECK(AllPat(w161, 0x1100, 64, true));
+  CHECK(StatField(*s, "missing_not_yet") == 0);
+
+  // Control: 121 rendered idle frames still age the range out on the exact edge (frame 161 + 121 = 282).
+  Boundary(*s, 161 + ss::kAgeFrames - 1, true, &inv);  // frame 281: idle 120 -> kept
+  CHECK(StatField(*s, "ranges_now") == 1);
+  Boundary(*s, 161 + ss::kAgeFrames, true, &inv);      // frame 282: idle 121 -> aged out
+  CHECK(StatField(*s, "ranges_now") == 0);
+}
+
+// 43. An already-learned range re-uploaded on a draw (uploaded_pages != 0) stays active even when guest/GPU lockstep
+// produces Missing::kNotYet or copy == live (differing == 0); once writes stop (uploaded_pages == 0), it ages out.
+static void TestActiveUploadRefreshesLearnedRange() {
+  Case("active_upload_refreshes_learned_range");
+  auto s = std::make_unique<ss::State>();
+  InvLog inv;
+  Boundary(*s, 9, true, &inv);  // frame 10
+  LearnS(*s, 0x1100, 64);
+  CHECK(StatField(*s, "ranges_now") == 1);
+
+  // 150 rendered frames with no differing splice (simulating Missing::kNotYet / copy==live), but CPU keeps writing.
+  for (uint32_t ord = 10; ord < 160; ++ord) {
+    Boundary(*s, ord, true, &inv);  // frames 11..160
+    s->GpuNoteRequest(0x1100, 64, 1, /*uploaded_pages=*/1);
+  }
+  CHECK(StatField(*s, "ranges_now") == 1);
+
+  // Once CPU writes stop (uploaded_pages == 0), even if drawn every frame, it ages out after kAgeFrames.
+  for (uint32_t ord = 160; ord < 160 + ss::kAgeFrames; ++ord) {
+    Boundary(*s, ord, true, &inv);  // frames 161..280 (idle 1..120)
+    s->GpuNoteRequest(0x1100, 64, 1, /*uploaded_pages=*/0);
+  }
+  CHECK(StatField(*s, "ranges_now") == 1);
+  Boundary(*s, 160 + ss::kAgeFrames, true, &inv);  // frame 281 (idle 121)
+  CHECK(StatField(*s, "ranges_now") == 0);
+}
+
 int main() {
   TestSpliceTwoRanges();
   TestRangeAcrossPageEdge();
@@ -1816,6 +1889,8 @@ int main() {
   TestSpliceOnlyLearnedNow();
   TestDifferingAgainstLive();
   TestClearPageRuns();
+  TestDiscardedFramesDoNotAgeOrEvict();
+  TestActiveUploadRefreshesLearnedRange();
   // The threaded groups last, so a stuck thread's early exit leaves every other group's result printed.
   TestSlotLockedWhileCopying();
   TestPublishUnderConcurrency();

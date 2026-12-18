@@ -1216,7 +1216,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
     const bool already_counted = early_swap_.valid;
     early_swap_.valid = false;
     if (unlocked::Instrumented()) unlocked::ClaimWait(already_counted);
-    OnSubmitSnapshotFrameBoundary(submit_snapshot_swap_ordinal_);
+    OnSubmitSnapshotFrameBoundary(submit_snapshot_swap_ordinal_, true);
     ++counter_;
     if (!already_counted) {
       swap_count_.fetch_add(1, std::memory_order_release);
@@ -1248,7 +1248,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   }
   // Submit snapshot (D2): the frame boundary, at the packet's real execution (never at early
   // peek), before the next frame's first draw and the prefetch.
-  OnSubmitSnapshotFrameBoundary(submit_snapshot_swap_ordinal_);
+  OnSubmitSnapshotFrameBoundary(submit_snapshot_swap_ordinal_, false);
   PrefetchFrameUploads();
 
   ++counter_;

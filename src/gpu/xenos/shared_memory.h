@@ -113,7 +113,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    * whole call; returns before the lock when `on` is off and the latch is off already. GPU thread
    * only.
    */
-  void SubmitSnapshotFrameBoundary(u32 swap_ordinal, bool on);
+  void SubmitSnapshotFrameBoundary(u32 swap_ordinal, bool on, bool discarded = false);
 
   /**
    * Submit snapshot at a cache clear (after ClearCache, GPU thread): invalidates every page of a

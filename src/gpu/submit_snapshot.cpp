@@ -214,6 +214,23 @@ void Learner::BeginFrame(uint32_t frame) {
   pass_count_ = 0;
 }
 
+void Learner::SkipFrame(uint32_t frame) {
+  if (frame_ != 0) {
+    const uint32_t delta = frame - frame_;
+    if (int32_t(delta) > 0) {
+      for (uint32_t& la : last_active_) la += delta;
+      for (Ban& b : bans_) b.last_written += delta;
+    }
+  }
+  frame_ = frame;
+  if (++epoch_ == 0) {
+    for (Note& n : notes_) n.epoch = 0;
+    epoch_ = 1;
+  }
+  note_count_ = 0;
+  pass_count_ = 0;
+}
+
 uint32_t Learner::PassIndex(uint64_t bin_select) {
   for (uint32_t i = 0; i < pass_count_; ++i) {
     if (passes_[i] == bin_select) return i;
@@ -227,6 +244,15 @@ uint32_t Learner::PassIndex(uint64_t bin_select) {
 
 void Learner::NoteRequest(uint32_t address, uint32_t size, uint64_t bin_select, uint32_t uploaded_pages) {
   if (size == 0) return;
+  if (uploaded_pages != 0) {
+    // An already-learned range re-uploaded on a draw is still actively written by the guest CPU, even when
+    // guest/GPU lockstep (e.g. after rollback DrainGpu) produces copy == live or Missing::kNotYet on splice.
+    const uint64_t end = uint64_t(address) + size;
+    const size_t i = FirstEndingAfter(list_, address);
+    if (i < list_.size() && list_[i].address <= address && End(list_[i]) >= end) {
+      last_active_[i] = frame_;
+    }
+  }
   uint32_t pass = PassIndex(bin_select);
   const uint32_t mask = (1u << kNoteTableLog2) - 1;
   uint32_t idx = (address * 2654435761u) >> (32 - kNoteTableLog2);
@@ -489,6 +515,17 @@ void State::GpuFrameBoundary(uint32_t swap_ordinal, bool on, InvalidateFn inv, v
   learner_.BeginFrame(frame_);
   learner_.BanOverlapping(written, written_ctx, page_size_log2);
   PublishIfChanged();
+}
+
+void State::GpuDiscardedFrameBoundary(uint32_t swap_ordinal, bool on, InvalidateFn inv, void* inv_ctx) {
+  if (inv) {
+    for (const auto& k : kept_) inv(inv_ctx, uint32_t(k.first), uint32_t(k.second - k.first));
+  }
+  kept_.clear();
+  on_ = on;
+  frame_ = (on && swap_ordinal != 0) ? swap_ordinal + 1 : 0;
+  if (frame_ == 0) return;
+  learner_.SkipFrame(frame_);
 }
 
 bool State::gpu_on() const { return on_; }

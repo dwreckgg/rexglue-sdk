@@ -2189,14 +2189,15 @@ void D3D12CommandProcessor::PrefetchFrameUploads() {
   }
 }
 
-void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal) {
+void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool discarded) {
   if (!shared_memory_) {
     return;
   }
   submit_snapshot::State& snapshot = submit_snapshot::Global();
   const bool was_on = snapshot.gpu_on();
   shared_memory_->SubmitSnapshotFrameBoundary(swap_ordinal,
-                                              GetXenosSettings().gpu_submit_snapshot.Get());
+                                              GetXenosSettings().gpu_submit_snapshot.Get(),
+                                              discarded);
   if (snapshot.gpu_on() || was_on) {
     // Spec section 3 (vertex-slot cache) & review M3: force each slot's first draw of the frame
     // through RequestRange, including on the boundary that latches off.

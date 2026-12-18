@@ -949,7 +949,7 @@ bool SharedMemory::SubmitSnapshotGpuWrittenThunk(void* context, u32 address, u32
   return static_cast<const SharedMemory*>(context)->AnyPageGpuWrittenLocked(address, size);
 }
 
-void SharedMemory::SubmitSnapshotFrameBoundary(u32 swap_ordinal, bool on) {
+void SharedMemory::SubmitSnapshotFrameBoundary(u32 swap_ordinal, bool on, bool discarded) {
   submit_snapshot::State& snapshot = submit_snapshot::Global();
   // Review M1 ("Off: ... no new lock"): off now and latched off already, the boundary changes
   // nothing, so return before acquiring the write-watch lock. The boundary that turns the latch
@@ -961,10 +961,14 @@ void SharedMemory::SubmitSnapshotFrameBoundary(u32 swap_ordinal, bool on) {
     // B2: one hold of the write-watch lock for the whole boundary. Lock order: write-watch lock,
     // then the helper's publish mutex (inside). The GPU thread never takes swap_mutex().
     auto lock = AcquireLock();
-    snapshot.GpuFrameBoundary(swap_ordinal, on, SubmitSnapshotInvalidateThunk, this,
-                              SubmitSnapshotGpuWrittenThunk, this, page_size_log2_);
+    if (discarded) {
+      snapshot.GpuDiscardedFrameBoundary(swap_ordinal, on, SubmitSnapshotInvalidateThunk, this);
+    } else {
+      snapshot.GpuFrameBoundary(swap_ordinal, on, SubmitSnapshotInvalidateThunk, this,
+                                SubmitSnapshotGpuWrittenThunk, this, page_size_log2_);
+    }
   }
-  if (snapshot.gpu_on() && ++submit_snapshot_frames_on_ % 3600 == 0) {
+  if (!discarded && snapshot.gpu_on() && ++submit_snapshot_frames_on_ % 3600 == 0) {
     REXGPU_INFO("{}", snapshot.StatsLine());
     snapshot.ClearWindowRefusal();
   }
