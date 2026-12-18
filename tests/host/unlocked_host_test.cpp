@@ -644,21 +644,76 @@ void TestPairing() {
     prev.Add(At(C57, 0.5f), used);
     CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1}));
   }
-  CASE("pair.7_unequal_counts");  // (7) 3 against 2 -> every record kNoPartner, NOT {0, 1, kNoPartner}
+  CASE("pair.7_unequal_counts");  // 3 against 2: surviving 2 match by nearest constants, new 3rd stays kNoPartner
   {
     Tick cur, prev;
     for (float x : {1.5f, 2.5f, 3.5f}) cur.Add(At(C50, x));
     for (float x : {1.5f, 2.5f}) prev.Add(At(C50, x));
-    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{N, N, N}));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, 1, N}));
   }
-  CASE("pair.7b_other_key_kept");  // another key in the same ticks keeps its partner
+  CASE("pair.7b_other_key_kept");  // unequal group pairs surviving items while another key keeps its partner
   {
     Tick cur, prev;
     for (float x : {1.5f, 2.5f, 3.5f}) cur.Add(At(C50, x));
     cur.Add(At(C50, 4.5f), kAll, kKeyB);
     prev.Add(At(C50, 4.5f), kAll, kKeyB);
     for (float x : {1.5f, 2.5f}) prev.Add(At(C50, x));
-    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{N, N, N, 0}));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{1, 2, N, 0}));
+  }
+  CASE("pair.7c_unequal_frustum_drop");  // item 0 left frustum: cur {2.5, 3.5} vs prev {1.5, 2.5, 3.5} -> {1, 2}
+  {
+    Tick cur, prev;
+    for (float x : {2.5f, 3.5f}) cur.Add(At(C50, x));
+    for (float x : {1.5f, 2.5f, 3.5f}) prev.Add(At(C50, x));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{1, 2}));
+  }
+  CASE("pair.7d_unequal_step_reject");  // unequal group rejects unrelated opposite-edge draws (step > kUnequalPairMaxStep)
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f));
+    cur.Add(At(C50, 10.0f));
+    cur.Add(At(C50, 100.0f));
+    prev.Add(At(C50, 1.5f));
+    prev.Add(At(C50, 500.0f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, N, N}));
+  }
+  CASE("pair.7e_unequal_nonfinite");  // non-finite component in unequal candidate is rejected
+  {
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f));
+    cur.Add(At(C50, kNaN));
+    cur.Add(At(C50, 2.5f));
+    prev.Add(At(C50, 1.5f));
+    prev.Add(At(C50, 2.5f));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{0, N, 1}));
+  }
+  CASE("pair.7f_unequal_cap");  // unequal group exceeding kPairGroupCap stays all kNoPartner
+  {
+    Tick cur, prev;
+    for (uint32_t i = 0; i < kPairGroupCap + 1; ++i) cur.Add(At(C50, 1.5f + float(i)));
+    for (uint32_t i = 0; i < kPairGroupCap; ++i) prev.Add(At(C50, 1.5f + float(i)));
+    const std::vector<uint32_t> want(kPairGroupCap + 1, N);
+    CHECK(Pair(cur, prev) == want);
+  }
+  CASE("pair.7g_unequal_used_mismatch");  // used == 0 or mismatched used mask is not paired in unequal group
+  {
+    const uint16_t other = uint16_t(kAll & ~(1u << 11));
+    Tick cur, prev;
+    cur.Add(At(C50, 1.5f), 0);
+    cur.Add(At(C50, 2.5f), kAll);
+    cur.Add(At(C50, 3.5f), other);
+    prev.Add(At(C50, 1.5f), 0);
+    prev.Add(At(C50, 2.5f), kAll);
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{N, 1, N}));
+  }
+  CASE("pair.7h_unequal_biolab_pan");  // 5 panning tubes + 1 newly entered tube + order swap -> surviving 5 pair cleanly
+  {
+    Tick cur, prev;
+    // prev: 5 tubes at c21.x = 10, 20, 30, 40, 50
+    for (float x : {10.0f, 20.0f, 30.0f, 40.0f, 50.0f}) prev.Add(At(C21, x));
+    // cur: new tube at 0.0 enters, tubes pan by +0.25, and tubes 20 & 30 swap translucent sort order
+    for (float x : {0.0f, 10.25f, 30.25f, 20.25f, 40.25f, 50.25f}) cur.Add(At(C21, x));
+    CHECK(Pair(cur, prev) == (std::vector<uint32_t>{N, 0, 2, 1, 3, 4}));
   }
   auto cap_case = [](uint32_t n, Tick& cur, Tick& prev) {
     // records 0 and 1 cross (c50.x 1.5 / 3.5); the other n - 2 hold one equal value in both ticks
@@ -2691,6 +2746,45 @@ void TestVkPassHelpers() {
     CHECK(!w.Allowed());
     w.Reset();
     CHECK(w.Allowed());
+  }
+  {
+    CASE("cam_fallback.rows_and_predict");
+    const Regs cam_n = Cam(2.0f);
+    const Regs cam_p = Cam(1.0f);
+    uint32_t packed[kPredRegCount];
+    for (uint32_t r = 0; r < kPredRegCount; ++r) packed[r] = r;
+
+    // Group 0 (c21-c24) matches cam_n -> rows 0..3 selected and predicted at t=0.5.
+    const uint32_t rows0 = CameraFallbackRows(cam_n.v.data(), kCamBits, packed, cam_n.v.data());
+    CHECK(rows0 == 0xFu);
+    std::array<uint32_t, kPredFloatCount> out{};
+    PredictCameraFallbackRows(cam_n.v.data(), cam_p.v.data(), rows0, 0.5f, out.data());
+    for (uint32_t i = 0; i < 16; ++i) {
+      CHECK(out[i] == PredictBits(Bits(cam_n.v[i]), Bits(cam_p.v[i]), 0.5f));
+    }
+
+    // Group 5 (c29-c32, bits 20..23, floats 80..95) matches cam_n -> rows 20..23 selected and predicted.
+    Regs r5 = Base();
+    std::memcpy(&r5.v[80], cam_n.v.data(), 16 * sizeof(float));
+    const uint32_t rows5 = CameraFallbackRows(r5.v.data(), 0xFu << 20, packed, cam_n.v.data());
+    CHECK(rows5 == (0xFu << 20));
+    out.fill(0);
+    PredictCameraFallbackRows(cam_n.v.data(), cam_p.v.data(), rows5, 0.5f, out.data());
+    for (uint32_t i = 0; i < 16; ++i) {
+      CHECK(out[80 + i] == PredictBits(Bits(cam_n.v[i]), Bits(cam_p.v[i]), 0.5f));
+    }
+
+    // Non-matching matrix (e.g. 2D HUD / shadow MVP / per-object MVP) -> 0.
+    Regs other = cam_n;
+    other.v[3] += 0.25f;
+    CHECK(CameraFallbackRows(other.v.data(), kCamBits, packed, cam_n.v.data()) == 0u);
+
+    // Partial used mask (only 3 of 4 camera rows) -> 0.
+    CHECK(CameraFallbackRows(cam_n.v.data(), 0x7u, packed, cam_n.v.data()) == 0u);
+
+    // Unpacked row (packed[2] == UINT32_MAX) is omitted from returned bitmask.
+    packed[2] = UINT32_MAX;
+    CHECK(CameraFallbackRows(cam_n.v.data(), kCamBits, packed, cam_n.v.data()) == 0xBu);
   }
 }
 

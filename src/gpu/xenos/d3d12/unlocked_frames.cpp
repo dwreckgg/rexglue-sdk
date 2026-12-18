@@ -3962,6 +3962,8 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
       }
     }
   };
+  const double cam_damp =
+      (use_damp && cp2.cam_computed && cp2.have_cam) ? neutral::DampFor(cn.cam, cp1.cam, cp2.cam, 16, damp) : 1.0;
   const size_t n = vn.size();
   const size_t bits_cap = s.pred_bits.capacity(), steps_cap = s.draw_steps.capacity(), cd_cap = s.copy_draws.capacity();
   s.pred_bits.resize(n * neutral::kPredFloatCount);
@@ -4000,6 +4002,17 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
           }
         }
         cd.rows = rows;
+        cd.pred = out;
+      }
+    } else {
+      // Unpaired draw carrying the global 3D camera VP (e.g. a newly-entered frustum-culled prop): extrapolate only
+      // its matching camera VP group(s) from (cn.cam, cp1.cam) so it stays locked to the scene.
+      const uint32_t fb_rows = neutral::CameraFallbackRows(c.regs, c.used, c.packed, cn.cam);
+      if (fb_rows) {
+        uint32_t* out = &s.pred_bits[i * neutral::kPredFloatCount];
+        neutral::PredictCameraFallbackRows(cn.cam, cp1.cam, fb_rows, t0 * float(cam_damp), out);
+        cd.paired = true;
+        cd.rows = fb_rows;
         cd.pred = out;
       }
     }
@@ -4060,17 +4073,26 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
           }
         } else {
           const uint32_t j = partner[def.draw];
-          const DrawCap& pc = cp1.draws[j];
-          double gd[neutral::kPredGroupCount];
-          group_damp_for(def.draw, j, gd);
-          for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
-            if (!(cd.rows & (1u << r))) continue;
-            const float tr = t_p * float(gd[r >> 2]);
-            uint32_t row_bits[4];
-            for (uint32_t k = 0; k < 4; ++k) {
-              row_bits[k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), tr);
+          if (j != neutral::kNoPartner) {
+            const DrawCap& pc = cp1.draws[j];
+            double gd[neutral::kPredGroupCount];
+            group_damp_for(def.draw, j, gd);
+            for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
+              if (!(cd.rows & (1u << r))) continue;
+              const float tr = t_p * float(gd[r >> 2]);
+              uint32_t row_bits[4];
+              for (uint32_t k = 0; k < 4; ++k) {
+                row_bits[k] = neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), tr);
+              }
+              std::memcpy(block_out + size_t(c.packed[r]) * 16, row_bits, 16);
             }
-            std::memcpy(block_out + size_t(c.packed[r]) * 16, row_bits, 16);
+          } else {
+            uint32_t pass_pred[neutral::kPredFloatCount];
+            neutral::PredictCameraFallbackRows(cn.cam, cp1.cam, cd.rows, t_p * float(cam_damp), pass_pred);
+            for (uint32_t r = 0; r < neutral::kPredRegCount; ++r) {
+              if (!(cd.rows & (1u << r))) continue;
+              std::memcpy(block_out + size_t(c.packed[r]) * 16, pass_pred + r * 4, 16);
+            }
           }
         }
       }

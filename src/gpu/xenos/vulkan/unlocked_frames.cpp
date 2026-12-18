@@ -2652,6 +2652,10 @@ StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swa
     }
   };
 
+  const f64 cam_damp = (use_damp && cp2.cam_computed && cp2.have_cam)
+                           ? neutral::DampFor(cn.cam, cp1.cam, cp2.cam, 16, damp)
+                           : 1.0;
+
   const size_t n = vn.size();
   const size_t bits_cap = s.pred_bits.capacity();
   const size_t cd_cap = s.copy_draws.capacity();
@@ -2688,6 +2692,16 @@ StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swa
           }
         }
         cd.rows = rows;
+        cd.pred = out;
+      }
+    } else {
+      const u32 fb_rows = neutral::CameraFallbackRows(c.regs, c.used, c.packed, cn.cam);
+      if (fb_rows) {
+        u32* out = &s.pred_bits[i * neutral::kPredFloatCount];
+        neutral::PredictCameraFallbackRows(cn.cam, cp1.cam, fb_rows,
+                                           t0 * static_cast<f32>(cam_damp), out);
+        cd.paired = true;
+        cd.rows = fb_rows;
         cd.pred = out;
       }
     }
@@ -2785,17 +2799,22 @@ StandDown PreparePredictedConstantsMultiPass(VulkanCommandProcessor& cp, u32 swa
         detail::ApplyPredRowsToPackedBlock(block_out, dn.vc_size, cd.rows, c.packed, cd.pred);
       } else {
         const u32 j = partner[entry.def_draw];
-        const DrawCap& pc = cp1.draws[j];
-        f64 gd[neutral::kPredGroupCount];
-        group_damp_for(entry.def_draw, j, gd);
         u32 pass_pred[neutral::kPredFloatCount];
-        for (u32 r = 0; r < neutral::kPredRegCount; ++r) {
-          if (!(cd.rows & (u32{1} << r))) continue;
-          const f32 tr = t_p * static_cast<f32>(gd[r >> 2]);
-          for (u32 k = 0; k < 4; ++k) {
-            pass_pred[r * 4 + k] =
-                neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), tr);
+        if (j != neutral::kNoPartner) {
+          const DrawCap& pc = cp1.draws[j];
+          f64 gd[neutral::kPredGroupCount];
+          group_damp_for(entry.def_draw, j, gd);
+          for (u32 r = 0; r < neutral::kPredRegCount; ++r) {
+            if (!(cd.rows & (u32{1} << r))) continue;
+            const f32 tr = t_p * static_cast<f32>(gd[r >> 2]);
+            for (u32 k = 0; k < 4; ++k) {
+              pass_pred[r * 4 + k] =
+                  neutral::PredictBits(RegBits(c.regs, r * 4 + k), RegBits(pc.regs, r * 4 + k), tr);
+            }
           }
+        } else {
+          neutral::PredictCameraFallbackRows(cn.cam, cp1.cam, cd.rows,
+                                             t_p * static_cast<f32>(cam_damp), pass_pred);
         }
         detail::ApplyPredRowsToPackedBlock(block_out, dn.vc_size, cd.rows, c.packed, pass_pred);
       }

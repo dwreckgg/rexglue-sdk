@@ -148,4 +148,37 @@ inline double DampFor(const float* n, const float* p, const float* pp, size_t co
   return dot < 0.0 ? damp : 1.0;
 }
 
+// For an unpaired draw whose c21-c24 (group 0) and/or c29-c32 (group 5) carries the tick's global camera VP
+// (bit-exact match with cam_n), returns the bitmask of those matching packed registers so the draw stays locked
+// to the extrapolated 3D camera instead of lagging half a tick behind on frustum-entry/exit frames.
+inline uint32_t CameraFallbackRows(const float* regs, uint32_t used, const uint32_t packed[kPredRegCount],
+                                   const float cam_n[16]) {
+  uint32_t rows = 0;
+  for (uint32_t g : {0u, 5u}) {
+    const uint32_t base = g * 4u;
+    const uint32_t gmask = 0xFu << base;
+    if ((used & gmask) != gmask) continue;
+    if (std::memcmp(regs + g * 16u, cam_n, 16u * sizeof(float)) != 0) continue;
+    for (uint32_t r = base; r < base + 4u; ++r) {
+      if (packed[r] != UINT32_MAX) rows |= (1u << r);
+    }
+  }
+  return rows;
+}
+
+// Writes predicted bits for the camera-VP row mask returned by CameraFallbackRows into `out` (kPredFloatCount words).
+inline void PredictCameraFallbackRows(const float cam_n[16], const float cam_p[16], uint32_t rows, float tr,
+                                      uint32_t* out) {
+  for (uint32_t r = 0; r < kPredRegCount; ++r) {
+    if (!(rows & (1u << r))) continue;
+    const uint32_t cam_row = r & 3u;
+    for (uint32_t k = 0; k < 4u; ++k) {
+      uint32_t n_bits = 0, p_bits = 0;
+      std::memcpy(&n_bits, &cam_n[cam_row * 4u + k], sizeof(uint32_t));
+      std::memcpy(&p_bits, &cam_p[cam_row * 4u + k], sizeof(uint32_t));
+      out[r * 4u + k] = PredictBits(n_bits, p_bits, tr);
+    }
+  }
+}
+
 }  // namespace rex::gpu::unlocked

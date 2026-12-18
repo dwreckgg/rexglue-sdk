@@ -3,8 +3,10 @@
 // tests/host/unlocked_host_test.cpp.
 //
 // The rule is the Stage 0 spike's b11 register pairing (sdk-mx mx_spike.h, ledger U69), with the plan's
-// deviations: the start is the n-th occurrence inside the key group (no stage-1 vertex fit before it); a key whose
-// record counts differ between the ticks gets kNoPartner for every record of that key (the spike's PairDraws).
+// deviations: the start is the n-th occurrence inside the key group (no stage-1 vertex fit before it). When a key's
+// record counts differ between ticks (e.g. a repeated stage prop entering or leaving the frustum) and both sides are
+// within kPairGroupCap, surviving records are greedily matched by smallest RegsDistance within kUnequalPairMaxStep;
+// unmatched records get kNoPartner.
 // In words: group = records with an equal DrawKey (all four fields), in draw order per tick; occurrence x of cur
 // starts paired with occurrence x of prev. Inside a group of 2 to kPairGroupCap records, a record is eligible when
 // it uses at least one predicted register (used != 0); a record with used == 0 keeps its occurrence partner and
@@ -20,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -58,6 +61,11 @@ inline constexpr double kPairMargin = 0.5;
 
 // Key groups of more records than this keep the occurrence mapping (the greedy pass is n^2 in the group).
 inline constexpr uint32_t kPairGroupCap = 64;
+
+// Max per-component relative step (|a - b| / max(1, |a|)) allowed when pairing a key group whose record count
+// changed between ticks (e.g. frustum-culled repeated stage props). Keeps surviving props paired while refusing
+// false cross-pairs between unrelated props on opposite edges of the viewport.
+inline constexpr float kUnequalPairMaxStep = 0.5f;
 
 // Sum of |a - b| over the 4 components of every register both use, counting a component only when it is finite
 // on both sides.
@@ -190,6 +198,56 @@ inline void RepairGroup(std::span<const DrawConsts> cur, std::span<const DrawCon
   for (uint32_t x = 0; x < n; ++x) partner_out[ia[x].index] = ib[fin[x]].index;
 }
 
+// Max |a - b| / max(1, |a|) over shared used registers; +inf on any non-finite shared component.
+inline float RelativeStep(const DrawConsts& a, const DrawConsts& b) {
+  const uint32_t both = uint32_t(a.used) & uint32_t(b.used);
+  float step = 0.0f;
+  for (uint32_t i = 0; i < kPredRegCount; ++i) {
+    if (!(both & (1u << i))) continue;
+    for (uint32_t k = 0; k < 4; ++k) {
+      const float x = a.regs[i * 4 + k];
+      const float y = b.regs[i * 4 + k];
+      if (!std::isfinite(x) || !std::isfinite(y)) return std::numeric_limits<float>::infinity();
+      const float s = std::fabs(x - y) / std::max(1.0f, std::fabs(x));
+      if (s > step) step = s;
+    }
+  }
+  return step;
+}
+
+// Greedily pairs surviving draws in a key group whose record count changed between ticks (cn != pn, both <= cap),
+// e.g. when a repeated stage prop enters or leaves the camera frustum. Candidates require equal non-zero `used`
+// masks and RelativeStep <= kUnequalPairMaxStep; unmatched draws stay kNoPartner.
+inline void PairUnequalGroup(std::span<const DrawConsts> cur, std::span<const DrawConsts> prev,
+                             const PairScratch::Entry* ia, uint32_t cn, const PairScratch::Entry* ib, uint32_t pn,
+                             std::vector<PairScratch::Candidate>& cands, std::vector<uint32_t>& partner_out) {
+  cands.clear();
+  for (uint32_t x = 0; x < cn; ++x) {
+    const DrawConsts& d = cur[ia[x].index];
+    if (d.used == 0) continue;
+    for (uint32_t y = 0; y < pn; ++y) {
+      const DrawConsts& q = prev[ib[y].index];
+      if (q.used != d.used) continue;
+      if (RelativeStep(d, q) > kUnequalPairMaxStep) continue;
+      const double dist = RegsDistance(d, q);
+      cands.push_back(PairScratch::Candidate{dist, y == x ? 0u : 1u, x, y});
+    }
+  }
+  std::sort(cands.begin(), cands.end(), [](const PairScratch::Candidate& l, const PairScratch::Candidate& r) {
+    if (l.dist != r.dist) return l.dist < r.dist;
+    if (l.own != r.own) return l.own < r.own;
+    return l.x != r.x ? l.x < r.x : l.y < r.y;
+  });
+  std::array<uint8_t, kPairGroupCap> cur_taken{};
+  std::array<uint8_t, kPairGroupCap> prev_taken{};
+  for (const PairScratch::Candidate& c : cands) {
+    if (cur_taken[c.x] || prev_taken[c.y]) continue;
+    cur_taken[c.x] = 1;
+    prev_taken[c.y] = 1;
+    partner_out[ia[c.x].index] = ib[c.y].index;
+  }
+}
+
 }  // namespace pairing_detail
 
 // partner_out is resized to cur.size(); partner_out[i] is an index into prev, or kNoPartner.
@@ -222,6 +280,8 @@ inline void PairByConstants(std::span<const DrawConsts> cur, std::span<const Dra
       if (cn >= 2 && cn <= kPairGroupCap) {
         pairing_detail::RepairGroup(cur, prev, &cs[ci], &ps[pi], cn, scratch.cands, partner_out);
       }
+    } else if (cn <= kPairGroupCap && pn <= kPairGroupCap) {
+      pairing_detail::PairUnequalGroup(cur, prev, &cs[ci], cn, &ps[pi], pn, scratch.cands, partner_out);
     }
     ci = ce;
     pi = pe;
