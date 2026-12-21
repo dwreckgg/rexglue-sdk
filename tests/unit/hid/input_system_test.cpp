@@ -20,7 +20,9 @@
 
 #include <rex/input_keys.h>
 #include <rex/hid/binding.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/logging/logger.h>
+#include <rex/netplay/hid_control.h>
 
 using namespace rex::test_input;
 
@@ -640,6 +642,107 @@ REX_TEST_CASE("standalone left and right modifier keys bind independently and wo
   app.Pump();
   CHECK(input.GetState(0)->state.buttons == rex::hid::kPadBack);
   rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kRShift);
+  app.Pump();
+  app.Shutdown();
+}
+
+REX_TEST_CASE("per-slot pad calibration runs before remap while GetRawPadState stays raw",
+              "[hid][calibration]") {
+  Run("fake_a", [](rex::hid::IInputSystem& input) {
+    auto* hid_ctl = REX_INTERFACE(rex::netplay::IHidTitleControl);
+    REQUIRE(hid_ctl != nullptr);
+    g_fake[0].devices = {MakePad(1, 0)};
+
+    // Remap A=LT and set a hair-trigger threshold lt=10 plus stick center offset.
+    REQUIRE(hid_ctl->SetPadRemapText(0, "A=LT"));
+    REQUIRE(hid_ctl->SetPadCalibrationText(0, "ldz=10,lt=10,lc=2000:-1000"));
+    CHECK(hid_ctl->GetPadCalibration(0).left.deadzone_pct == 10);
+    CHECK(hid_ctl->GetPadCalibration(0).left_trigger_threshold == 10);
+
+    rex::hid::PadState raw{};
+    raw.thumb_lx = 2000;
+    raw.thumb_ly = -1000;
+    raw.left_trigger = 12;  // below default 31, above custom 10
+    g_fake[0].states[1] = raw;
+
+    // Guest state sees calibrated center (0,0) and hair-trigger A press.
+    auto reading = input.GetState(0);
+    REQUIRE(reading.has_value());
+    CHECK(reading->state.thumb_lx == 0);
+    CHECK(reading->state.thumb_ly == 0);
+    CHECK((reading->state.buttons & rex::hid::kPadA) != 0);
+
+    // Raw state remains completely uncalibrated and unremapped.
+    const auto raw_read = hid_ctl->GetRawPadState(0);
+    CHECK(raw_read.status == rex::netplay::RawPadStatus::kOk);
+    CHECK(raw_read.state.thumb_lx == 2000);
+    CHECK(raw_read.state.thumb_ly == -1000);
+    CHECK(raw_read.state.left_trigger == 12);
+    CHECK((raw_read.state.buttons & rex::hid::kPadA) == 0);
+
+    // High trigger threshold suppresses mid-pull even when remapped to A.
+    REQUIRE(hid_ctl->SetPadCalibrationText(0, "lt=180"));
+    g_fake[0].states[1].left_trigger = 100;
+    auto suppressed = input.GetState(0);
+    REQUIRE(suppressed.has_value());
+    CHECK((suppressed->state.buttons & rex::hid::kPadA) == 0);
+  });
+}
+
+REX_TEST_CASE("per-slot deadzone overrides global deadzone and ApplyRadial works in all quadrants",
+              "[hid][calibration]") {
+  Run("fake_a", [](rex::hid::IInputSystem& input) {
+    auto* hid_ctl = REX_INTERFACE(rex::netplay::IHidTitleControl);
+    REQUIRE(hid_ctl != nullptr);
+    g_fake[0].devices = {MakePad(1, 0)};
+
+    // Global 25% deadzone must zero a ~20% deflection in all 4 quadrants (Q2/Q3 sign fix).
+    REQUIRE(input.GetSettings().left_stick_deadzone.Set(0.25));
+    const std::array<std::pair<rex::i16, rex::i16>, 4> q_cases = {{
+        {4500, 4500},
+        {-4500, 4500},
+        {-4500, -4500},
+        {4500, -4500},
+    }};
+    for (const auto& [sx, sy] : q_cases) {
+      rex::hid::PadState s{};
+      s.thumb_lx = sx;
+      s.thumb_ly = sy;
+      g_fake[0].states[1] = s;
+      auto r = input.GetState(0);
+      REQUIRE(r.has_value());
+      CHECK(r->state.thumb_lx == 0);
+      CHECK(r->state.thumb_ly == 0);
+    }
+
+    // Per-slot 10% deadzone overrides the 25% global deadzone on left stick (no double deadzone).
+    REQUIRE(hid_ctl->SetPadCalibrationText(0, "ldz=10"));
+    rex::hid::PadState mid{};
+    mid.thumb_lx = 6554;  // ~20%: above 10% per-slot, below 25% global
+    g_fake[0].states[1] = mid;
+    auto overridden = input.GetState(0);
+    REQUIRE(overridden.has_value());
+    CHECK(overridden->state.thumb_lx > 3000);
+  });
+}
+
+REX_TEST_CASE("pad calibration does not alter keyboard-as-controller sticks",
+              "[hid][calibration]") {
+  rex::test_ui::UIApp app;
+  app.input_drivers = "none";
+  REQUIRE(app.Start());
+  rex::hid::IInputSystem& input = app.GetInput();
+  auto* hid_ctl = REX_INTERFACE(rex::netplay::IHidTitleControl);
+  REQUIRE(hid_ctl != nullptr);
+  REQUIRE(input.GetSettings().mnk_mode.Set(true));
+  REQUIRE(hid_ctl->SetPadCalibrationText(0, "ldz=50,lc=16000:16000"));
+
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyDown, rex::VirtualKey::kW);
+  app.Pump();
+  auto reading = input.GetState(0);
+  REQUIRE(reading.has_value());
+  CHECK(reading->state.thumb_ly == 32767);
+  rex::test_ui::DeliverKey(rex::InputEvent::Type::kKeyUp, rex::VirtualKey::kW);
   app.Pump();
   app.Shutdown();
 }

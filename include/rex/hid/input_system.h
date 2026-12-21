@@ -52,6 +52,14 @@ class REX_HID_API InputSettings final : public SettingOwner {
               "Player 3 controller remap: target=source pairs, e.g. A=B,B=A");
   REX_SETTING(std::string, pad_remap_p4, "",
               "Player 4 controller remap: target=source pairs, e.g. A=B,B=A");
+  REX_SETTING(std::string, pad_calibration_p1, "",
+              "Player 1 controller stick calibration, deadzones, and trigger thresholds");
+  REX_SETTING(std::string, pad_calibration_p2, "",
+              "Player 2 controller stick calibration, deadzones, and trigger thresholds");
+  REX_SETTING(std::string, pad_calibration_p3, "",
+              "Player 3 controller stick calibration, deadzones, and trigger thresholds");
+  REX_SETTING(std::string, pad_calibration_p4, "",
+              "Player 4 controller stick calibration, deadzones, and trigger thresholds");
   REX_SETTING(bool, guide_button, false, "Pass the guide button to the title");
   REX_SETTING(f64, left_stick_deadzone, 0.0, "Left stick deadzone", Range{0.0, 0.99});
   REX_SETTING(f64, right_stick_deadzone, 0.0, "Right stick deadzone", Range{0.0, 0.99});

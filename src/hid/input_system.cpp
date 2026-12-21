@@ -9,6 +9,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/hid/pad_remap.h>
 #include <rex/hid/pad_vibration.h>
 #include <rex/utility.h>
@@ -60,9 +61,14 @@ struct InputSystem::State {
     InputSettings& s = system.GetSettings();
     std::array<Setting<std::string>*, detail::kMaxUsers> remap_settings = {
         &s.pad_remap_p1, &s.pad_remap_p2, &s.pad_remap_p3, &s.pad_remap_p4};
+    std::array<Setting<std::string>*, detail::kMaxUsers> calibration_settings = {
+        &s.pad_calibration_p1, &s.pad_calibration_p2, &s.pad_calibration_p3,
+        &s.pad_calibration_p4};
     for (u32 slot = 0; slot < detail::kMaxUsers; ++slot) {
       remap_watches[slot] = remap_settings[slot]->Bind(
           [this, slot](const std::string& text) { LoadRemap(slot, text); });
+      calibration_watches[slot] = calibration_settings[slot]->Bind(
+          [this, slot](const std::string& text) { LoadCalibration(slot, text); });
     }
   }
 
@@ -99,6 +105,10 @@ struct InputSystem::State {
   std::array<PadRemap, detail::kMaxUsers> remaps{};
   std::array<ScopeGuard, detail::kMaxUsers> remap_watches{};
 
+  mutable std::mutex calibrations_mutex;
+  std::array<PadCalibration, detail::kMaxUsers> calibrations{};
+  std::array<ScopeGuard, detail::kMaxUsers> calibration_watches{};
+
   void LoadRemap(u32 slot, std::string_view text) {
     PadRemap parsed;
     if (!ParsePadRemap(text, &parsed)) {
@@ -117,6 +127,26 @@ struct InputSystem::State {
     }
     std::lock_guard lock(remaps_mutex);
     return remaps[user];
+  }
+
+  void LoadCalibration(u32 slot, std::string_view text) {
+    PadCalibration parsed;
+    if (!ParsePadCalibration(text, &parsed)) {
+      REXHID_WARN("{}: skipped invalid entries in \"{}\"", kPadCalibrationSettings[slot], text);
+    }
+    if (!parsed.IsDefault()) {
+      REXHID_INFO("{} = {}", kPadCalibrationSettings[slot], FormatPadCalibration(parsed));
+    }
+    std::lock_guard lock(calibrations_mutex);
+    calibrations[slot] = parsed;
+  }
+
+  PadCalibration GetCalibration(u32 user) const {
+    if (user >= detail::kMaxUsers) {
+      return PadCalibration{};
+    }
+    std::lock_guard lock(calibrations_mutex);
+    return calibrations[user];
   }
 
   std::array<bool, detail::kMaxUsers> SlotVibrations() const {
@@ -275,6 +305,8 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
   }
   const PadRemap remap = GetRemap(user);
   const bool apply_remap = !remap.IsIdentity();
+  const PadCalibration cal = GetCalibration(user);
+  const bool apply_cal = !cal.IsDefault();
   const bool blocked = ui_blocks.load(std::memory_order_acquire) > 0 ||
                        held_neutral[user].load(std::memory_order_acquire);
   rex::hid::PadState merged;
@@ -288,6 +320,9 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
     const bool is_hardware = !is_keyboard && key.source != idle_source;
     if (is_keyboard && !IsActive()) {
       *state = rex::hid::PadState{};
+    }
+    if (is_hardware && apply_cal) {
+      *state = ApplyPadCalibration(cal, *state);
     }
     if (is_hardware && apply_remap) {
       *state = ApplyPadRemap(remap, *state);
@@ -322,8 +357,11 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
   if (!owner.GetSettings().guide_button.Get()) {
     merged.buttons = static_cast<u16>(merged.buttons & ~rex::hid::kPadGuide);
   }
-  detail::ApplyDeadzones(merged, owner.GetSettings().left_stick_deadzone.Get(),
-                         owner.GetSettings().right_stick_deadzone.Get());
+  const f64 global_left =
+      cal.left.deadzone_pct > 0 ? 0.0 : owner.GetSettings().left_stick_deadzone.Get();
+  const f64 global_right =
+      cal.right.deadzone_pct > 0 ? 0.0 : owner.GetSettings().right_stick_deadzone.Get();
+  detail::ApplyDeadzones(merged, global_left, global_right);
   return merged;
 }
 
@@ -998,6 +1036,42 @@ Result<void> InputSystem::SetPadRemapText(u32 user, std::string_view text) {
       break;
     case 3:
       setting = &settings_.pad_remap_p4;
+      break;
+    default:
+      std::unreachable();
+  }
+  return setting->Set(std::string(text));
+}
+
+rex::hid::PadCalibration InputSystem::GetPadCalibration(u32 user) const {
+  return state_->GetCalibration(user);
+}
+
+Result<void> InputSystem::SetPadCalibration(u32 user, const rex::hid::PadCalibration& cal) {
+  return SetPadCalibrationText(user, FormatPadCalibration(cal));
+}
+
+std::string InputSystem::GetPadCalibrationText(u32 user) const {
+  return FormatPadCalibration(GetPadCalibration(user));
+}
+
+Result<void> InputSystem::SetPadCalibrationText(u32 user, std::string_view text) {
+  if (user >= detail::kMaxUsers) {
+    return Err(ErrorCategory::kValidation, "user index out of range");
+  }
+  Setting<std::string>* setting = nullptr;
+  switch (user) {
+    case 0:
+      setting = &settings_.pad_calibration_p1;
+      break;
+    case 1:
+      setting = &settings_.pad_calibration_p2;
+      break;
+    case 2:
+      setting = &settings_.pad_calibration_p3;
+      break;
+    case 3:
+      setting = &settings_.pad_calibration_p4;
       break;
     default:
       std::unreachable();

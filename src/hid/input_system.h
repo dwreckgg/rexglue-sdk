@@ -15,6 +15,7 @@
 
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/hid/pad_remap.h>
 #include <rex/hid/input_system.h>
 #include <rex/netplay/hid_control.h>
@@ -84,6 +85,11 @@ class InputSystem final : public rex::hid::IInputSystem,
   [[nodiscard]] Result<void> SetPadRemap(u32 user, const rex::hid::PadRemap& remap) override;
   [[nodiscard]] std::string GetPadRemapText(u32 user) const override;
   [[nodiscard]] Result<void> SetPadRemapText(u32 user, std::string_view text) override;
+  [[nodiscard]] rex::hid::PadCalibration GetPadCalibration(u32 user) const override;
+  [[nodiscard]] Result<void> SetPadCalibration(u32 user,
+                                               const rex::hid::PadCalibration& cal) override;
+  [[nodiscard]] std::string GetPadCalibrationText(u32 user) const override;
+  [[nodiscard]] Result<void> SetPadCalibrationText(u32 user, std::string_view text) override;
   [[nodiscard]] bool GetSlotVibration(u32 user) const override;
   [[nodiscard]] Result<void> SetSlotVibration(u32 user, bool enabled) override;
   [[nodiscard]] u32 GetKeyboardUserIndex() const override;

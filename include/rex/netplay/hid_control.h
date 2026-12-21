@@ -17,6 +17,7 @@
 #include <string_view>
 
 #include <rex/hid/pad.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/hid/pad_remap.h>
 #include <rex/module.h>
 #include <rex/result.h>
@@ -43,7 +44,7 @@ struct RawPadReading {
  * capture), per-slot neutral holds, per-slot button remapping, per-slot vibration gating,
  * keyboard player slot selection, keyboard key-release hold, and test button injection.
  */
-REX_DECLARE_INTERFACE(IHidTitleControl, 1)
+REX_DECLARE_INTERFACE(IHidTitleControl, 2)
   /**
    * Non-blocking raw read of the physical hardware pad(s) assigned to a user slot. Does not apply
    * pad_remap, deadzones, guide masking, UI blocks, neutral holds, or test buttons. Synthetic
@@ -91,6 +92,27 @@ REX_DECLARE_INTERFACE(IHidTitleControl, 1)
    * @return Ok, or an error if user >= 4 or the setting refused the write.
    */
   [[nodiscard]] virtual Result<void> SetPadRemapText(u32 user, std::string_view text) = 0;
+
+  /** Returns the active parsed stick/trigger calibration for slot 0 to 3 (default if out of range). */
+  [[nodiscard]] virtual rex::hid::PadCalibration GetPadCalibration(u32 user) const = 0;
+
+  /**
+   * Sets the stick/trigger calibration for slot 0 to 3 (updates hid.pad_calibration_p<user+1>).
+   *
+   * @return Ok, or an error if user >= 4 or the setting refused the write.
+   */
+  [[nodiscard]] virtual Result<void> SetPadCalibration(u32 user,
+                                                       const rex::hid::PadCalibration& cal) = 0;
+
+  /** Returns the formatted calibration text for slot 0 to 3 ("" for default or out of range). */
+  [[nodiscard]] virtual std::string GetPadCalibrationText(u32 user) const = 0;
+
+  /**
+   * Parses and applies a calibration string for slot 0 to 3 (updates hid.pad_calibration_pN).
+   *
+   * @return Ok, or an error if user >= 4 or the setting refused the write.
+   */
+  [[nodiscard]] virtual Result<void> SetPadCalibrationText(u32 user, std::string_view text) = 0;
 
   /** Reports whether per-slot vibration is enabled for slot 0 to 3 (true if out of range). */
   [[nodiscard]] virtual bool GetSlotVibration(u32 user) const = 0;
