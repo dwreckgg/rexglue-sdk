@@ -187,10 +187,13 @@ uint8_t* TakeChunk() {
       return nullptr;
     }
   }
-  // rep stosb, not the CRT's memset, which runs VEX code on an AVX CPU (the miss calls this; ruling L12).
-  uint8_t* keys = reinterpret_cast<uint8_t*>(KeysOf(chunk));
-  size_t count = kChunkPages * sizeof(uint32_t);
-  __asm__ volatile("rep stosb" : "+D"(keys), "+c"(count) : "a"(0xFF) : "memory");
+  // rep stosq (8 bytes/iter, 1024-byte key table is 4 KB-aligned), no VEX code (ruling L12) and 8x fewer iterations
+  // than rep stosb on CPUs without ERMS (e.g. AMD FX / Zen 1-2).
+  static_assert((kChunkPages * sizeof(uint32_t)) % 8 == 0);
+  uint64_t* keys = reinterpret_cast<uint64_t*>(KeysOf(chunk));
+  size_t count = (kChunkPages * sizeof(uint32_t)) / 8;
+  uint64_t fill = ~uint64_t{0};
+  __asm__ volatile("rep stosq" : "+D"(keys), "+c"(count) : "a"(fill) : "memory");
   return chunk;
 }
 
@@ -378,10 +381,13 @@ bool RangeOk(uint32_t first_page, uint32_t page_count) {
   return page_count != 0 && uint64_t(first_page) + page_count <= kPageCount;
 }
 
-// The page copy: rep movsb, no VEX code (the miss's YMM upper halves under the product's v2 flags, ruling L12).
+// The page copy: rep movsq (512 qwords, both pointers 4 KB-aligned), no VEX code (preserves YMM upper halves under
+// -march=x86-64-v2, ruling L12) and ~6-8x faster than rep movsb on CPUs without ERMS (AMD FX / Zen 1-2 / pre-Ivy
+// Bridge) while remaining fast-string accelerated on ERMS CPUs.
 void CopyPage(uint8_t* to, const uint8_t* from) {
-  size_t count = kPageSize;
-  __asm__ volatile("rep movsb" : "+D"(to), "+S"(from), "+c"(count) : : "memory");
+  static_assert(kPageSize % 8 == 0);
+  size_t count = kPageSize / 8;
+  __asm__ volatile("rep movsq" : "+D"(to), "+S"(from), "+c"(count) : : "memory");
 }
 
 // A miss on a page the log keeps: claim on the key byte, copy, clear the other aliases, release the key (L4).
@@ -540,23 +546,25 @@ void LogMiss(uint32_t guest_address, uint32_t length) {
   if (!map) {
     return;
   }
-  const uint32_t keys[2] = {PageKey(guest_address), PageKey(guest_address + (length - 1))};
+  const uint32_t last_address = guest_address + (length - 1);
+  const uint32_t key0 = PageKey(guest_address);
+  const bool crosses = ((guest_address ^ last_address) >> 12) != 0;
+  const uint32_t key1 = crosses ? PageKey(last_address) : key0;
   if (Off()) {
     // T15s fix 1 (K1): after Disable, before the lock (a holder may never let go): nothing to keep, as below (L5).
-    SetPageArmed(keys[0], false);
-    if (keys[1] != keys[0]) {
-      SetPageArmed(keys[1], false);
+    SetPageArmed(key0, false);
+    if (key1 != key0) {
+      SetPageArmed(key1, false);
     }
     return;
   }
   std::shared_lock lock(g_lock);
   const bool logging = g_started && g_has_open && !Off();  // T15s: after Disable nothing is kept (a mark set meanwhile)
   bool kind_counted = false;
-  for (int i = 0; i < 2; i++) {
+  const int page_count = (key1 != key0) ? 2 : 1;
+  const uint32_t keys[2] = {key0, key1};
+  for (int i = 0; i < page_count; i++) {
     const uint32_t key = keys[i];
-    if (i == 1 && key == keys[0]) {
-      break;
-    }
     if (!logging || !Has(g_logset.get(), key)) {
       SetPageArmed(key, false);  // L5: nothing to keep
       continue;
@@ -751,15 +759,30 @@ void Stop() {
   for (Frame& frame : g_ring) {
     Retire(frame);
   }
+  // Retain up to kRetainedPoolChunks (~64 MB) warm across Stop() so round-to-round transitions do not release and
+  // re-fault ~64-80 MB of fresh OS pages at the start of every fight round. Excess chunks above the cap are released.
+  constexpr size_t kRetainedPoolChunks = 64;
+  uint8_t* release_list = nullptr;
   PoolLock();
-  uint8_t* chunk = g_pool;
-  g_pool = nullptr;
+  uint8_t* cur = g_pool;
+  uint8_t* prev = nullptr;
+  size_t retained = 0;
+  while (cur && retained < kRetainedPoolChunks) {
+    prev = cur;
+    std::memcpy(&cur, KeysOf(cur), sizeof(cur));
+    ++retained;
+  }
+  if (cur) {
+    release_list = cur;
+    uint8_t* none = nullptr;
+    std::memcpy(KeysOf(prev), &none, sizeof(none));
+  }
   PoolUnlock();
-  while (chunk) {
-    uint8_t* next;
-    std::memcpy(&next, KeysOf(chunk), sizeof(next));
-    rex::memory::DeallocFixed(chunk, 0, rex::memory::DeallocationType::kRelease);
-    chunk = next;
+  while (release_list) {
+    uint8_t* next = nullptr;
+    std::memcpy(&next, KeysOf(release_list), sizeof(next));
+    rex::memory::DeallocFixed(release_list, 0, rex::memory::DeallocationType::kRelease);
+    release_list = next;
   }
   if (g_logset) {
     std::memset(g_logset.get(), 0, kWords * sizeof(uint64_t));

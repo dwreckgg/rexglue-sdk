@@ -33,43 +33,23 @@ constinit uint8_t* g_map = nullptr;
 
 namespace mt = rex::memory::map_table;
 
-constexpr bool IsGuestRow(const mt::ViewRow& row) {
-  return row.virtual_address_start <= 0xFFFFFFFFull;
-}
-
-constexpr bool IsPhysicalRow(const mt::ViewRow& row) {
-  return row.target_address >= mt::kPhysicalFileBase;
-}
-
-constexpr uint64_t RowLength(const mt::ViewRow& row) {
-  return row.virtual_address_end - row.virtual_address_start + 1;
-}
-
-// Where a guest page's bytes live: savestate_place.h, the one rule the save view's SavePtr uses too.
-using detail::Place;
-using detail::PlaceOf;
-
-// The guest address at which a row shows a place, or false when the row does not show it.
-constexpr bool AddressIn(const mt::ViewRow& row, const Place& place, uint32_t* out) {
-  if (!IsGuestRow(row) || IsPhysicalRow(row) != place.physical) {
-    return false;
-  }
-  uint64_t relative;
-  if (place.physical) {
-    const uint64_t row_start = row.target_address - mt::kPhysicalFileBase;
-    relative = (place.offset + mt::kPhysicalSize - row_start) % mt::kPhysicalSize;
-  } else {
-    if (place.offset < row.target_address) {
-      return false;
-    }
-    relative = place.offset - row.target_address;
-  }
-  if (relative >= RowLength(row)) {
-    return false;
-  }
-  *out = uint32_t(row.virtual_address_start + relative);
-  return true;
-}
+// Compile-time guard: SetPageArmed and ClearAliasesButKey use direct O(1) alias math derived from mt::kViews.
+static_assert(mt::kViewCount == 9);
+static_assert(mt::kViews[0].virtual_address_start == 0x00000000ull && mt::kViews[0].virtual_address_end == 0x3FFFFFFFull);
+static_assert(mt::kViews[1].virtual_address_start == 0x40000000ull && mt::kViews[1].virtual_address_end == 0x7EFFFFFFull);
+static_assert(mt::kViews[2].virtual_address_start == 0x7F000000ull && mt::kViews[2].virtual_address_end == 0x7FFFFFFFull &&
+              mt::kViews[2].target_address == mt::kPhysicalFileBase);
+static_assert(mt::kViews[3].virtual_address_start == 0x80000000ull && mt::kViews[3].virtual_address_end == 0x8FFFFFFFull &&
+              mt::kViews[3].target_address == 0x80000000ull);
+static_assert(mt::kViews[4].virtual_address_start == 0x90000000ull && mt::kViews[4].virtual_address_end == 0x9FFFFFFFull &&
+              mt::kViews[4].target_address == 0x80000000ull);
+static_assert(mt::kViews[5].virtual_address_start == 0xA0000000ull && mt::kViews[5].virtual_address_end == 0xBFFFFFFFull &&
+              mt::kViews[5].target_address == mt::kPhysicalFileBase);
+static_assert(mt::kViews[6].virtual_address_start == 0xC0000000ull && mt::kViews[6].virtual_address_end == 0xDFFFFFFFull &&
+              mt::kViews[6].target_address == mt::kPhysicalFileBase);
+static_assert(mt::kViews[7].virtual_address_start == 0xE0000000ull && mt::kViews[7].virtual_address_end == 0xFFFFFFFFull &&
+              mt::kViews[7].target_address == mt::kPhysicalFileBase + 0x1000ull);
+static_assert(mt::kViews[8].virtual_address_start == 0x100000000ull);
 
 }  // namespace
 
@@ -156,15 +136,23 @@ void SetPageArmed(uint32_t page_key, bool armed) {
     std::atomic_ref<uint8_t>(g_armed_any).store(1, std::memory_order_release);
   }
   const uint8_t value = armed ? 1 : 0;
-  const uint32_t page_address = page_key << kPageShift;
-  const Place place = PlaceOf(page_address);
-  // The page's own row is among the rows that show its place, so the loop sets the page itself too; a key past
-  // 0xFFFFF wraps with the shift above and never indexes past the map.
-  for (const mt::ViewRow& row : mt::kViews) {
-    uint32_t address;
-    if (AddressIn(row, place, &address)) {
-      map[address >> kPageShift] = value;
-    }
+  // Normalize via PageKey so non-canonical keys and keys past 0xFFFFF (wrapping on << 12) arm every alias directly.
+  const uint32_t k = PageKey(page_key << kPageShift);
+  if (k < 0x7F000u) {
+    map[k] = value;
+    return;
+  }
+  if (k < 0xA0000u) {
+    map[k] = value;
+    map[k + 0x10000u] = value;
+    return;
+  }
+  const uint32_t p = k - 0xA0000u;
+  map[k] = value;
+  map[0xC0000u + p] = value;
+  map[0xE0000u + ((p - 1u) & 0x1FFFFu)] = value;
+  if (p < 0x1000u) {
+    map[0x7F000u + p] = value;
   }
 }
 
@@ -178,12 +166,26 @@ void ClearAliasesButKey(uint32_t page_key) {
     return;
   }
   const uint32_t key_index = page_key & 0xFFFFFu;
-  const Place place = PlaceOf(page_key << kPageShift);
-  for (const mt::ViewRow& row : mt::kViews) {
-    uint32_t address;
-    if (AddressIn(row, place, &address) && (address >> kPageShift) != key_index) {
-      std::atomic_ref<uint8_t>(map[address >> kPageShift]).store(0, std::memory_order_release);
+  const uint32_t k = PageKey(page_key << kPageShift);
+  if (k < 0x7F000u) {
+    return;  // unique virtual page: no aliases to clear
+  }
+  auto clear_if_alias = [&](uint32_t idx) {
+    if (idx != key_index) {
+      std::atomic_ref<uint8_t>(map[idx]).store(0, std::memory_order_release);
     }
+  };
+  if (k < 0xA0000u) {
+    clear_if_alias(k);
+    clear_if_alias(k + 0x10000u);
+    return;
+  }
+  const uint32_t p = k - 0xA0000u;
+  clear_if_alias(k);
+  clear_if_alias(0xC0000u + p);
+  clear_if_alias(0xE0000u + ((p - 1u) & 0x1FFFFu));
+  if (p < 0x1000u) {
+    clear_if_alias(0x7F000u + p);
   }
 }
 
