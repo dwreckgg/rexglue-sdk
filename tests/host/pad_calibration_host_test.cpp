@@ -247,6 +247,19 @@ void TestParseFormatRoundTripAndHostileInput() {
   EXPECT(!hostile.left.has_range);   // zero span rejected
   EXPECT(!hostile.right.has_range);  // inverted min > max rejected
 
+  // Review finding #1: INT32_MIN / INT32_MAX in range bounds must not overflow i32 or bypass validation.
+  PadCalibration overflow_max{};
+  EXPECT(!ParsePadCalibration("lc=1000:0,lr=-32768:-2147483648:-32768:32767", &overflow_max));
+  EXPECT(!overflow_max.left.has_range);
+
+  PadCalibration overflow_min{};
+  EXPECT(!ParsePadCalibration("lc=-1000:0,lr=2147483647:32767:-32768:32767", &overflow_min));
+  EXPECT(!overflow_min.left.has_range);
+
+  PadCalibration overflow_y{};
+  EXPECT(!ParsePadCalibration("rc=0:1000,rr=-32768:32767:-32768:-2147483648", &overflow_y));
+  EXPECT(!overflow_y.right.has_range);
+
   // ApplyPadCalibration on parsed hostile result produces finite, valid values.
   PadState raw{};
   raw.thumb_lx = -32768;

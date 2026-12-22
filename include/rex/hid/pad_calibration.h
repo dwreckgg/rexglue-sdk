@@ -114,7 +114,8 @@ inline bool IsValidCenter(i32 cx, i32 cy) {
 }
 
 inline bool IsValidRange(i32 cx, i32 cy, i32 min_x, i32 max_x, i32 min_y, i32 max_y) {
-  if (min_x < -32768 || max_x > 32767 || min_y < -32768 || max_y > 32767) {
+  if (min_x < -32768 || min_x > 32767 || max_x < -32768 || max_x > 32767 || min_y < -32768 ||
+      min_y > 32767 || max_y < -32768 || max_y > 32767) {
     return false;
   }
   return (max_x - cx) >= kMinCalibrationSpan && (cx - min_x) >= kMinCalibrationSpan &&
