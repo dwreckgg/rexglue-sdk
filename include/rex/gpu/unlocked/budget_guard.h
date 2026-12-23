@@ -25,6 +25,9 @@ struct BudgetConfig {
   uint32_t wait_cooldown_ticks = 4;           // ticks to skip immediately after a single-pass hold_wait stall
   uint32_t multi_backoff_ticks = 120;         // initial ticks to cap multi-pass extra count after a multi-pass hold_wait
   uint32_t multi_backoff_max_ticks = 600;     // maximum exponential backoff ticks (10 s) for repeated multi-pass overruns
+  uint32_t late_streak_threshold = 2;         // consecutive late ticks before backing off (avoids tripping on isolated hitches)
+  uint32_t late_cooldown_ticks = 30;          // initial ticks to stand down after sustained single-pass SlotLatest misses (0.5 s)
+  uint32_t late_cooldown_max_ticks = 240;     // maximum exponential cooldown ticks (4 s) for repeated single-pass late probes
   uint32_t probe_interval = 60;               // re-probe once per 60 skipped ticks if real frame has room
 };
 
@@ -45,6 +48,8 @@ class BudgetGuard {
     max_extra_cap_ = 3;
     multi_backoff_ = 0;
     multi_backoff_level_ = 0;
+    consecutive_late_ticks_ = 0;
+    late_backoff_level_ = 0;
   }
 
   // Called when entering an active fight scene (scene gate false -> true) so stale estimates from
@@ -140,6 +145,45 @@ class BudgetGuard {
     }
   }
 
+  // Pacing feedback once a tick's submitted predicted batch finishes (or is dropped before the next swap).
+  // Catches passes that fit the 16.67 ms GPU budget on paper but still miss SlotLatest (+12.50 ms for 120 fps),
+  // preventing 100%-late thrash loops while tolerating isolated single-tick hitches.
+  void NotePassPacing(uint32_t extra_count, uint32_t presented_count, uint32_t late_or_dropped_count) {
+    if (extra_count == 0) return;
+    if (late_or_dropped_count == 0) {
+      if (presented_count > 0) {
+        consecutive_late_ticks_ = 0;
+        if (presented_count >= extra_count) {
+          late_backoff_level_ = 0;
+        }
+      }
+      return;
+    }
+    ++consecutive_late_ticks_;
+    if (extra_count > 1) {
+      if (presented_count == 0 || consecutive_late_ticks_ >= cfg_.late_streak_threshold) {
+        ++late_bumps_;
+        consecutive_late_ticks_ = 0;
+        max_extra_cap_ = std::min(max_extra_cap_, extra_count - 1u);
+        const uint32_t shift = std::min<uint32_t>(multi_backoff_level_, 4u);
+        const uint32_t scaled = cfg_.multi_backoff_ticks << shift;
+        const uint32_t backoff = std::min<uint32_t>(scaled, cfg_.multi_backoff_max_ticks);
+        multi_backoff_ = std::max(multi_backoff_, backoff);
+        if (multi_backoff_level_ < 4u) ++multi_backoff_level_;
+      }
+      return;
+    }
+    if (late_backoff_level_ > 0 || consecutive_late_ticks_ >= cfg_.late_streak_threshold) {
+      ++late_bumps_;
+      consecutive_late_ticks_ = 0;
+      const uint32_t shift = std::min<uint32_t>(late_backoff_level_, 4u);
+      const uint32_t scaled = cfg_.late_cooldown_ticks << shift;
+      const uint32_t backoff = std::min<uint32_t>(scaled, cfg_.late_cooldown_max_ticks);
+      cooldown_ = std::max(cooldown_, backoff);
+      if (late_backoff_level_ < 4u) ++late_backoff_level_;
+    }
+  }
+
   // Returns how many extra passes (0..target_extra) fit safely in the 16.667 ms tick.
   uint32_t AllowedExtraPasses(uint32_t target_extra) const {
     if (target_extra == 0) return 0;
@@ -174,6 +218,14 @@ class BudgetGuard {
   // Whether StartTick should spend GPU time taking a start save for this tick.
   bool WantStartSave(uint32_t target_extra) const { return AllowedExtraPasses(target_extra) > 0; }
 
+  // Extra passes allowed for a tick at Pass() time. If StartTick already skipped the start save due to
+  // BudgetGuard, stand down cleanly as no-headroom even if mid-tick GPU harvests lowered estimates,
+  // avoiding wasted prediction work and false "no start save" pass failures.
+  uint32_t AllowedExtraPassesForTick(uint32_t target_extra, bool start_skipped_for_guard) const {
+    if (start_skipped_for_guard) return 0;
+    return AllowedExtraPasses(target_extra);
+  }
+
   // Called once per fight tick when the budget guard stood down (returned 0).
   void NoteSkipped() {
     ++skips_;
@@ -200,6 +252,7 @@ class BudgetGuard {
   uint32_t skipped_streak() const { return skipped_streak_; }
   uint64_t skips() const { return skips_; }
   uint64_t hold_wait_bumps() const { return hold_wait_bumps_; }
+  uint64_t late_bumps() const { return late_bumps_; }
 
  private:
   BudgetConfig cfg_;
@@ -215,8 +268,11 @@ class BudgetGuard {
   uint32_t max_extra_cap_ = 3;
   uint32_t multi_backoff_ = 0;
   uint32_t multi_backoff_level_ = 0;
+  uint32_t consecutive_late_ticks_ = 0;
+  uint32_t late_backoff_level_ = 0;
   uint64_t skips_ = 0;
   uint64_t hold_wait_bumps_ = 0;
+  uint64_t late_bumps_ = 0;
 };
 
 }  // namespace rex::gpu::unlocked

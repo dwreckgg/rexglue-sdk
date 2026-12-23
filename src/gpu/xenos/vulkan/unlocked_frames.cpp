@@ -1363,6 +1363,7 @@ struct UnitState {
       UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
   bool in_fight = false;
   u32 fight_enter_swap = 0;
+  u32 start_skipped_guard_swap = UINT32_MAX;
   u32 last_scale_area = 0;
   bool last_tick_made = false;
   bool last_tick_late_or_dropped = false;
@@ -1400,6 +1401,9 @@ struct UnitState {
     u32 swap = 0;
     u32 count = 0;
     u32 next_idx = 0;
+    u32 presented = 0;
+    u32 late = 0;
+    u32 dropped = 0;
     i64 ref_qpc = 0;
     u32 width = 0;
     u32 height = 0;
@@ -1719,13 +1723,24 @@ bool WaitAllPassAndPresentFences(const gpu::vulkan::VulkanDevice* dev) {
 
 void ClearPendingPresents(bool count_dropped) {
   UnitState& s = St();
-  if (count_dropped && s.pending.active && s.pending.next_idx < s.pending.count) {
-    s.counts.dropped += static_cast<u64>(s.pending.count - s.pending.next_idx);
-    s.last_tick_late_or_dropped = true;
+  if (s.pending.active) {
+    const u32 remaining =
+        (s.pending.next_idx < s.pending.count) ? (s.pending.count - s.pending.next_idx) : 0u;
+    if (count_dropped && remaining > 0) {
+      s.counts.dropped += static_cast<u64>(remaining);
+      s.last_tick_late_or_dropped = true;
+    }
+    if (count_dropped && s.gpu_time_enabled && s.in_fight && s.pending.count > 0) {
+      s.guard.NotePassPacing(s.pending.count, s.pending.presented,
+                             s.pending.late + s.pending.dropped + remaining);
+    }
   }
   s.pending.active = false;
   s.pending.count = 0;
   s.pending.next_idx = 0;
+  s.pending.presented = 0;
+  s.pending.late = 0;
+  s.pending.dropped = 0;
   s.pending.presenter = nullptr;
   s.pending_presents_active = false;
 }
@@ -2402,8 +2417,10 @@ void StartTick(VulkanCommandProcessor& cp) {
   const bool want_start =
       s.gpu_time_enabled ? s.guard.WantStartSave(Latch().target_extra) : s.late_window.Allowed();
   if (want_start) {
+    s.start_skipped_guard_swap = UINT32_MAX;
     PrepareStartSave(cp, swap);
   } else {
+    s.start_skipped_guard_swap = s.gpu_time_enabled ? swap : UINT32_MAX;
     ClearStartSaveState(s);
   }
 }
@@ -4286,10 +4303,12 @@ void DrainDuePresents(VulkanCommandProcessor& cp) {
     if (act == neutral::PaceAction::kPresent) {
       if (PresentPredicted(cp, idx)) {
         ++s.counts.presented;
+        ++s.pending.presented;
         neutral::AddPresentedCount(1);
         s.last_tick_presented_any = true;
       } else {
         ++s.counts.dropped;
+        ++s.pending.dropped;
         s.last_tick_late_or_dropped = true;
       }
       ++s.pending.next_idx;
@@ -4297,15 +4316,15 @@ void DrainDuePresents(VulkanCommandProcessor& cp) {
     }
     if (act == neutral::PaceAction::kLate) {
       ++s.counts.late;
+      ++s.pending.late;
       s.last_tick_late_or_dropped = true;
       ++s.pending.next_idx;
       continue;
     }
     break;
   }
-  if (s.pending.next_idx >= s.pending.count) {
-    s.pending.active = false;
-    s.pending_presents_active = false;
+  if (s.pending.active && s.pending.next_idx >= s.pending.count) {
+    ClearPendingPresents(true);
   }
 }
 
@@ -4341,8 +4360,10 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   }
 
   const u32 target_extra = Latch().target_extra;
+  const bool start_skipped_for_guard = s.start_skipped_guard_swap == swap;
   const u32 guard_allowed =
-      s.gpu_time_enabled ? s.guard.AllowedExtraPasses(target_extra) : target_extra;
+      s.gpu_time_enabled ? s.guard.AllowedExtraPassesForTick(target_extra, start_skipped_for_guard)
+                         : target_extra;
   const u32 extra = detail::ChooseAllowedExtraPasses(
       s.gpu_time_enabled, target_extra, guard_allowed, s.late_window.Allowed(),
       detail::BackendMaxExtraPasses(s.gpu_time_enabled));
@@ -4591,6 +4612,9 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
     s.pending.swap = swap;
     s.pending.count = extra;
     s.pending.next_idx = 0;
+    s.pending.presented = 0;
+    s.pending.late = 0;
+    s.pending.dropped = 0;
     s.pending.ref_qpc = s.last_real_refresh_qpc;
     s.pending.width = s.swap_in.width;
     s.pending.height = s.swap_in.height;
@@ -4830,10 +4854,12 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, std::chrono::milliseconds t
     if (act == neutral::PaceAction::kPresent) {
       if (PresentPredicted(cp, idx)) {
         ++s.counts.presented;
+        ++s.pending.presented;
         neutral::AddPresentedCount(1);
         s.last_tick_presented_any = true;
       } else {
         ++s.counts.dropped;
+        ++s.pending.dropped;
         s.last_tick_late_or_dropped = true;
       }
       ++s.pending.next_idx;
@@ -4841,6 +4867,7 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, std::chrono::milliseconds t
     }
     if (act == neutral::PaceAction::kLate) {
       ++s.counts.late;
+      ++s.pending.late;
       s.last_tick_late_or_dropped = true;
       ++s.pending.next_idx;
       continue;
@@ -4858,9 +4885,8 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, std::chrono::milliseconds t
     }
   }
 
-  if (s.pending.next_idx >= s.pending.count) {
-    s.pending.active = false;
-    s.pending_presents_active = false;
+  if (s.pending.active && s.pending.next_idx >= s.pending.count) {
+    ClearPendingPresents(true);
   }
 
   const i64 now = neutral::StampNow();

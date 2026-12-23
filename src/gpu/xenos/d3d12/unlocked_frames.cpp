@@ -514,6 +514,7 @@ struct UnitState {
       UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
   bool in_fight = false;
   uint32_t fight_enter_swap = 0;
+  uint32_t start_skipped_guard_swap = UINT32_MAX;  // swap whose start save StartTick skipped for BudgetGuard
   uint32_t guard_drained_to = 0;
   uint32_t last_scale_area = 0;  // reset guard on scale change
   // Batch 4: track RTs that were covered-cleared-first in tick N-1 so we only elide save/restore for steady-state
@@ -542,6 +543,9 @@ struct UnitState {
     uint32_t swap = 0;
     uint32_t count = 0;
     uint32_t next_idx = 0;
+    uint32_t presented = 0;
+    uint32_t late = 0;
+    uint32_t dropped = 0;
     int64_t ref_qpc = 0;
     uint64_t fences[neutral::kMaxExtraPasses] = {};
     uint32_t width = 0;
@@ -1695,8 +1699,10 @@ void StartTick(D3D12CommandProcessor& cp) {
   s.released_pending.clear();
   // Batch 4: skip GPU start-save copies on ticks where the adaptive budget guard already predicts no headroom.
   if (GuardDisabled() || s.guard.WantStartSave(Latch().target_extra)) {
+    s.start_skipped_guard_swap = UINT32_MAX;
     TakeStartSave(cp, swap);  // B3b (M4): after the hold wait, so the start buffers and the start list are free
   } else {
+    s.start_skipped_guard_swap = swap;
     s.start_swap = UINT32_MAX;
     s.start_over_cap = false;
     s.start_ranges.clear();
@@ -4138,15 +4144,24 @@ StandDown Predict(const Context& ctx, uint32_t swap, uint32_t extra_count, float
 
 bool DryMode() { return Latch().sw.set_dry && Latch().sw.dry; }
 
-// Drop any unpresented pending passes from an earlier tick (e.g., if no WAIT_REG_MEM sleep ran).
-void ClearPendingPresents() {
+// Drop any unpresented pending passes from an earlier tick (e.g., if no WAIT_REG_MEM sleep ran)
+// and report the completed tick's pacing outcome to BudgetGuard.
+void ClearPendingPresents(bool notify_guard = true) {
   UnitState& s = St();
-  if (s.pending.active && s.pending.next_idx < s.pending.count) {
-    s.counts.dropped += uint64_t(s.pending.count - s.pending.next_idx);
+  if (!s.pending.active) return;
+  const uint32_t remaining = (s.pending.next_idx < s.pending.count) ? (s.pending.count - s.pending.next_idx) : 0u;
+  if (remaining > 0) {
+    s.counts.dropped += uint64_t(remaining);
+  }
+  if (notify_guard && !GuardDisabled() && s.in_fight && s.pending.count > 0) {
+    s.guard.NotePassPacing(s.pending.count, s.pending.presented, s.pending.late + s.pending.dropped + remaining);
   }
   s.pending.active = false;
   s.pending.count = 0;
   s.pending.next_idx = 0;
+  s.pending.presented = 0;
+  s.pending.late = 0;
+  s.pending.dropped = 0;
 }
 
 // Task 7: copy o.images[pass_idx] into the presenter's writable mailbox slot via RefreshPredictedGuestOutput.
@@ -4219,20 +4234,24 @@ void DrainDuePresents(D3D12CommandProcessor& cp) {
     if (act == neutral::PaceAction::kPresent) {
       if (PresentPredicted(cp, idx)) {
         ++s.counts.presented;
+        ++s.pending.presented;
         neutral::AddPresentedCount(1);
         s.last_tick_presented_any = true;
+      } else {
+        ++s.pending.dropped;
       }
       ++s.pending.next_idx;
       continue;
     }
     if (act == neutral::PaceAction::kLate) {
       ++s.counts.late;
+      ++s.pending.late;
       ++s.pending.next_idx;
       continue;
     }
     break;
   }
-  if (s.pending.next_idx >= s.pending.count) s.pending.active = false;
+  if (s.pending.active && s.pending.next_idx >= s.pending.count) ClearPendingPresents(true);
 }
 
 // The pass for the closing tick `swap` (scene gate true): adaptive budget guard, stand-downs, prediction, then pass.
@@ -4254,7 +4273,9 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
     return neutral::StandDownFor(neutral::PassBlock::kScale);
   }
   const uint32_t target_extra = Latch().target_extra;
-  const uint32_t extra = GuardDisabled() ? target_extra : s.guard.AllowedExtraPasses(target_extra);
+  const bool start_skipped_for_guard = s.start_skipped_guard_swap == swap;
+  const uint32_t extra =
+      GuardDisabled() ? target_extra : s.guard.AllowedExtraPassesForTick(target_extra, start_skipped_for_guard);
   if (extra == 0) {
     s.guard.NoteSkipped();
     return StandDown::kNoHeadroom;
@@ -4286,6 +4307,9 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
     s.pending.swap = swap;
     s.pending.count = extra;
     s.pending.next_idx = 0;
+    s.pending.presented = 0;
+    s.pending.late = 0;
+    s.pending.dropped = 0;
     s.pending.ref_qpc = s.last_real_refresh_qpc;
     for (uint32_t i = 0; i < extra; ++i) s.pending.fences[i] = pass_fences[i];
     s.pending.width = s.swap_in.width;
@@ -4530,7 +4554,7 @@ PassResult MakePredicted(const Context& ctx, float t) {
     reason = Pass(ctx, swap, t);
     if (DryMode() && reason == StandDown::kNone) s.last_tick_presented_any = true;
   } else {
-    ClearPendingPresents();
+    ClearPendingPresents(false);
     s.in_fight = false;
     neutral::SetStoodDown(true);
     s.current_gap = 0;
@@ -4640,14 +4664,18 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
     if (act == neutral::PaceAction::kPresent) {
       if (PresentPredicted(cp, idx)) {
         ++s.counts.presented;
+        ++s.pending.presented;
         neutral::AddPresentedCount(1);
         s.last_tick_presented_any = true;
+      } else {
+        ++s.pending.dropped;
       }
       ++s.pending.next_idx;
       continue;
     }
     if (act == neutral::PaceAction::kLate) {
       ++s.counts.late;
+      ++s.pending.late;
       ++s.pending.next_idx;
       continue;
     }
@@ -4710,7 +4738,7 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
       }
     }
   }
-  if (s.pending.next_idx >= s.pending.count) s.pending.active = false;
+  if (s.pending.active && s.pending.next_idx >= s.pending.count) ClearPendingPresents(true);
   // Wait for whatever remains of the caller's original timeout on the wake event alone.
   const int64_t now = neutral::StampNow();
   if (now < timeout_end_qpc) {

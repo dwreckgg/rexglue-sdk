@@ -2732,6 +2732,102 @@ void TestBatch4() {
     // An existing texture starting in a readable state (e.g. PSR) still requires start-save coverage.
     CHECK(TexNeedsStartRewind(false));
   }
+  CASE("b4.budget_guard_late_pass_backpressure");
+  {
+    BudgetConfig cfg;
+    cfg.late_streak_threshold = 2;
+    cfg.late_cooldown_ticks = 10;
+    cfg.late_cooldown_max_ticks = 40;
+    cfg.multi_backoff_ticks = 8;
+    cfg.multi_backoff_max_ticks = 32;
+    BudgetGuard g(cfg);
+    // Real 6.0 ms + pass 6.5 ms fits avail_one (9.767 ms) so BudgetGuard alone would keep submitting,
+    // even if queue backlog causes single-pass SlotLatest (+12.50 ms) misses.
+    g.ObserveReal(6.0);
+    g.ObservePass(6.5, 0.1, 1);
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+
+    // 1 isolated late tick does NOT trip cooldown; a clean tick resets the streak.
+    g.NotePassPacing(1, 0, 1);
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.late_bumps() == 0u);
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+    g.NotePassPacing(1, 1, 0);
+    g.NotePassPacing(1, 0, 1);
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.late_bumps() == 0u);
+
+    // 2nd consecutive single-pass late tick trips exponential cooldown (10 ticks).
+    g.NotePassPacing(1, 0, 1);
+    CHECK(g.late_bumps() == 1u);
+    CHECK(g.cooldown() == 10u);
+    CHECK(g.AllowedExtraPasses(1) == 0u);
+    CHECK(!g.WantStartSave(1));
+    for (int i = 0; i < 9; ++i) g.NoteSkipped();
+    CHECK(g.AllowedExtraPasses(1) == 0u);
+    g.NoteSkipped();  // 10th skip ends cooldown -> 1 probe allowed
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+
+    // A failed probe while backed off immediately doubles cooldown (20 ticks) without waiting for 2 ticks.
+    g.NotePassPacing(1, 0, 1);
+    CHECK(g.late_bumps() == 2u);
+    CHECK(g.cooldown() == 20u);
+    for (int i = 0; i < 20; ++i) g.NoteSkipped();
+    CHECK(g.AllowedExtraPasses(1) == 1u);
+
+    // Next failed probe doubles again and caps at late_cooldown_max_ticks (40 ticks).
+    g.NotePassPacing(1, 0, 1);
+    CHECK(g.cooldown() == 40u);
+    for (int i = 0; i < 40; ++i) g.NoteSkipped();
+    g.NotePassPacing(1, 0, 1);
+    CHECK(g.cooldown() == 40u);
+    for (int i = 0; i < 40; ++i) g.NoteSkipped();
+
+    // A clean presented tick resets backoff level so a later isolated late tick does not trip.
+    g.NotePassPacing(1, 1, 0);
+    g.NotePassPacing(1, 0, 1);
+    CHECK(g.cooldown() == 0u);
+
+    // Multi-pass late feedback: isolated partial-late tick does not step down; 2 consecutive partial-late
+    // ticks step max_extra_cap 3 -> 2 without dropping to 60 fps; a complete miss (presented == 0) steps
+    // down 2 -> 1 immediately.
+    g.OnSceneEnter();
+    g.ObserveReal(2.0);
+    g.ObservePass(2.0, 0.05, 1);
+    CHECK(g.AllowedExtraPasses(3) == 3u);
+    g.NotePassPacing(3, 2, 1);
+    CHECK(g.max_extra_cap() == 3u);
+    CHECK(g.cooldown() == 0u);
+    g.NotePassPacing(3, 2, 1);
+    CHECK(g.max_extra_cap() == 2u);
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.AllowedExtraPasses(3) == 2u);
+    g.NotePassPacing(2, 0, 2);
+    CHECK(g.max_extra_cap() == 1u);
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+  }
+  CASE("b4.budget_guard_start_save_skipped_consistency");
+  {
+    BudgetGuard g;
+    // StartTick sees no headroom (real 8.5 + start 0.2 + pass 7.6 = 16.3 > 15.867) -> skips start save.
+    g.ObserveReal(8.5);
+    g.ObservePass(7.6, 0.2, 1);
+    const bool want_start = g.WantStartSave(3);
+    CHECK(!want_start);
+    const bool start_skipped_for_guard = !want_start;
+
+    // Mid-tick GpuHarvest observes lighter real frames so AllowedExtraPasses flips 0 -> 1 before Pass().
+    g.ObserveReal(4.0);
+    g.ObserveReal(4.0);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+    // Even though AllowedExtraPasses is now 1, this tick skipped its start save so it must stand down (0).
+    CHECK(g.AllowedExtraPassesForTick(3, start_skipped_for_guard) == 0u);
+    // Next tick takes its start save (start_skipped_for_guard == false) and runs normally.
+    CHECK(g.WantStartSave(3));
+    CHECK(g.AllowedExtraPassesForTick(3, false) == 1u);
+  }
 }
 
 void TestVkPassHelpers() {
