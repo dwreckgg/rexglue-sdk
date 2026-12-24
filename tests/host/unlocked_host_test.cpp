@@ -2504,8 +2504,11 @@ void TestBatch4() {
     g.ObservePass(5.0, 0.05, 1);
     CHECK(g.AllowedExtraPasses(1) == 1u);
     CHECK(g.AllowedExtraPasses(3) == 2u);  // avail_multi = 9.42, 5.0 + 4.25 = 9.25 <= 9.42
-    // Multi-pass hold_wait steps max_extra_cap down 2 -> 1 without dropping to 60 fps!
+    // Multi-pass hold_waits step max_extra_cap down 2 -> 1 without dropping to 60 fps, once they add up to a third of
+    // the last 16 ticks.
     g.NoteSubmittedExtra(2);
+    for (int i = 0; i < 5; ++i) g.NoteHoldWait(2.5);
+    CHECK(g.max_extra_cap() == 3u);
     g.NoteHoldWait(2.5);
     CHECK(g.cooldown() == 0u);
     CHECK(g.max_extra_cap() == 1u);
@@ -2518,9 +2521,9 @@ void TestBatch4() {
     g2.ObserveReal(2.0);
     g2.ObservePass(2.0, 0.05, 1);
     g2.NoteSubmittedExtra(3);
-    g2.NoteHoldWait(2.0);
+    for (int i = 0; i < 6; ++i) g2.NoteHoldWait(2.0);
     CHECK(g2.max_extra_cap() == 2u);
-    g2.NoteSubmittedExtra(2);
+    g2.NoteSubmittedExtra(2);  // nothing shown at 2 yet: one wait is enough
     g2.NoteHoldWait(2.0);
     CHECK(g2.max_extra_cap() == 1u);
     // Backoff after 2nd overrun is 4 << 1 = 8 ticks -> recovers 1 -> 2 and re-arms 4 ticks -> recovers 2 -> 3.
@@ -2688,7 +2691,9 @@ void TestBatch4() {
     g.ObservePass(3.2, 0.5, 1);
     CHECK(g.AllowedExtraPasses(3) >= 2u);
     g.NoteSubmittedExtra(3);
-    g.NoteHoldWait(1.2);  // >= 1.0 ms multi-pass stall steps down 3 -> 2
+    for (int i = 0; i < 6; ++i) g.NoteHoldWait(0.9);
+    CHECK(g.max_extra_cap() == 3u);
+    for (int i = 0; i < 6; ++i) g.NoteHoldWait(1.2);  // >= 1.0 ms multi-pass stalls step down 3 -> 2
     CHECK(g.max_extra_cap() == 2u);
     CHECK(g.cooldown() == 0u);
     // Backoff expires after 10 ticks -> steps up +1 (2 -> 3).
@@ -2790,14 +2795,13 @@ void TestBatch4() {
     g.NotePassPacing(1, 0, 1);
     CHECK(g.cooldown() == 0u);
 
-    // Multi-pass late feedback: isolated partial-late tick does not step down; 2 consecutive partial-late
-    // ticks step max_extra_cap 3 -> 2 without dropping to 60 fps; a complete miss (presented == 0) steps
-    // down 2 -> 1 immediately.
+    // Multi-pass late feedback: partly late ticks step max_extra_cap 3 -> 2 once a third of the last 16 ticks'
+    // pictures is missed, without dropping to 60 fps; a complete miss right after that steps down 2 -> 1.
     g.OnSceneEnter();
     g.ObserveReal(2.0);
     g.ObservePass(2.0, 0.05, 1);
     CHECK(g.AllowedExtraPasses(3) == 3u);
-    g.NotePassPacing(3, 2, 1);
+    for (int i = 0; i < 15; ++i) g.NotePassPacing(3, 2, 1);
     CHECK(g.max_extra_cap() == 3u);
     CHECK(g.cooldown() == 0u);
     g.NotePassPacing(3, 2, 1);
@@ -2879,24 +2883,10 @@ FightTotals RunFight(BudgetGuard& g, uint32_t ticks, ReportOrder order, Fate fat
   return r;
 }
 
-// Multi-pass ticks on an ample GPU, wholly late where `late` has a true: whether the guard has stepped down after them.
-bool StepsDown(std::initializer_list<bool> late) {
-  BudgetGuard g;
-  g.ObserveReal(2.0);
-  g.ObservePass(2.0, 0.05, 1);
-  for (const bool l : late) {
-    const uint32_t extra = g.AllowedExtraPasses(3);
-    if (extra < 3u) return true;
-    g.NoteSubmittedExtra(extra);
-    g.NotePassPacing(extra, l ? 0u : extra, l ? extra : 0u);
-  }
-  return g.AllowedExtraPasses(3) < 3u;
-}
-
-// Two late ticks in a row at 3 passes, `clean` clean ticks at 3 passes once the guard is back there, two late ticks
-// again: the ticks at one pass that follow, which tell the back-off level the second pair met. `late_at` makes one of
-// the clean ticks late.
-uint32_t BackoffAfterCleanTicks(uint32_t clean, uint32_t late_at = UINT32_MAX) {
+// Late ticks at 3 passes until the guard is at one pass, `steady` ticks at 3 passes once it is back there, the late ticks
+// again: the ticks at one pass that follow, which tell the back-off level the second time met. `late_at` makes one of
+// the steady ticks late.
+uint32_t BackoffAfterSteadyTicks(uint32_t steady, uint32_t late_at = UINT32_MAX) {
   BudgetGuard g;
   g.ObserveReal(2.0);
   g.ObservePass(2.0, 0.05, 1);
@@ -2906,13 +2896,11 @@ uint32_t BackoffAfterCleanTicks(uint32_t clean, uint32_t late_at = UINT32_MAX) {
     g.NotePassPacing(extra, late ? 0u : extra, late ? extra : 0u);
     return extra;
   };
-  tick(true);
-  tick(true);
   uint32_t guard = 0;
+  while (g.AllowedExtraPasses(3) > 1u && ++guard < 100u) tick(true);
   while (g.AllowedExtraPasses(3) < 3u && ++guard < 5000u) tick(false);
-  for (uint32_t i = 0; i < clean; ++i) tick(i == late_at);
-  tick(true);
-  tick(true);
+  for (uint32_t i = 0; i < steady; ++i) tick(i == late_at);
+  while (g.AllowedExtraPasses(3) > 1u && ++guard < 5000u) tick(true);
   uint32_t at_one = 0;
   while (g.AllowedExtraPasses(3) == 1u && at_one < 5000u) {
     tick(false);
@@ -2946,18 +2934,18 @@ void TestGuardOverAFight() {
   }
   CASE("fight.late_at_every_multi_pass_tick_steps_down_as_before");
   {
-    // The counts are the guard's before the streak rule, taken from that version in this same harness. Its probes: the
-    // first two ticks, then after 240, 480 and 600, 600 ... ticks at one pass.
+    // Six wholly late ticks at 3 passes are a third of the window, one at 2 passes confirms it, and then a probe after
+    // 240, 480 and 600, 600 ... ticks at one pass.
     for (const ReportOrder order : {ReportOrder::kPacingFirst, ReportOrder::kHoldWaitFirst}) {
       BudgetGuard late_only;
       const FightTotals r = RunFight(late_only, kMinute, order, [](uint32_t, uint32_t extra) {
         return BatchFate{extra > 1u ? 0u : extra, 0.0};
       });
-      CHECK(r.overruns <= 8u);
-      CHECK(r.overruns >= 4u);  // it still tries again
+      CHECK(r.overruns <= 13u);
+      CHECK(r.overruns >= 9u);  // it still tries again
       // The back-off grows: each wait is at least as long as the one before, up to the 10 s limit.
-      bool grows = r.overrun_ticks.size() >= 4u;
-      for (size_t i = 3; i < r.overrun_ticks.size(); ++i) {
+      bool grows = r.overrun_ticks.size() >= 9u;
+      for (size_t i = 8; i < r.overrun_ticks.size(); ++i) {
         grows = grows && r.overrun_ticks[i] - r.overrun_ticks[i - 1] >= r.overrun_ticks[i - 1] - r.overrun_ticks[i - 2];
       }
       CHECK(grows);
@@ -2969,8 +2957,9 @@ void TestGuardOverAFight() {
       const FightTotals h = RunFight(late_and_held, kMinute, order, [](uint32_t, uint32_t extra) {
         return extra > 1u ? BatchFate{0u, 3.0} : BatchFate{extra, 0.0};
       });
-      CHECK(h.overruns <= 7u);
-      CHECK(h.overruns >= 4u);
+      // Each wait delays a real picture: three of them at 3 passes, not six, then one at 2; the next try is 240 ticks on.
+      CHECK(h.overrun_ticks.size() >= 5u && h.overrun_ticks[3] == 3u && h.overrun_ticks[4] == 244u);
+      CHECK(h.overruns <= 10u);
     }
   }
   CASE("fight.three_passes_never_fit_two_do");
@@ -2981,39 +2970,88 @@ void TestGuardOverAFight() {
     const FightTotals r = RunFight(g, kMinute, ReportOrder::kPacingFirst, [](uint32_t, uint32_t extra) {
       return BatchFate{extra > 2u ? 0u : extra, 0.0};
     });
-    CHECK(r.overruns <= 8u);
+    CHECK(r.overruns <= 13u);
     BudgetGuard p;
     const FightTotals q = RunFight(p, kMinute, ReportOrder::kPacingFirst, [](uint32_t, uint32_t extra) {
       return BatchFate{extra > 2u ? 2u : extra, 0.0};
     });
-    CHECK(q.overruns <= 16u);
+    // One picture of three missed at every tick: a window of them per try.
+    CHECK(q.overruns <= 16u * 8u);
   }
-  CASE("fight.the_backoff_level_sinks_one_step_per_120_clean_ticks");
+  CASE("fight.the_backoff_level_sinks_one_step_per_120_steady_ticks");
   {
-    // Two late ticks charge two levels, so the wait at one pass is 120 << (level + 1), at most 600: 600 at level 2,
-    // 480 at 1, 240 at 0. The first pair leaves level 2.
-    CHECK(BackoffAfterCleanTicks(1) == 600u);
-    CHECK(BackoffAfterCleanTicks(119) == 600u);
-    CHECK(BackoffAfterCleanTicks(120) == 480u);
-    CHECK(BackoffAfterCleanTicks(239) == 480u);
-    CHECK(BackoffAfterCleanTicks(240) == 240u);
-    CHECK(BackoffAfterCleanTicks(2000) == 240u);
-    // In a row: a late tick starts the count again.
-    CHECK(BackoffAfterCleanTicks(150, 100) == 600u);
-    CHECK(BackoffAfterCleanTicks(221, 100) == 480u);
+    // Going down to one pass charges two levels, and the ticks at 2 passes on the way back up give the one charged there
+    // back. The wait at one pass is 120 << (level + 1): 480 at level 1, 240 at level 0. The late ticks of the second time
+    // that come before its step down (five) are at 3 passes too.
+    CHECK(BackoffAfterSteadyTicks(1) == 480u);
+    CHECK(BackoffAfterSteadyTicks(114) == 480u);
+    CHECK(BackoffAfterSteadyTicks(115) == 240u);
+    CHECK(BackoffAfterSteadyTicks(2000) == 240u);
+    // NOT in a row: with a late tick now and then, as any PC has, the level would never sink.
+    CHECK(BackoffAfterSteadyTicks(115, 60) == 240u);
   }
-  CASE("fight.a_hold_wait_per_10_s_costs_the_same_each_time");
+  CASE("fight.a_hold_wait_per_second_costs_only_its_tick");
   {
-    // A wait on the pass fence delays the real picture, so one is enough to step down, for the shortest back-off. NOT a
-    // level that only grows: the third such wait of a fight would cost 8 s.
+    // A hitch makes the pictures late and holds the next tick up. NOT a guard that takes one such wait for a GPU that
+    // cannot keep up: it kept 1.3 of 3 pictures on a PC whose GPU was 20% busy.
     for (const ReportOrder order : {ReportOrder::kPacingFirst, ReportOrder::kHoldWaitFirst}) {
       BudgetGuard g;
       const FightTotals r = RunFight(g, kMinute, order, [](uint32_t t, uint32_t extra) {
-        return t % kTenSeconds == 300u ? BatchFate{0u, 3.0} : BatchFate{extra, 0.0};
+        return t % 60u == 30u ? BatchFate{0u, 12.0} : BatchFate{extra, 0.0};
       });
-      CHECK(r.overruns == 6u);
-      CHECK(g.hold_wait_bumps() == 6u);
-      CHECK(r.shown == 3u * kMinute - 6u * (3u + 120u));
+      CHECK(r.overruns == 60u);
+      CHECK(g.hold_wait_bumps() == 60u);
+      CHECK(r.shown == 3u * (kMinute - 60u));
+    }
+  }
+  CASE("fight.hold_waits_that_keep_coming_step_down");
+  {
+    // Every fifth tick holds the next one up: twelve delayed real pictures a second. NOT a guard that ignores waits.
+    BudgetGuard g;
+    const FightTotals r = RunFight(g, kMinute, ReportOrder::kPacingFirst, [](uint32_t t, uint32_t extra) {
+      return t % 5u == 0u && extra > 1u ? BatchFate{0u, 3.0} : BatchFate{extra, 0.0};
+    });
+    CHECK(r.overruns <= 60u);
+    CHECK(r.overruns >= 6u);
+  }
+  CASE("fight.one_overrun_is_charged_once");
+  {
+    // The step down comes with the wait; the same batch's pacing report after it is about a count already given up.
+    BudgetGuard g;
+    for (int i = 0; i < 4; ++i) g.NotePassPacing(3, 0, 3);
+    g.NoteSubmittedExtra(3);
+    g.NoteHoldWait(5.0);
+    CHECK(g.max_extra_cap() == 3u);
+    g.NoteHoldWait(5.0);
+    CHECK(g.max_extra_cap() == 2u);
+    g.NotePassPacing(3, 0, 3);
+    CHECK(g.max_extra_cap() == 2u);
+    // Nor is it in the window of the new count: one shown tick and five late ones are no second step.
+    g.NotePassPacing(2, 2, 0);
+    for (int i = 0; i < 5; ++i) g.NotePassPacing(2, 0, 2);
+    CHECK(g.max_extra_cap() == 2u);
+  }
+  CASE("fight.single_pass_ticks_have_their_own_streak_and_level");
+  {
+    // Two late single-pass ticks with a multi-pass tick between them are not two in a row.
+    for (const uint32_t shown : {0u, 3u}) {
+      BudgetGuard g;
+      g.NotePassPacing(1, 0, 1);
+      g.NotePassPacing(3, shown, 3u - shown);
+      g.NotePassPacing(1, 0, 1);
+      CHECK(g.cooldown() == 0u);
+      g.NotePassPacing(1, 0, 1);
+      CHECK(g.cooldown() == 30u);
+    }
+    // After a cooldown one late tick is enough for the next, until every picture of a tick was shown.
+    for (const uint32_t shown : {2u, 3u}) {
+      BudgetGuard g;
+      g.NotePassPacing(1, 0, 1);
+      g.NotePassPacing(1, 0, 1);
+      for (int i = 0; i < 30; ++i) g.NoteSkipped();
+      g.NotePassPacing(3, shown, 3u - shown);
+      g.NotePassPacing(1, 0, 1);
+      CHECK(g.cooldown() == (shown == 3u ? 0u : 60u));
     }
   }
 }
@@ -3023,18 +3061,18 @@ void TestGuardLatePatterns() {
   constexpr uint32_t kMinute = 3600;
   CASE("fight.two_pass_gpu_one_late_tick_costs_only_itself_after_a_step_down");
   {
-    // Real 5 ms and pass 5 ms leave room for two passes. The first two ticks are late, which gives 240 ticks at one
+    // Real 5 ms and pass 5 ms leave room for two passes. The first six ticks are late, which gives 120 ticks at one
     // pass; from then on one late tick every 10 s. The cap goes back up to 3, a count this GPU never tries: NOT a guard
     // that takes the cap for unconfirmed for ever and steps down at each single late tick.
     BudgetGuard g;
     const FightTotals r = RunFight(
         g, kMinute, ReportOrder::kPacingFirst,
         [](uint32_t t, uint32_t extra) {
-          return BatchFate{t < 2u || t % 600u == 599u ? 0u : extra, 0.0};
+          return BatchFate{t < 6u || t % 600u == 599u ? 0u : extra, 0.0};
         },
         5.0, 5.0);
-    CHECK(r.overruns == 2u + 6u);
-    CHECK(r.shown == 2u * kMinute - 2u * 2u - 240u - 6u * 2u);
+    CHECK(r.overruns == 6u + 6u);
+    CHECK(r.shown == 2u * kMinute - 6u * 2u - 120u - 6u * 2u);
     CHECK(g.max_extra_cap() == 3u);
   }
   CASE("fight.wholly_late_at_every_third_tick_steps_down");
@@ -3044,17 +3082,25 @@ void TestGuardLatePatterns() {
     const FightTotals r = RunFight(g, kMinute, ReportOrder::kPacingFirst, [](uint32_t t, uint32_t extra) {
       return BatchFate{t % 3u == 0u ? 0u : extra, 0.0};
     });
-    CHECK(r.overruns <= 60u);
+    CHECK(r.overruns <= 80u);
     CHECK(r.overruns >= 6u);  // it still tries again
   }
-  CASE("fight.three_wholly_late_ticks_in_eight");
+  CASE("fight.six_wholly_late_ticks_in_sixteen");
   {
-    CHECK(StepsDown({true, false, true, false, true}));
-    CHECK(StepsDown({true, false, false, true, false, false, false, true}));          // the first and the eighth
-    CHECK(!StepsDown({true, false, false, true, false, false, false, false, true}));  // the first and the ninth
-    CHECK(!StepsDown({true, false, false, false, true, false, false, false}));        // two in eight
+    const auto pattern = [](std::initializer_list<int> late, int ticks) {
+      BudgetGuard g;
+      for (int i = 0; i < ticks; ++i) {
+        const bool l = std::find(late.begin(), late.end(), i) != late.end();
+        g.NotePassPacing(3, l ? 0u : 3u, l ? 3u : 0u);
+      }
+      return g.max_extra_cap();
+    };
+    CHECK(pattern({0, 1, 2, 3, 4}, 16) == 3u);       // five
+    CHECK(pattern({0, 1, 2, 3, 4, 5}, 6) == 2u);     // six in a row
+    CHECK(pattern({0, 3, 6, 9, 12, 15}, 16) == 2u);  // the first and the sixteenth
+    CHECK(pattern({0, 3, 6, 9, 12, 16}, 17) == 3u);  // the first and the seventeenth
   }
-  CASE("fight.partly_late_ticks_need_a_streak");
+  CASE("fight.partly_late_ticks_now_and_then_cost_only_themselves");
   {
     // One of three pictures late at every third tick: stepping down would cost more pictures than it saves.
     BudgetGuard g;
@@ -3063,43 +3109,37 @@ void TestGuardLatePatterns() {
     });
     CHECK(r.shown == 3u * kMinute - kMinute / 3u);
   }
-  CASE("fight.what_counts_as_late_in_the_window");
+  CASE("fight.what_counts_in_the_window");
   {
-    // Partly late ticks do not count, even when a wholly late one follows.
+    // Pictures count, not ticks: a third of a tick's pictures is a third of a wholly late tick.
     BudgetGuard partly;
-    for (int i = 0; i < 2; ++i) {
-      partly.NotePassPacing(3, 2, 1);
-      partly.NotePassPacing(3, 3, 0);
-    }
-    partly.NotePassPacing(3, 0, 3);
+    for (int i = 0; i < 4; ++i) partly.NotePassPacing(3, 0, 3);
+    for (int i = 0; i < 3; ++i) partly.NotePassPacing(3, 2, 1);
     CHECK(partly.max_extra_cap() == 3u);
+    partly.NotePassPacing(3, 2, 1);
+    CHECK(partly.max_extra_cap() == 2u);
     // Late ticks with a single pass have their own cooldown and do not count.
     BudgetGuard single;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 5; ++i) {
       single.NotePassPacing(1, 0, 1);
       single.NotePassPacing(1, 1, 0);
     }
     single.NotePassPacing(3, 0, 3);
     CHECK(single.max_extra_cap() == 3u);
-    // A step down starts the window again: at two passes, one clean tick and one late tick are no second step.
+    // A step down starts the window again: at two passes, one shown tick and five late ones are no second step.
     BudgetGuard again;
-    for (int i = 0; i < 2; ++i) {
-      again.NotePassPacing(3, 0, 3);
-      again.NotePassPacing(3, 3, 0);
-    }
-    again.NotePassPacing(3, 0, 3);
+    for (int i = 0; i < 6; ++i) again.NotePassPacing(3, 0, 3);
     CHECK(again.max_extra_cap() == 2u);
     again.NotePassPacing(2, 2, 0);
-    again.NotePassPacing(2, 0, 2);
+    for (int i = 0; i < 5; ++i) again.NotePassPacing(2, 0, 2);
     CHECK(again.max_extra_cap() == 2u);
+    again.NotePassPacing(2, 0, 2);
+    CHECK(again.max_extra_cap() == 1u);
   }
   CASE("fight.a_new_scene_forgets_the_late_ticks");
   {
     BudgetGuard g;
-    for (int i = 0; i < 2; ++i) {
-      g.NotePassPacing(3, 0, 3);
-      g.NotePassPacing(3, 3, 0);
-    }
+    for (int i = 0; i < 5; ++i) g.NotePassPacing(3, 0, 3);
     g.OnSceneEnter();
     g.NotePassPacing(3, 0, 3);
     CHECK(g.max_extra_cap() == 3u);
@@ -3138,7 +3178,7 @@ void TestSceneSpan() {
   CASE("scene_span.rollbacks_do_not_make_the_guard_try_again");
   {
     // A minute of a fight on a GPU that never makes a multi-pass tick, a rollback every second (two swaps without a
-    // fight tick each). The guard is asked as the backends ask it. NOT a guard that starts over at every rollback: two
+    // fight tick each). The guard is asked as the backends ask it. NOT a guard that starts over at every rollback:
     // overrunning ticks after each of them.
     constexpr uint32_t kMinute = 3600;
     BudgetGuard g;
@@ -3172,7 +3212,7 @@ void TestSceneSpan() {
       g.ObserveReal(2.0);
     }
     CHECK(new_scenes == 1u);
-    CHECK(overruns <= 8u);
+    CHECK(overruns <= 13u);
     CHECK(overruns >= 4u);
   }
 }
