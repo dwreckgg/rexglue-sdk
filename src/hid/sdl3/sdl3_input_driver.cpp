@@ -43,7 +43,7 @@ namespace rex::hid::sdl3 {
 
 namespace {
 
-constexpr u32 kRumbleDurationMs = 0xFFFF;
+constexpr u32 kRumbleDurationMs = 250;
 constexpr size_t kMaxEventsBeforeFlush = 64;
 
 constexpr u8 kSubtypeGamepad = 0x01;

@@ -73,6 +73,15 @@ struct Device {
  */
 void MergeInto(rex::hid::PadState& dst, const rex::hid::PadState& src);
 
+/** Returns the opposites of the D-pad directions in `buttons`, and no other button. */
+u16 OppositeDirections(u16 buttons);
+
+/**
+ * Clears left and right when both are down, and up and down the same way. A console pad cannot
+ * send that, but a keyboard, a remap or two merged pads can.
+ */
+u16 CancelOppositeDirections(u16 buttons);
+
 /**
  * Returns whether a state is at rest. A state is at rest when no button, trigger or stick passes
  * its threshold.

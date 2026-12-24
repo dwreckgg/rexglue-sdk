@@ -16,6 +16,7 @@
 #include <rex/logging/log_category.h>
 #include "xam/categories.h"
 #include <rex/memory/mapped_ptr.h>
+#include <rex/savestate.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/types/status.h>
 #include <rex/types.h>
@@ -123,7 +124,7 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_STATE> i
   if (!input || actual_user_index >= rex::hid::IInputSystem::kMaxUsers) {
     return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
   }
-  auto result = input->GetState(actual_user_index);
+  auto result = ReadInputState(*input, actual_user_index, rex::savestate::IsGpuDiscardActive());
   if (!result) {
     return ToInputResult(result.error());
   }

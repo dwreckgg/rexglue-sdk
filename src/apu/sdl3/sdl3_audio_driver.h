@@ -12,7 +12,6 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -50,7 +49,6 @@ class SDL3AudioDriver final : public IAudioDriver {
   mutable std::mutex stream_mutex_;
   SDL_AudioStream* stream_ = nullptr;
   u32 channels_ = 0;
-  std::atomic<u32> device_channels_{0};
   AudioFill fill_;
   std::vector<f32> scratch_;
 };

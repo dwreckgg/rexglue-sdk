@@ -144,11 +144,13 @@ void BeginGpuDiscard() {
   if (TitleState* const state = g_state.load(std::memory_order_acquire)) {
     if (rex::gpu::IGraphicsControl* const graphics = state->GetGraphicsControl()) {
       graphics->BeginGpuDiscard();
+      detail::SetGpuDiscardActive(true);
     }
   }
 }
 
 void EndGpuDiscard() {
+  detail::SetGpuDiscardActive(false);
   if (!Enabled()) {
     return;
   }
@@ -174,6 +176,7 @@ GpuDiscardStats GetGpuDiscardStats() {
 
 void Disable() {
   detail::DisableCore(&LogDisableError);
+  detail::SetGpuDiscardActive(false);
   if (TitleState* const state = g_state.exchange(nullptr, std::memory_order_acq_rel)) {
     if (rex::gpu::IGraphicsControl* const graphics = state->GetGraphicsControl()) {
       const GpuDiscardStats final_stats = graphics->GetGpuDiscardStats();

@@ -46,6 +46,11 @@ constexpr rex::u32 kPeriodFrames = rex::apu::kAudioChannelSamples;
 struct FakeDevice {
   std::atomic<bool> lost{false};
   std::atomic<bool> stereo_only{false};
+  /** What the driver reports for the device under the open stream, 0 for unknown. */
+  std::atomic<rex::u32> reported{0};
+  /** When not 0, every open sets the report back to this count. */
+  std::atomic<rex::u32> reported_at_open{0};
+  std::atomic<bool> refuse_open{false};
   std::atomic<rex::u32> opens{0};
   std::atomic<rex::u32> closes{0};
   std::atomic<rex::u32> wanted{0};
@@ -56,6 +61,9 @@ struct FakeDevice {
   void Reset() {
     lost = false;
     stereo_only = false;
+    reported = 0;
+    reported_at_open = 0;
+    refuse_open = false;
     opens = 0;
     closes = 0;
     wanted = 0;
@@ -87,7 +95,7 @@ class FakeDriver final : public rex::apu::IAudioDriver {
   rex::Result<rex::u32> OpenDevice(rex::u32 wanted, rex::apu::AudioFill fill) override {
     ++g_device.opens;
     g_device.wanted = wanted;
-    if (g_device.lost) {
+    if (g_device.lost || g_device.refuse_open) {
       return rex::Err<rex::u32>(rex::ErrorCategory::kPlatform, "no device");
     }
     const rex::u32 channels = g_device.stereo_only ? 2u : wanted;
@@ -97,11 +105,20 @@ class FakeDriver final : public rex::apu::IAudioDriver {
     });
     return channels;
   }
+  rex::Result<rex::u32> OpenDeviceWithMode(rex::u32 wanted, bool allow_stereo_fallback,
+                                           rex::apu::AudioFill fill) override {
+    if (g_device.reported_at_open != 0) {
+      g_device.reported = g_device.reported_at_open.load();
+    }
+    const bool stereo = g_device.reported == 1 || g_device.reported == 2;
+    return OpenDevice(allow_stereo_fallback && stereo ? 2u : wanted, std::move(fill));
+  }
   void CloseDevice() override {
     ++g_device.closes;
     g_device.pull.Close();
   }
   bool IsDeviceLost() const override { return g_device.lost; }
+  rex::u32 GetDeviceChannels() const override { return g_device.reported; }
 };
 
 std::unique_ptr<rex::IDriver> CreateFake() {
@@ -480,6 +497,95 @@ REX_TEST_CASE("lost device keeps crediting", "[apu]") {
     (void)g_device.Take();
     CHECK(WaitFor([&] { return g_device.GetBlockCount() >= 5; }));
     audio.CloseStream(*stream);
+  });
+}
+
+REX_TEST_CASE("the stream follows a new default device between surround and stereo", "[apu]") {
+  Run({{"apu.driver", "fake"}}, [](rex::apu::IAudioSystem& audio) {
+    std::atomic<int> played{0};
+    auto stream = audio.OpenStream([&played] { ++played; });
+    REQUIRE(stream);
+    Feeder feeder(audio, *stream, Constant(0.2f));
+    REQUIRE(WaitFor([&] { return g_device.GetBlockCount() >= 5; }));
+    REQUIRE(audio.GetOutputChannels() == 6);
+    REQUIRE(g_device.opens == 1);
+    g_device.reported = 6;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    REQUIRE(g_device.opens == 1);
+
+    // Well under the second that a lost device waits.
+    g_device.reported = 2;
+    REQUIRE(WaitFor([&] { return g_device.opens == 2; }, 500));
+    CHECK(WaitFor([&] { return audio.GetOutputChannels() == 2; }));
+    CHECK(g_device.closes == 1);
+    (void)g_device.Take();
+    REQUIRE(WaitFor([&] { return g_device.GetBlockCount() >= 30; }));
+    bool folded = false;
+    for (const Block& block : g_device.Take()) {
+      REQUIRE(block.size() == static_cast<size_t>(2) * kPeriodFrames);
+      folded = folded || Near(At(block, 2, 0, 100), 0.2f * 2.41421356f * 0.58578644f, 1e-3f);
+    }
+    CHECK(folded);
+
+    g_device.reported = 8;
+    REQUIRE(WaitFor([&] { return g_device.opens == 3; }, 500));
+    CHECK(WaitFor([&] { return audio.GetOutputChannels() == 6; }));
+    const int before = played;
+    CHECK(WaitFor([&] { return played >= before + 20; }));
+    CHECK(g_device.opens == 3);
+    audio.CloseStream(*stream);
+  });
+}
+
+REX_TEST_CASE("a new default device keeps crediting while it does not open", "[apu]") {
+  Run({{"apu.driver", "fake"}}, [](rex::apu::IAudioSystem& audio) {
+    g_device.reported = 6;
+    std::atomic<int> played{0};
+    auto stream = audio.OpenStream([&played] { ++played; });
+    REQUIRE(stream);
+    Feeder feeder(audio, *stream, Constant(0.2f));
+    REQUIRE(WaitFor([&] { return played >= 10; }));
+
+    g_device.refuse_open = true;
+    g_device.reported = 2;
+    REQUIRE(WaitFor([&] { return g_device.closes == 1; }, 500));
+    const int before = played;
+    CHECK(WaitFor([&] { return played >= before + 60; }));
+    CHECK(audio.GetOutputChannels() == 2);
+
+    g_device.refuse_open = false;
+    const rex::u32 opens = g_device.opens;
+    CHECK(WaitFor([&] { return g_device.opens > opens; }, 4000));
+    (void)g_device.Take();
+    CHECK(WaitFor([&] { return g_device.GetBlockCount() >= 5; }));
+    audio.CloseStream(*stream);
+  });
+}
+
+REX_TEST_CASE("a chosen speaker mode keeps its stream on a new default device", "[apu]") {
+  for (const char* mode : {"stereo", "surround"}) {
+    CAPTURE(mode);
+    Run({{"apu.driver", "fake"}, {"apu.speakers", mode}}, [](rex::apu::IAudioSystem&) {
+      REQUIRE(g_device.opens == 1);
+      for (const rex::u32 reported : {6u, 2u, 8u}) {
+        g_device.reported = reported;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(g_device.opens == 1);
+      }
+    });
+  }
+}
+
+REX_TEST_CASE("a device that opens with other channels than it reports is reopened once", "[apu]") {
+  Run({{"apu.driver", "fake"}}, [](rex::apu::IAudioSystem& audio) {
+    g_device.reported_at_open = 6;
+    for (int i = 0; i < 10; ++i) {
+      g_device.reported = 2;
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    // The second open is the one try, it got 6 channels again.
+    CHECK(g_device.opens == 2);
+    CHECK(audio.GetOutputChannels() == 6);
   });
 }
 

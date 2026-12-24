@@ -13,8 +13,11 @@
 #include "input_harness.h"
 #include "../ui/ui_harness.h"
 
+#include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -49,6 +52,36 @@ class WarningSink final : public rex::log::ILogSink {
   std::mutex mutex_;
   std::vector<std::string> lines_;
 };
+
+using rex::test_ui::DeliverKey;
+constexpr auto kKeyDown = rex::InputEvent::Type::kKeyDown;
+constexpr auto kKeyUp = rex::InputEvent::Type::kKeyUp;
+
+u16 ReadButtons(rex::hid::IInputSystem& input, u32 user = 0) {
+  auto reading = input.GetState(user);
+  REQUIRE(reading.has_value());
+  return reading->state.buttons;
+}
+
+/**
+ * The buttons of the read after `between`. A tap only counts for a game that reads often, so a try
+ * the PC held up for longer than that is made again.
+ */
+u16 ReadAfter(rex::hid::IInputSystem& input, const std::function<void()>& between) {
+  using Clock = std::chrono::steady_clock;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    ReadButtons(input);
+    const auto start = Clock::now();
+    ReadButtons(input);
+    between();
+    const u16 buttons = ReadButtons(input);
+    if (Clock::now() - start < std::chrono::milliseconds(200)) {
+      return buttons;
+    }
+  }
+  FAIL("the reads never came close enough together");
+  return 0;
+}
 
 }  // namespace
 
@@ -583,6 +616,308 @@ REX_TEST_CASE("a keyboard tap between two reads is a pad press", "[hid]") {
   CHECK(*input.TakePadPresses(0) == rex::hid::kPadA);
   CHECK(*input.TakePadPresses(0) == 0);
   app.Shutdown();
+}
+
+REX_TEST_CASE("opposite D-pad directions cancel before the title reads them", "[hid]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    const std::vector<std::pair<int, int>> cases = {
+        {kPadDPadLeft | kPadDPadRight, 0},
+        {kPadDPadUp | kPadDPadDown, 0},
+        {kPadDPadLeft | kPadDPadRight | kPadDPadUp, kPadDPadUp},
+        {kPadDPadUp | kPadDPadDown | kPadDPadRight, kPadDPadRight},
+        {kPadDPadLeft | kPadDPadUp, kPadDPadLeft | kPadDPadUp},
+        {kPadDPadRight | kPadDPadDown, kPadDPadRight | kPadDPadDown},
+        {0xF3FF, 0xF3F0},
+    };
+    for (const auto& [held, read] : cases) {
+      CAPTURE(held, read);
+      g_fake[0].states[1] = Buttons(static_cast<u16>(held));
+      g_fake[0].states[1].thumb_lx = 12000;
+      g_fake[0].states[1].left_trigger = 200;
+      auto reading = input.GetState(0);
+      REQUIRE(reading.has_value());
+      CHECK(reading->state.buttons == read);
+      CHECK(reading->state.thumb_lx == 12000);
+      CHECK(reading->state.left_trigger == 200);
+    }
+
+    auto* control = REX_INTERFACE(rex::netplay::IHidTitleControl);
+    REQUIRE(control != nullptr);
+    g_fake[0].states[1] = Buttons(kPadDPadLeft);
+    control->SetTestButtons(kPadDPadRight | kPadY);
+    CHECK(ReadButtons(input) == kPadY);
+    control->SetTestButtons(0);
+  });
+}
+
+REX_TEST_CASE("opposite D-pad directions from two pads and from a remap cancel", "[hid]") {
+  using namespace rex::hid;
+  Run(
+      "fake_a",
+      [](IInputSystem& input) {
+        g_fake[0].devices = {MakePad(1, 0), MakePad(2, 1)};
+        g_fake[0].states[1] = Buttons(kPadDPadLeft | kPadA);
+        g_fake[0].states[2] = Buttons(kPadDPadRight | kPadB);
+        CHECK(ReadButtons(input) == (kPadA | kPadB));
+        // One side let go: the other is there in the same read.
+        g_fake[0].states[1] = Buttons(0);
+        CHECK(ReadButtons(input) == (kPadDPadRight | kPadB));
+        // Both held on one pad and one of them on the other too: still a pair.
+        g_fake[0].states[1] = Buttons(kPadDPadLeft);
+        g_fake[0].states[2] = Buttons(kPadDPadLeft | kPadDPadRight);
+        CHECK(ReadButtons(input) == 0);
+
+        REQUIRE(input.GetSettings().pad_remap_p1.Set(std::string("DLeft=X")));
+        g_fake[0].states[2] = Buttons(kPadDPadRight | kPadX);
+        CHECK(ReadButtons(input) == kPadX);
+      },
+      true);
+}
+
+REX_TEST_CASE("opposite D-pad directions on the keyboard cancel for state and keystrokes",
+              "[hid]") {
+  using namespace rex::hid;
+  rex::test_ui::UIApp app;
+  app.input_drivers = "none";
+  REQUIRE(app.Start());
+  IInputSystem& input = app.GetInput();
+  REQUIRE(input.GetSettings().mnk_mode.Set(true));
+  REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "hid.keybind_dpad_left", "J"));
+  REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "hid.keybind_dpad_right", "H"));
+  DeliverKey(kKeyDown, rex::VirtualKey::kJ);
+  app.Pump();
+  CHECK(ReadButtons(input) == kPadDPadLeft);
+  DeliverKey(kKeyDown, rex::VirtualKey::kH);
+  app.Pump();
+  CHECK(ReadButtons(input) == 0);
+  CHECK_FALSE(input.GetKeystroke(0, KeystrokeSource::kPad).has_value());
+  DeliverKey(kKeyUp, rex::VirtualKey::kJ);
+  app.Pump();
+  CHECK(ReadButtons(input) == kPadDPadRight);
+  app.Shutdown();
+}
+
+REX_TEST_CASE("a button let go behind an overlay is still held back with its opposite down",
+              "[hid]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    input.AcquireUIBlock();
+    g_fake[0].states[1] = Buttons(kPadDPadLeft | kPadDPadRight);
+    CHECK(ReadButtons(input) == 0);
+    input.ReleaseUIBlock();
+    // Both were down when the overlay closed, so neither reaches the title before it is let go.
+    g_fake[0].states[1] = Buttons(kPadDPadLeft);
+    CHECK(ReadButtons(input) == 0);
+    g_fake[0].states[1] = Buttons(kPadDPadLeft | kPadDPadRight);
+    CHECK(ReadButtons(input) == kPadDPadRight);
+  });
+}
+
+REX_TEST_CASE("a pad tap between two state reads is pressed for one read", "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(kPadX);
+    CHECK(ReadAfter(input, [] { g_fake[0].presses[1] = kPadA | kPadB; }) ==
+          (kPadA | kPadB | kPadX));
+    CHECK(ReadButtons(input) == kPadX);
+    CHECK(ReadButtons(input) == kPadX);
+  });
+}
+
+REX_TEST_CASE("a keyboard tap between two state reads is pressed for one read", "[hid][tap]") {
+  using namespace rex::hid;
+  rex::test_ui::UIApp app;
+  app.input_drivers = "none";
+  REQUIRE(app.Start());
+  IInputSystem& input = app.GetInput();
+  REQUIRE(input.GetSettings().mnk_mode.Set(true));
+  CHECK(ReadAfter(input, [&] {
+          DeliverKey(kKeyDown, rex::VirtualKey::kSpace);
+          DeliverKey(kKeyUp, rex::VirtualKey::kSpace);
+          app.Pump();
+        }) == kPadA);
+  CHECK(ReadButtons(input) == 0);
+  app.Shutdown();
+}
+
+REX_TEST_CASE("a press held across the read is not a second press", "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(0);
+    CHECK(ReadAfter(input, [] {
+            g_fake[0].presses[1] = kPadA;
+            g_fake[0].states[1] = Buttons(kPadA);
+          }) == kPadA);
+    CHECK(ReadButtons(input) == kPadA);
+    g_fake[0].states[1] = Buttons(0);
+    CHECK(ReadButtons(input) == 0);
+    CHECK(ReadButtons(input) == 0);
+  });
+}
+
+REX_TEST_CASE("another reader does not use up the title's tap", "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(0);
+    // An overlay reads on its own thread, and keystrokes, presses and raw reads are asked for.
+    std::vector<u16> seen;
+    CHECK(ReadAfter(input, [&] {
+            std::thread([&] {
+              seen.clear();
+              seen.push_back(ReadButtons(input));
+              g_fake[0].presses[1] = kPadA;
+              seen.push_back(ReadButtons(input));
+              seen.push_back(ReadButtons(input));
+            }).join();
+            (void)input.GetKeystroke(0, KeystrokeSource::kPad);
+            CHECK(input.TakePadPresses(0) == kPadA);
+            REQUIRE(REX_INTERFACE(rex::netplay::IHidTitleControl) != nullptr);
+            (void)REX_INTERFACE(rex::netplay::IHidTitleControl)->GetRawPadState(0);
+          }) == kPadA);
+    CHECK(seen == std::vector<u16>{0, kPadA, 0});
+    CHECK(ReadButtons(input) == 0);
+  });
+}
+
+REX_TEST_CASE("a peek shows what is down and leaves the tap", "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(kPadX);
+    CHECK(ReadAfter(input, [&] {
+            g_fake[0].presses[1] = kPadA;
+            auto peek = input.PeekState(0);
+            REQUIRE(peek.has_value());
+            CHECK(peek->state.buttons == kPadX);
+          }) == (kPadA | kPadX));
+    CHECK(ReadButtons(input) == kPadX);
+  });
+}
+
+REX_TEST_CASE("a tap an overlay swallowed never reaches the title", "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(0);
+    // Made behind the overlay, with and without a read by the title before it closes.
+    CHECK(ReadAfter(input, [&] {
+            input.AcquireUIBlock();
+            g_fake[0].presses[1] = kPadA;
+            input.ReleaseUIBlock();
+          }) == 0);
+    CHECK(ReadAfter(input, [&] {
+            input.AcquireUIBlock();
+            g_fake[0].presses[1] = kPadA;
+            CHECK(ReadButtons(input) == 0);
+            input.ReleaseUIBlock();
+          }) == 0);
+    // Made just before the overlay opened.
+    CHECK(ReadAfter(input, [&] {
+            g_fake[0].presses[1] = kPadA;
+            CHECK(input.TakePadPresses(0) == kPadA);
+            input.AcquireUIBlock();
+            input.ReleaseUIBlock();
+          }) == 0);
+    // Made while the slot was held neutral.
+    auto* control = REX_INTERFACE(rex::netplay::IHidTitleControl);
+    REQUIRE(control != nullptr);
+    CHECK(ReadAfter(input, [&] {
+            control->SetUserNeutralHold(0, true);
+            g_fake[0].presses[1] = kPadA;
+            control->SetUserNeutralHold(0, false);
+          }) == 0);
+    // A hold that is said again without a change takes nothing.
+    CHECK(ReadAfter(input, [&] {
+            g_fake[0].presses[1] = kPadA;
+            control->SetUserNeutralHold(0, false);
+          }) == kPadA);
+  });
+}
+
+REX_TEST_CASE("a tap from before the window lost focus never reaches the title", "[hid][tap]") {
+  using namespace rex::hid;
+  rex::test_ui::UIApp app;
+  app.input_drivers = "fake_a";
+  REQUIRE(app.Start());
+  g_fake[0].devices = {MakePad(1, 0)};
+  g_fake[0].states[1] = Buttons(0);
+  IInputSystem& input = app.GetInput();
+  REQUIRE(input.GetSettings().mnk_mode.Set(true));
+  CHECK(ReadAfter(input, [&] {
+          DeliverKey(kKeyDown, rex::VirtualKey::kSpace);
+          DeliverKey(kKeyUp, rex::VirtualKey::kSpace);
+          g_fake[0].presses[1] = kPadB;
+          app.Pump();
+          // Another reader has already fetched the presses from the devices.
+          CHECK(input.TakePadPresses(0) == (kPadA | kPadB));
+          rex::test_ui::DeliverFocus(false);
+          app.Pump();
+        }) == 0);
+  rex::test_ui::DeliverFocus(true);
+  app.Pump();
+  CHECK(ReadButtons(input) == 0);
+  app.Shutdown();
+}
+
+REX_TEST_CASE("the key that closed a menu is no tap", "[hid][tap]") {
+  using namespace rex::hid;
+  rex::test_ui::UIApp app;
+  app.input_drivers = "none";
+  REQUIRE(app.Start());
+  IInputSystem& input = app.GetInput();
+  REQUIRE(input.GetSettings().mnk_mode.Set(true));
+  auto* control = REX_INTERFACE(rex::netplay::IHidTitleControl);
+  REQUIRE(control != nullptr);
+  CHECK(ReadAfter(input, [&] {
+          DeliverKey(kKeyDown, rex::VirtualKey::kSpace);
+          app.Pump();
+          control->HoldKeysDownNow();
+        }) == 0);
+  DeliverKey(kKeyUp, rex::VirtualKey::kSpace);
+  app.Pump();
+  CHECK(ReadButtons(input) == 0);
+  app.Shutdown();
+}
+
+REX_TEST_CASE("a tap goes through the remap, the guide setting and the held opposite",
+              "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(0);
+    CHECK(ReadAfter(input, [] { g_fake[0].presses[1] = kPadGuide | kPadA; }) == kPadA);
+    REQUIRE(input.GetSettings().pad_remap_p1.Set(std::string("A=B,B=A")));
+    CHECK(ReadAfter(input, [] { g_fake[0].presses[1] = kPadA; }) == kPadB);
+
+    // A direction held now wins over a tap of its opposite that is over.
+    g_fake[0].states[1] = Buttons(kPadDPadRight);
+    CHECK(ReadAfter(input, [] { g_fake[0].presses[1] = kPadDPadLeft | kPadDPadUp; }) ==
+          (kPadDPadRight | kPadDPadUp));
+  });
+}
+
+REX_TEST_CASE("a tap from a time the title did not read is forgotten", "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(0);
+    CHECK(ReadButtons(input) == 0);
+    g_fake[0].presses[1] = kPadA;
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK(ReadButtons(input) == 0);
+    CHECK(ReadButtons(input) == 0);
+    // The first read of a title that has just started.
+    g_fake[0].presses[1] = kPadA;
+    u16 first = 0xFFFF;
+    std::thread([&] { first = ReadButtons(input); }).join();
+    CHECK(first == 0);
+  });
 }
 
 REX_TEST_CASE("standalone left and right modifier keys bind independently and work with other keys",

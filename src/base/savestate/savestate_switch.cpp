@@ -19,6 +19,7 @@ constexpr size_t kMapSize = size_t(1) << 20;
 constexpr uint32_t kLockLimitMs = 1000;
 
 constinit std::atomic<bool> g_disabled{false};
+constinit std::atomic<bool> g_gpu_discard{false};
 
 }  // namespace
 
@@ -63,4 +64,16 @@ bool DisableCore(void (*error_line)(const char* text)) {
   return true;
 }
 
+void SetGpuDiscardActive(bool active) {
+  g_gpu_discard.store(active, std::memory_order_release);
+}
+
 }  // namespace rex::savestate::detail
+
+namespace rex::savestate {
+
+bool IsGpuDiscardActive() {
+  return detail::g_gpu_discard.load(std::memory_order_acquire);
+}
+
+}  // namespace rex::savestate
