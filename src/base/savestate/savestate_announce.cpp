@@ -3,10 +3,9 @@
  * t8-table-ruling.md).
  *
  * The announce keys a HOST pointer by the file page it reaches (ruling A7): the 4 GB view and the raw physical view
- * are the rows of memory_map_table.h, mapped at virtual_membase + row start from the row's file offset rounded down
- * to the allocation granularity (Memory::MapViews; savestate_test_space.h MapViewsAt). So the E0 view's host offset
- * comes out of the table, and a host pointer at guest 0xFFD00000 and up (where Memory::TranslateVirtual adds no
- * offset) is keyed by the page it really reaches, not by the generated code's rule (ledger 2239-2243). The raw
+ * are the rows of memory_map_table.h, mapped at virtual_membase + row start from the file offset map_table's
+ * ViewFileOffset gives (GuestAddressSpace::MapViews and savestate_test_space.h MapViewsAt call the same function). So
+ * the E0 view's one-page shift comes out of the table, with whatever part of it the host's page size allows. The raw
  * physical view is the table's last row, at virtual_membase + 0x100000000: Memory's physical_membase
  * (xmemory.cpp:172). virtual_membase is Map() + 1 MB (Enable places the map just below it).
  *
@@ -59,14 +58,16 @@ constinit thread_local uint8_t t_kind = 0;
 // in the record too (KindNameOfCurrentThread reads the record first).
 constinit thread_local const char* t_kind_name = nullptr;
 
-uint64_t GranularityMask() {
-  static const uint64_t mask = ~(uint64_t(rex::memory::GetAllocationGranularity()) - 1);
-  return mask;
+// The file offset the 0xE0000000 view is mapped at on this host.
+uint64_t EViewFileOffset() {
+  static const uint64_t offset = mt::ViewFileOffset(mt::kViews[7], rex::memory::GetPageSize());
+  return offset;
 }
 
 // The key of the page a host offset (from virtual_membase, below kHostSpan) reaches.
-// O(1) direct arithmetic matching map_table::kViews + allocation granularity rounding.
-inline uint32_t KeyOfHostOffsetWithMask(uint64_t offset, uint64_t gmask) {
+// O(1) direct arithmetic matching map_table::kViews; e_view is EViewFileOffset(), read once per range. The E view's last
+// page lies past the physical memory and on no heap; it takes page 0's key, as PageKey gives it (savestate_place.h).
+inline uint32_t KeyOfHostOffsetWithEView(uint64_t offset, uint64_t e_view) {
   if (__builtin_expect(offset < 0x7F000000ull, 1)) {
     return uint32_t(offset >> 12);
   }
@@ -88,12 +89,12 @@ inline uint32_t KeyOfHostOffsetWithMask(uint64_t offset, uint64_t gmask) {
   if (offset < 0xE0000000ull) {
     return uint32_t((offset - 0x20000000ull) >> 12);
   }
-  const uint64_t file = (0x100001000ull & gmask) + (offset - 0xE0000000ull);
+  const uint64_t file = e_view + (offset - 0xE0000000ull);
   return kPhysicalKeyFirst + uint32_t(((file - mt::kPhysicalFileBase) & (mt::kPhysicalSize - 1)) >> 12);
 }
 
 uint32_t KeyOfHostOffset(uint64_t offset) {
-  return KeyOfHostOffsetWithMask(offset, GranularityMask());
+  return KeyOfHostOffsetWithEView(offset, EViewFileOffset());
 }
 
 // The host range as offsets from virtual_membase: false when the switch is off, the range is empty, or it starts
@@ -143,9 +144,9 @@ void BeforeHostWriteSlow(const void* host_pointer, size_t length) {
     return;
   }
   uint8_t* const map = Map();
-  const uint64_t gmask = GranularityMask();
+  const uint64_t e_view = EViewFileOffset();
   for (uint64_t page = first >> 12; page <= last >> 12; page++) {
-    const uint32_t key = KeyOfHostOffsetWithMask(page << 12, gmask);
+    const uint32_t key = KeyOfHostOffsetWithEView(page << 12, e_view);
     if (std::atomic_ref<uint8_t>(map[key]).load(std::memory_order_acquire) == 0) {
       continue;  // not armed: nothing to copy (A8)
     }

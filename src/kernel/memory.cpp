@@ -390,8 +390,7 @@ bool GuestAddressSpace::Initialize() {
   file_name_ = rex::memory::CreateFileMappingName(kFileMappingPrefix);
 
   const size_t mapping_size =
-      rex::RoundUpNonZero(static_cast<size_t>(0x120000000ull) + system_allocation_granularity_,
-                          static_cast<size_t>(system_allocation_granularity_));
+      static_cast<size_t>(rex::memory::map_table::SectionSize(system_allocation_granularity_));
   mapping_ = rex::memory::CreateFileMappingHandle(file_name_, mapping_size,
                                                   rex::memory::PageAccess::kReadWrite, false);
   if (mapping_ == rex::memory::kFileMappingHandleInvalid) {
@@ -517,12 +516,12 @@ int GuestAddressSpace::MapViewsMac() {
   }
 
   u8* mapping_base = reinterpret_cast<u8*>(reserved_base);
-  u64 page_mask = ~static_cast<u64>(system_page_size_ - 1);
 
   for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
     size_t view_size = static_cast<size_t>(kViewRanges[n].virtual_address_end -
                                            kViewRanges[n].virtual_address_start + 1);
-    size_t file_offset = static_cast<size_t>(kViewRanges[n].target_address & page_mask);
+    size_t file_offset = static_cast<size_t>(
+        rex::memory::map_table::ViewFileOffset(kViewRanges[n], system_page_size_));
     void* target_address = mapping_base + kViewRanges[n].virtual_address_start;
     void* result = mmap(target_address, view_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
                         mapping_, file_offset);
@@ -547,12 +546,12 @@ int GuestAddressSpace::MapViewsMac() {
 
 int GuestAddressSpace::MapViews(u8* mapping_base) {
   REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));
-  u64 page_mask = ~static_cast<u64>(system_page_size_ - 1);
   for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
     views_.all_views[n] = reinterpret_cast<u8*>(rex::memory::MapFileView(
         mapping_, mapping_base + kViewRanges[n].virtual_address_start,
         kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1,
-        rex::memory::PageAccess::kReadWrite, kViewRanges[n].target_address & page_mask));
+        rex::memory::PageAccess::kReadWrite,
+        rex::memory::map_table::ViewFileOffset(kViewRanges[n], system_page_size_)));
     if (!views_.all_views[n]) {
       UnmapViews();
       return 1;

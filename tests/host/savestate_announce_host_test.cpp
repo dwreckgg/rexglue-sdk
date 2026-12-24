@@ -229,16 +229,17 @@ static void RunOff() {
   ss::Boundary(1);
   CHECK(MapAt(page) == 1, "precondition: the page is not armed");
   const uint64_t m0 = ss::MissCalls();
-  ss::g_on = 0;
+  CHECK(ss::g_armed_any != 0, "precondition: a page is watched and g_armed_any is 0");
+  ss::g_armed_any = 0;  // the switch BeforeHostWrite tests: no page watched
   ss::BeforeHostWrite(Host(page << 12), 4);
-  ss::g_on = 1;
-  CHECK(ss::MissCalls() == m0, "g_on 0: BeforeHostWrite reached the miss (MissCalls +%" PRIu64 ")",
+  ss::g_armed_any = 1;
+  CHECK(ss::MissCalls() == m0, "g_armed_any 0: BeforeHostWrite reached the miss (MissCalls +%" PRIu64 ")",
         ss::MissCalls() - m0);
-  CHECK(MapAt(page) == 1, "g_on 0: the map byte changed");
+  CHECK(MapAt(page) == 1, "g_armed_any 0: the map byte changed");
   ss::BeforeHostWrite(Host(page << 12), 4);
-  CHECK(ss::MissCalls() == m0 + 1, "g_on 1: MissCalls +%" PRIu64 ", want +1 (the positive control)",
+  CHECK(ss::MissCalls() == m0 + 1, "g_armed_any 1: MissCalls +%" PRIu64 ", want +1 (the positive control)",
         ss::MissCalls() - m0);
-  CHECK(MapAt(page) == 0, "g_on 1: the page was not copied (map byte %u)", unsigned(MapAt(page)));
+  CHECK(MapAt(page) == 0, "g_armed_any 1: the page was not copied (map byte %u)", unsigned(MapAt(page)));
   EndGroup();
 }
 
@@ -515,20 +516,28 @@ static void RunKeys() {
   }
   BeginGroup("d");
   const uint32_t phys_page = 0xA0200;  // physical 0x00200000
-  const uint32_t last_page = 0xBFFFF;  // the file page that host address virtual_membase + 0xFFFFF000 reaches
+  const uint32_t last_page = 0xBFFFF;  // the last physical page, which the E view reaches at guest 0xFFFFE000
   const uint32_t g_key = ss::PageKey(0xE0300000u);  // group g's page
-  PrepareAll({phys_page, last_page, g_key});
-  // The test space's own check (as T5's group d): virtual_membase + 0xFFFFF000 (a host pointer for guest
-  // 0xFFFFF000: Memory::TranslateVirtual adds no offset at >= 0xFFD00000) and physical_membase + 0x1FFFF000 are
-  // one byte of the file; and that page is not the one the guest rule keys 0xFFFFF000 to.
-  uint8_t* const last_host = g_space.virtual_membase + 0xFFFFF000ull;
+  const uint32_t range[] = {0xA0310, 0xA0311, 0xA0312, 0xA0313, 0xA0314};  // group g's range and its neighbours
+  PrepareAll({phys_page, last_page, g_key, range[0], range[1], range[2], range[3], range[4]});
+  // The test space's own check (as T5's group d): the host pointer of guest 0xFFFFE000 and physical_membase +
+  // 0x1FFFF000 are one byte of the file, and the guest rule gives the same page.
+  uint8_t* const last_host = Host(0xFFFFE000u);
   last_host[100] = 0xA5;
   CHECK(g_space.physical_membase[0x1FFFF000ull + 100] == 0xA5,
-        "precondition: virtual_membase + 0xFFFFF000 is not physical page 0x1FFFF");
-  CHECK(ss::PageKey(0xFFFFF000u) != last_page, "precondition: the guest rule gives the same key");
+        "precondition: the host pointer of guest 0xFFFFE000 is not physical page 0x1FFFF");
+  CHECK(ss::PageKey(0xFFFFE000u) == last_page, "precondition: PageKey(0xFFFFE000) = %05X, want %05X",
+        unsigned(ss::PageKey(0xFFFFE000u)), unsigned(last_page));
+  // Group g's page, the same way.
+  Host(0xE0300000u)[200] = 0x5C;
+  CHECK(g_space.physical_membase[0x00301000ull + 200] == 0x5C,
+        "precondition: the host pointer of guest 0xE0300000 is not physical page 0x00301");
   ss::Watch(phys_page, 1);
   ss::Watch(last_page, 1);
   ss::Watch(g_key, 1);
+  for (const uint32_t key : range) {
+    ss::Watch(key, 1);
+  }
   ss::Boundary(1);
   const PageBytes phys_before = Snap(phys_page);
   const PageBytes last_before = Snap(last_page);
@@ -548,21 +557,28 @@ static void RunKeys() {
   ss::BeforeHostWrite(last_host, 0);  // length 0 on an armed page: nothing (A8)
   CHECK(ss::MissCalls() == m1 && MapAt(last_page) == 1, "length 0 reached the miss (+%" PRIu64 ", map byte %u)",
         ss::MissCalls() - m1, unsigned(MapAt(last_page)));
-  rex::memory::store<uint32_t>(last_host + 32, 0xD1D2D3D4u);  // guest 0xFFFFF000's host pointer
+  rex::memory::store<uint32_t>(last_host + 32, 0xD1D2D3D4u);  // guest 0xFFFFE000's host pointer
   CHECK(ss::MissCalls() == m1 + 1 && MapAt(last_page) == 0,
-        "host pointer at guest 0xFFFFF000: MissCalls +%" PRIu64 ", map byte of %05X %u (want +1, 0)",
+        "host pointer at guest 0xFFFFE000: MissCalls +%" PRIu64 ", map byte of %05X %u (want +1, 0)",
         ss::MissCalls() - m1, unsigned(last_page), unsigned(MapAt(last_page)));
   EndGroup();
 
   BeginGroup("g");
-  // An E0 host pointer: guest 0xE0300000 plus the view's host offset (0x1000 on Windows, savestate_test_space.h
-  // HostOf, as memory_map_table.h's E row and the generated code have it) gives the key of its A0 alias.
+  // An E0 host pointer (savestate_test_space.h HostOf) gives the key of its A0 alias: guest 0xE0300000 is physical
+  // 0x00301000, so A0301.
   CHECK(g_key == 0xA0301, "precondition: PageKey(0xE0300000) = %05X, want A0301", unsigned(g_key));
   const uint64_t m2 = ss::MissCalls();
   rex::memory::store<uint32_t>(Host(0xE0300000u) + 8, 0xC5C6C7C8u);
   CHECK(ss::MissCalls() == m2 + 1 && MapAt(g_key) == 0,
         "E0 host pointer: MissCalls +%" PRIu64 ", map byte of %05X %u (want +1, 0)", ss::MissCalls() - m2,
         unsigned(g_key), unsigned(MapAt(g_key)));
+  // A range of three pages, as an item's vertices are written: exactly its pages, neither the one before nor the one
+  // after (guest 0xE0310010 + 0x2800: physical 0x00311, 0x00312, 0x00313).
+  ss::BeforeHostWrite(Host(0xE0310010u), 0x2800);
+  const int before = MapAt(range[0]), first = MapAt(range[1]), mid = MapAt(range[2]), last = MapAt(range[3]),
+            after = MapAt(range[4]);
+  CHECK(before == 1 && first == 0 && mid == 0 && last == 0 && after == 1,
+        "E0 range: map bytes of A0310..A0314 are %d %d %d %d %d, want 1 0 0 0 1", before, first, mid, last, after);
   EndGroup();
 
   // Both groups: the copies were the bytes from before the writes.
@@ -571,7 +587,7 @@ static void RunKeys() {
   BeginGroup("d");
   CHECK(loaded, "Load(1) refused");
   CHECK(Same(phys_page, phys_before), "physical pointer: Load(1) did not give the bytes from before the write");
-  CHECK(Same(last_page, last_before), "guest 0xFFFFF000's host pointer: Load(1) did not restore page %05X",
+  CHECK(Same(last_page, last_before), "guest 0xFFFFE000's host pointer: Load(1) did not restore page %05X",
         unsigned(last_page));
   EndGroup();
   BeginGroup("g");

@@ -528,29 +528,25 @@ static void GroupD(const Space& space) {
 
 static void GroupE(const Space& space) {
   BeginGroup("e");
-#if defined(_WIN32)
-  // V3: on Windows the generated code reaches 0xFFFFF000 at host base + 0x100000000, physical page 0.
+  // V3: the last E0 page lies one page past the physical memory, on no heap; its save pointer stays inside the view,
+  // on physical page 0 (savestate_place.h). The last page a store can reach is the one before it.
   uint8_t* last = ss::SavePtr(0xFFFFF000u);
   uint8_t* a0 = ss::SavePtr(0xA0000000u);
   CHECK(last && last == a0, "SavePtr(FFFFF000) = %p, SavePtr(A0000000) = %p", static_cast<void*>(last),
         static_cast<void*>(a0));
   const uint32_t k = 0x123;
-  uint8_t* guest = HostOf(space, 0xFFFFF000u + k);
+  uint8_t* guest = HostOf(space, 0xFFFFE000u + k);
   const bool committed = CommitPage(guest);
-  CHECK(committed, "precondition: the guest page of FFFFF000 could not be committed");
-  const uint64_t v = Pattern(0xFFFFF000u + k, 20);
+  CHECK(committed, "precondition: the guest page of FFFFE000 could not be committed");
+  const uint64_t v = Pattern(0xFFFFE000u + k, 20);
   if (committed) {
     Put(guest, v);
   }
-  uint8_t* save = ss::SavePtr(0xFFFFF000u + k);
+  uint8_t* save = ss::SavePtr(0xFFFFE000u + k);
   const bool readable = save && AccessOf(save) >= kRO;
   const uint64_t got = readable ? Get(save) : 0;
-  CHECK(readable && got == v, "wrote %016" PRIX64 " through HostOf(FFFFF123), SavePtr(FFFFF123) reads %016" PRIX64, v,
+  CHECK(readable && got == v, "wrote %016" PRIX64 " through HostOf(FFFFE123), SavePtr(FFFFE123) reads %016" PRIX64, v,
         got);
-#else
-  (void)space;
-  std::printf("e: no check off Windows (the last E0 page lies past the file there; no store reaches it)\n");
-#endif
   EndGroup();
 }
 

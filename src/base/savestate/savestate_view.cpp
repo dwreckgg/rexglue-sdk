@@ -17,6 +17,7 @@
 
 #include <rex/memory/virtual_memory.h>
 #include <rex/memory/map_table.h>
+#include <rex/memory/mapped_ptr.h>
 
 #include "savestate_place.h"
 
@@ -81,7 +82,7 @@ uint8_t* SavePtr(uint32_t guest_address) {
 // The fallback of design 6.9 (Wine and Proton, should a second view not behave there): for each host page of the
 // range, read its protection, raise it to read-write, copy, put the old protection back. No build turns it on and
 // nothing calls it: compiled by the host runner, never run. It writes through the guest view's host address, as the
-// generated code reaches it (on Windows, 0x1000 more from 0xE0000000 up: REX_RAW_ADDR, codegen init_h.inja).
+// product reaches it (detail::PhysicalHostOffset, mapped_ptr.h: none with 4 KB pages).
 bool WriteByRaisingProtection(uint32_t guest_address, const void* bytes, size_t length) {
   uint8_t* const base = g_virtual_membase;
   if (!base) {
@@ -92,11 +93,7 @@ bool WriteByRaisingProtection(uint32_t guest_address, const void* bytes, size_t 
   while (length) {
     const uint64_t page_end = (address | 0xFFF) + 1;
     const size_t chunk = size_t(page_end - address < length ? page_end - address : length);
-#if defined(_WIN32)
-    const uint64_t host_offset = address >= 0xE0000000u ? 0x1000u : 0u;
-#else
-    const uint64_t host_offset = 0;
-#endif
+    const uint64_t host_offset = rex::memory::detail::PhysicalHostOffset(uint32_t(address));
     uint8_t* const host = base + address + host_offset;
     uint8_t* const page = reinterpret_cast<uint8_t*>(uintptr_t(host) & ~uintptr_t(0xFFF));
     size_t query_length = 0x1000;

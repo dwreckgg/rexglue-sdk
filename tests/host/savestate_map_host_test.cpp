@@ -224,9 +224,6 @@ static void GroupD(const Space& space) {
       {"9x", 0x91234CDEu, 0x81234CDEu, 0x81234u},
       // E0 next-to-last page: physical 0x1FFFE234 + 0x1000 = 0x1FFFF234 -> key 0xBFFFF (no fold: 0xBFFFE).
       {"E0 next-to-last", 0xFFFFE234u, 0xBFFFF234u, 0xBFFFFu},
-      // E0 last page (P5's edge): the product reaches 0xFFFFF234 at host base + 0x100000234, which is the raw
-      // physical view's byte 0x234 on Windows, physical page 0's: key 0xA0000 (shown by the byte test below).
-      {"E0 last", 0xFFFFF234u, 0xA0000234u, 0xA0000u},
   };
   int index = 0;
   for (const KeyCase& c : cases) {
@@ -256,6 +253,9 @@ static void GroupD(const Space& space) {
     }
     index++;
   }
+  // E0 last page (P5's edge): it lies one page past the physical memory, on no heap, so no store reaches it and it is
+  // no byte's alias; its key is page 0's (R52), inside the table.
+  CHECK(ss::PageKey(0xFFFFF234u) == 0xA0000u, "PageKey(FFFFF234) is %05X, want A0000", ss::PageKey(0xFFFFF234u));
   // Outside every alias set: the address's own page.
   CHECK(ss::PageKey(0x00010000u) == 0x00010u, "PageKey(00010000) is %05X, want 00010", ss::PageKey(0x00010000u));
   CHECK(ss::PageKey(0x40000000u) == 0x40000u, "PageKey(40000000) is %05X, want 40000", ss::PageKey(0x40000000u));

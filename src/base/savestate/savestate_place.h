@@ -16,11 +16,9 @@
 namespace rex::savestate::detail {
 
 // Where a guest page's bytes live, as one number: for a physical row, the offset into the 512 MiB of physical
-// memory, taken modulo that size; otherwise the file offset. The modulo is the product's host layout on Windows:
-// the generated code reaches E0 address a at host base + a + 0x1000 (REX_PHYS_HOST_OFFSET, codegen init_h.inja),
-// so the last E0 page (0xFFFFF000) lands at base + 0x100000000, which is the raw physical view's byte 0: physical
-// page 0. Elsewhere that page lies past the file and no store reaches it, so treating it as page 0 there only arms
-// a byte no store tests.
+// memory, taken modulo that size; otherwise the file offset. The modulo is for the last E0 page (0xFFFFF000) alone: it
+// lies one page past the physical memory, on no heap (they end at 0xFFD00000), so no store reaches it, and treating it
+// as physical page 0 only keeps its key inside the table and arms a byte no store tests.
 struct Place {
   bool physical;
   uint64_t offset;

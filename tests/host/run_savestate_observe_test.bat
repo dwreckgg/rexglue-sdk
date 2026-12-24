@@ -12,7 +12,7 @@ call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools
 set "PATH=C:\Program Files\LLVM\bin;%PATH%"
 set "OUT=%TEMP%\rex_savestate_observe_test"
 if not exist "%OUT%" mkdir "%OUT%"
-set "FLAGS=/nologo /std:c++latest /EHsc /O2 -march=x86-64-v3 /DREX_SAVESTATE_STATIC /DREX_BUILDING_BASE -I "%~dp0..\..\src\base" -I "%~dp0..\..\thirdparty\simde" -I "%~dp0..\..\thirdparty\spdlog\include""
+set "FLAGS=/nologo /std:c++latest /EHsc /O2 -march=x86-64-v3 /DREX_SAVESTATE_STATIC /DREX_PHYSICAL_OFFSET_IN_CODE=0 /DREX_BUILDING_BASE -I "%~dp0..\..\src\base" -I "%~dp0..\..\thirdparty\simde" -I "%~dp0..\..\thirdparty\spdlog\include""
 clang-cl %FLAGS% /clang:-mno-vzeroupper -I "%~dp0..\..\include" /c "%~dp0..\..\src\base\savestate\savestate_miss.cpp" /Fo"%OUT%\savestate_miss.obj"
 if errorlevel 1 (
   echo BUILD FAILED
