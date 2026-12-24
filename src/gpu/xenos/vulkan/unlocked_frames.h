@@ -21,6 +21,7 @@
 #include <rex/gpu/unlocked/pairing.h>
 #include <rex/gpu/unlocked/pass_rules.h>
 #include <rex/gpu/unlocked/scene.h>
+#include <rex/platform/sync.h>
 #include <rex/types.h>
 #include <rex/xenos/state.h>
 #include "gpu/xenos/draw_state.h"
@@ -100,7 +101,10 @@ struct PassResult {
 PassResult MakePredicted(const Context& ctx, float t);
 
 bool HasPendingPresents();
-void WaitForRegisterWake(VulkanCommandProcessor& cp, std::chrono::milliseconds timeout);
+// Waits for the event or the timeout, in WAIT_REG_MEM and while the ring is empty, and presents each
+// slot that comes due meanwhile.
+void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_event,
+                         std::chrono::milliseconds timeout);
 
 void OnBeginSubmission(VulkanCommandProcessor& cp);
 bool HoldReclaim();

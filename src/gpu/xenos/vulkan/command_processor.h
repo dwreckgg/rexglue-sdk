@@ -286,6 +286,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void PrefetchFrameUploads() override;
   void OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool discarded = false) override;
   void WaitForRegisterWake(std::chrono::milliseconds timeout) override;
+  void WaitForWork(std::chrono::milliseconds timeout) override;
 
   bool IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
   bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;

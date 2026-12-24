@@ -12,10 +12,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <string_view>
 #include <thread>
+
+#include <rex/platform/sync.h>
 
 #include "fake_driver_context.h"
 #include "fake_title_context.h"
+#include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/null/null_xenos_graphics_driver.h"
 #include "test_memory.h"
 
@@ -24,6 +29,70 @@ namespace {
 struct Fixture {
   Fixture() { rex::test::ReleaseTestMemory(); }
   ~Fixture() { rex::test::ReleaseTestMemory(); }
+};
+
+struct ParkCounts {
+  std::atomic<int> parks{0};
+  std::atomic<int> longest_ms{0};
+  /** A park took the signal of the event that a kick sets. */
+  std::atomic<bool> took_the_kick{false};
+};
+
+/** Draws nothing and counts how its worker parks on an empty ring. */
+class ParkingCommandProcessor final : public rex::gpu::CommandProcessor {
+ public:
+  ParkingCommandProcessor(ParkCounts& counts, rex::gpu::XenosGraphicsDriverBase* driver,
+                          const rex::TitleInfo& info, rex::IPhysicalMemory& memory,
+                          rex::IPhysicalWriteWatch& watch, rex::IGuestInterrupts& interrupts)
+      : CommandProcessor(driver, info, memory, watch, interrupts), counts_(counts) {}
+
+  bool IssueSwap(rex::u32, rex::u32, rex::u32) override { return false; }
+
+ protected:
+  bool SetupContext() override { return true; }
+  void ShutdownContext() override {}
+  rex::gpu::Shader* LoadShader(rex::xenos::ShaderType, rex::u32, const rex::u32*,
+                               rex::u32) override {
+    return nullptr;
+  }
+  bool IssueDraw(rex::xenos::PrimitiveType, rex::u32, IndexBuffer*, bool) override {
+    return true;
+  }
+  bool IssueCopy() override { return true; }
+  void WaitForWork(std::chrono::milliseconds timeout) override {
+    ++counts_.parks;
+    if (timeout.count() > counts_.longest_ms) {
+      counts_.longest_ms = static_cast<int>(timeout.count());
+    }
+    if (!counts_.took_the_kick) {
+      constexpr auto kNoTime = std::chrono::milliseconds(0);
+      write_ptr_index_event_->Set();
+      CommandProcessor::WaitForWork(kNoTime);
+      // A vblank can set the event again in between, then the next park looks once more.
+      counts_.took_the_kick = rex::platform::Wait(write_ptr_index_event_.get(), false, kNoTime) ==
+                              rex::platform::WaitResult::kTimeout;
+    }
+    CommandProcessor::WaitForWork(timeout);
+  }
+
+ private:
+  ParkCounts& counts_;
+};
+
+class ParkingDriver final : public rex::gpu::XenosGraphicsDriverBase {
+ public:
+  std::string_view GetName() const override { return "parking"; }
+  rex::Result<void> SetSurface(const rex::NativeWindow&) override { return rex::Ok(); }
+  ParkCounts counts;
+
+ protected:
+  void CreateProvider(bool) override {}
+
+ private:
+  std::unique_ptr<rex::gpu::CommandProcessor> CreateCommandProcessor() override {
+    return std::make_unique<ParkingCommandProcessor>(counts, this, title_info_, *physical_memory_,
+                                                     *write_watch_, *guest_interrupts_);
+  }
 };
 
 }  // namespace
@@ -57,6 +126,30 @@ REX_TEST_CASE_METHOD(Fixture, "The command processor shuts down promptly while i
   const auto start = std::chrono::steady_clock::now();
   driver.DetachTitle();
   CHECK(std::chrono::steady_clock::now() - start < kShutdownBound);
+  driver.Shutdown();
+}
+
+REX_TEST_CASE_METHOD(Fixture, "The worker parks on an empty ring through WaitForWork", "[gpu]") {
+  rex::test::FakeTitleContext title(rex::test::GetTestMemory());
+  rex::test::FakeDriverContext context;
+  ParkingDriver driver;
+  REQUIRE(driver.Initialize(context));
+  REQUIRE(driver.AttachTitle(rex::TitleInfo{}, title, title, title));
+
+  const auto within_two_seconds = [](auto&& condition) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!condition()) {
+      if (std::chrono::steady_clock::now() - start > std::chrono::seconds(2)) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+  CHECK(within_two_seconds([&] { return driver.counts.parks >= 3; }));
+  CHECK(driver.counts.longest_ms == 5);
+  CHECK(within_two_seconds([&] { return driver.counts.took_the_kick.load(); }));
+  driver.DetachTitle();
   driver.Shutdown();
 }
 

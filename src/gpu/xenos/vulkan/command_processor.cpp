@@ -2864,10 +2864,19 @@ void VulkanCommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, boo
 
 void VulkanCommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
   if (unlocked::HasPendingPresents()) {  // unlocked: multi-slot pacing
-    unlocked::WaitForRegisterWake(*this, timeout);
+    unlocked::WaitForRegisterWake(*this, register_wait_wake_event_.get(), timeout);
     return;
   }
   CommandProcessor::WaitForRegisterWake(timeout);
+}
+
+void VulkanCommandProcessor::WaitForWork(std::chrono::milliseconds timeout) {
+  // unlocked: at 240 the third slot can fall between the guest vblank and the game's first kick.
+  if (unlocked::HasPendingPresents()) {
+    unlocked::WaitForRegisterWake(*this, write_ptr_index_event_.get(), timeout);
+    return;
+  }
+  CommandProcessor::WaitForWork(timeout);
 }
 
 bool VulkanCommandProcessor::AwaitHostQueueIdle() {

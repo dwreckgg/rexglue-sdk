@@ -369,6 +369,12 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   virtual void ReturnFromWait(bool is_memory = false, u32 address = 0, u32 attempt = 0);
   virtual void WaitForRegisterWake(std::chrono::milliseconds timeout);
 
+  /**
+   * Parks the worker while the ring is empty, until write_ptr_index_event_ (a kick, a queued
+   * function, the shutdown) or the timeout. A backend may do timed work of its own in here.
+   */
+  virtual void WaitForWork(std::chrono::milliseconds timeout);
+
   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
   virtual void OnPrimaryBufferEnd() {}
   /** Runs SharedMemory::PrefetchFrameUploads in an open submission when enabled. */

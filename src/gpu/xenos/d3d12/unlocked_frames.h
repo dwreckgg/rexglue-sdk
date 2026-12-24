@@ -97,7 +97,8 @@ PassResult MakePredicted(const Context& ctx, float t);
 // One fence read of the unit's fence. Value 0 (nothing submitted), or no fence yet, is complete.
 bool PassComplete(uint64_t fence_value);
 
-// Task 7: multi-slot pacing inside WAIT_REG_MEM (GPU command thread).
+// Task 7: multi-slot pacing inside WAIT_REG_MEM, and while the ring is empty (GPU command thread): waits for the event
+// or the timeout and presents each slot that comes due meanwhile.
 bool HasPendingPresents();
 void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_handle,
                          std::chrono::milliseconds timeout);

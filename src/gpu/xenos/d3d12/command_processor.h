@@ -259,6 +259,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   void PrefetchFrameUploads() override;
   void OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool discarded = false) override;
   void WaitForRegisterWake(std::chrono::milliseconds timeout) override;
+  void WaitForWork(std::chrono::milliseconds timeout) override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, u32 guest_address, const u32* host_address,
                      u32 dword_count) override;

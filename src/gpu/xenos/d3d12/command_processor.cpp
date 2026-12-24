@@ -2217,6 +2217,15 @@ void D3D12CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeou
   CommandProcessor::WaitForRegisterWake(timeout);
 }
 
+void D3D12CommandProcessor::WaitForWork(std::chrono::milliseconds timeout) {
+  // unlocked: at 240 the third slot can fall between the guest vblank and the game's first kick.
+  if (unlocked::HasPendingPresents()) {
+    unlocked::WaitForRegisterWake(*this, write_ptr_index_event_->GetNativeHandle(), timeout);
+    return;
+  }
+  CommandProcessor::WaitForWork(timeout);
+}
+
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
   if (GetD3D12Settings().submit_on_primary_buffer_end.Get() && submission_open_ &&
       CanEndSubmissionImmediately()) {

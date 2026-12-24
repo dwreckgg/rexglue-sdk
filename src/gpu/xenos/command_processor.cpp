@@ -497,8 +497,7 @@ void CommandProcessor::WorkerThreadMain() {
         constexpr int kWaitTimeMs = 5;
         {
           rex::savestate::WaitScope ss_wait(true);
-          rex::platform::Wait(write_ptr_index_event_.get(), true,
-                              std::chrono::milliseconds(kWaitTimeMs));
+          WaitForWork(std::chrono::milliseconds(kWaitTimeMs));
         }
         worker_waiting_.store(false, std::memory_order_release);
         write_ptr_index = write_ptr_index_.load(std::memory_order_acquire);
@@ -835,6 +834,10 @@ void CommandProcessor::ReturnFromWait(bool /*is_memory*/, u32 /*address*/, u32 /
 
 void CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
   rex::platform::Wait(register_wait_wake_event_.get(), false, timeout);
+}
+
+void CommandProcessor::WaitForWork(std::chrono::milliseconds timeout) {
+  rex::platform::Wait(write_ptr_index_event_.get(), true, timeout);
 }
 
 u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {

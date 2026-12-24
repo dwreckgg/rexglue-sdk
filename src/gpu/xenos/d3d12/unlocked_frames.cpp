@@ -4715,8 +4715,9 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
       const DWORD r = WaitForMultipleObjects(handle_count, handles, FALSE, rem_ms);
       CancelWaitableTimer(timer);
       if (r == WAIT_OBJECT_0) {
-        // Guest vblank woke the GPU thread: return immediately (zero added lag). Any remaining slot due before
-        // Real Frame N+1's IssueSwap (e.g. 240 fps slot 2 at 12.50 ms) is drained non-blockingly during Tick N+1.
+        // The guest vblank or a kick woke the GPU thread: return immediately (zero added lag). Any remaining slot due
+        // before Real Frame N+1's IssueSwap (e.g. 240 fps slot 2 at 12.50 ms) is drained non-blockingly during Tick
+        // N+1, or waited for here again while the ring is empty.
         DrainDuePresents(cp);
         return;
       }

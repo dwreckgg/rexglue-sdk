@@ -120,9 +120,6 @@ struct CpAccess {
     }
     add(cp.occlusion_query_readback_buffer_);
   }
-  static rex::platform::Event* WakeEvent(VulkanCommandProcessor& cp) {
-    return cp.register_wait_wake_event_.get();
-  }
   static void NotifyPredictedPresent(VulkanCommandProcessor& cp) {
     if (cp.graphics_system_) {
       cp.graphics_system_->NotifyPredictedPresent();
@@ -4829,11 +4826,11 @@ bool HasPendingPresents() {
   return s.pending_presents_active && s.pending.active && s.pending.next_idx < s.pending.count;
 }
 
-void WaitForRegisterWake(VulkanCommandProcessor& cp, std::chrono::milliseconds timeout) {
+void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_event,
+                         std::chrono::milliseconds timeout) {
   if (!Enabled() || g_finished) return;
   CountHook();
   UnitState& s = St();
-  rex::platform::Event* wake_event = CpAccess::WakeEvent(cp);
   if (!s.pending.active || !wake_event) {
     if (wake_event) {
       rex::platform::Wait(wake_event, false, timeout);
@@ -4883,7 +4880,8 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, std::chrono::milliseconds t
     const rex::platform::WaitResult wr =
         rex::platform::Wait(wake_event, false, std::chrono::milliseconds(slice_ms));
     if (wr == rex::platform::WaitResult::kSuccess) {
-      // Guest vblank woke the GPU thread: drain any due slots non-blockingly and return immediately.
+      // The guest vblank or a kick woke the GPU thread: drain any due slots non-blockingly and
+      // return immediately.
       DrainDuePresents(cp);
       return;
     }
