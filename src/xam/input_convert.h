@@ -16,6 +16,7 @@
 #include <rex/hid/input_system.h>
 #include <rex/xam/input.h>
 #include <rex/result.h>
+#include <rex/savestate.h>
 #include <rex/kernel/types/status.h>
 
 namespace rex::xam {
@@ -112,9 +113,8 @@ inline rex::kernel::X_RESULT TakeInputKeystroke(rex::hid::IInputSystem& input, u
   const bool want_keyboard = (flags & rex::xam::kXInputFlagKeyboard) != 0;
   const auto& settings = input.GetSettings();
   const bool keyboard_attached = want_keyboard && settings.mnk_passthrough.Get();
-  const u32 keyboard_slot = static_cast<u32>(
-      std::clamp(settings.mnk_user_index.Get(), 0,
-                 static_cast<i32>(rex::hid::IInputSystem::kMaxUsers - 1)));
+  const u32 keyboard_slot = static_cast<u32>(std::clamp(
+      settings.mnk_user_index.Get(), 0, static_cast<i32>(rex::hid::IInputSystem::kMaxUsers - 1)));
   for (u32 candidate = first; candidate < last; ++candidate) {
     if (want_gamepad && input.PeekState(candidate)) {
       return rex::kernel::X_ERROR_EMPTY;
@@ -128,11 +128,11 @@ inline rex::kernel::X_RESULT TakeInputKeystroke(rex::hid::IInputSystem& input, u
 
 /**
  * Reads a user's pad for the title. A frame that a rollback runs again takes its recorded input, so
- * `rerun` leaves a short press for the next new frame.
+ * a read in it leaves a short press for the next new frame.
  */
 inline Result<rex::hid::IInputSystem::PadReading> ReadInputState(rex::hid::IInputSystem& input,
-                                                                 u32 user, bool rerun) {
-  return rerun ? input.PeekState(user) : input.GetState(user);
+                                                                 u32 user) {
+  return rex::savestate::IsGpuDiscardActive() ? input.PeekState(user) : input.GetState(user);
 }
 
 /**

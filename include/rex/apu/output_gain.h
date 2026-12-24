@@ -109,7 +109,17 @@ class OutputGain {
       }
     }
     for (size_t frame = 0; frame < frames; ++frame) {
-      const f32 factor = gain * std::max(target, start + step * static_cast<f32>(frame + 1));
+      f32 peak = 0.0f;
+      for (u32 channel = 0; channel < channels; ++channel) {
+        peak = std::max(peak, std::fabs(samples[frame * channels + channel]));
+      }
+      const f32 scaled = peak * gain;
+      f32 reduction = std::max(target, start + step * static_cast<f32>(frame + 1));
+      if (scaled > kCeiling) {
+        // The line is only as exact as its start, too coarse for a sample far out of range.
+        reduction = std::min(reduction, kCeiling / scaled);
+      }
+      const f32 factor = gain * reduction;
       for (u32 channel = 0; channel < channels; ++channel) {
         samples[frame * channels + channel] *= factor;
       }

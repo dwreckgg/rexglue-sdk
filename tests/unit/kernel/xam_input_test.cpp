@@ -17,6 +17,8 @@
 #include "../ui/ui_harness.h"
 #include "xam/input_convert.h"
 
+#include <rex/savestate.h>
+
 namespace {
 
 template <typename T>
@@ -120,7 +122,9 @@ REX_TEST_CASE("a short press stays for the state read of a new frame",
     g_fake[0].devices = {MakePad(1, 0)};
     g_fake[0].states[1] = Buttons(0);
     const auto read = [&](bool rerun) {
-      auto reading = rex::xam::ReadInputState(input, 0, rerun);
+      rex::savestate::detail::SetGpuDiscardActive(rerun);
+      auto reading = rex::xam::ReadInputState(input, 0);
+      rex::savestate::detail::SetGpuDiscardActive(false);
       REQUIRE(reading.has_value());
       return reading->state.buttons;
     };

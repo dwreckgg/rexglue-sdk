@@ -728,6 +728,29 @@ REX_TEST_CASE("a pad tap between two state reads is pressed for one read", "[hid
   });
 }
 
+REX_TEST_CASE("a tap of a pad that was unplugged is gone when a pad is plugged in", "[hid][tap]") {
+  using namespace rex::hid;
+  Run("fake_a", [](IInputSystem& input) {
+    const auto plug = [&](std::vector<PadDevice> devices) {
+      g_fake[0].devices = std::move(devices);
+      g_fake[0].revision++;
+      std::ignore = input.PeekState(0);
+    };
+    g_fake[0].states[1] = Buttons(0);
+    plug({MakePad(1, 0)});
+    const auto tap = [&] {
+      g_fake[0].presses[1] = kPadA;
+      std::ignore = input.PeekState(0);
+    };
+    CHECK(ReadAfter(input, tap) == kPadA);
+    CHECK(ReadAfter(input, [&] {
+            tap();
+            plug({});
+            plug({MakePad(1, 0)});
+          }) == 0);
+  });
+}
+
 REX_TEST_CASE("a keyboard tap between two state reads is pressed for one read", "[hid][tap]") {
   using namespace rex::hid;
   rex::test_ui::UIApp app;
