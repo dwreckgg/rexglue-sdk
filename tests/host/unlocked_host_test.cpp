@@ -2523,7 +2523,9 @@ void TestBatch4() {
     g2.NoteSubmittedExtra(3);
     for (int i = 0; i < 6; ++i) g2.NoteHoldWait(2.0);
     CHECK(g2.max_extra_cap() == 2u);
-    g2.NoteSubmittedExtra(2);  // nothing shown at 2 yet: one wait is enough
+    g2.NoteSubmittedExtra(2);
+    for (int i = 0; i < 5; ++i) g2.NoteHoldWait(2.0);
+    CHECK(g2.max_extra_cap() == 2u);
     g2.NoteHoldWait(2.0);
     CHECK(g2.max_extra_cap() == 1u);
     // Backoff after 2nd overrun is 4 << 1 = 8 ticks -> recovers 1 -> 2 and re-arms 4 ticks -> recovers 2 -> 3.
@@ -2808,6 +2810,8 @@ void TestBatch4() {
     CHECK(g.max_extra_cap() == 2u);
     CHECK(g.cooldown() == 0u);
     CHECK(g.AllowedExtraPasses(3) == 2u);
+    for (int i = 0; i < 5; ++i) g.NotePassPacing(2, 0, 2);
+    CHECK(g.max_extra_cap() == 2u);
     g.NotePassPacing(2, 0, 2);
     CHECK(g.max_extra_cap() == 1u);
     CHECK(g.cooldown() == 0u);
@@ -2934,18 +2938,18 @@ void TestGuardOverAFight() {
   }
   CASE("fight.late_at_every_multi_pass_tick_steps_down_as_before");
   {
-    // Six wholly late ticks at 3 passes are a third of the window, one at 2 passes confirms it, and then a probe after
-    // 240, 480 and 600, 600 ... ticks at one pass.
+    // Six wholly late ticks at 3 passes are a third of the window, six more at 2 passes, and then a probe of one tick
+    // after 240, 480 and 600, 600 ... ticks at one pass.
     for (const ReportOrder order : {ReportOrder::kPacingFirst, ReportOrder::kHoldWaitFirst}) {
       BudgetGuard late_only;
       const FightTotals r = RunFight(late_only, kMinute, order, [](uint32_t, uint32_t extra) {
         return BatchFate{extra > 1u ? 0u : extra, 0.0};
       });
-      CHECK(r.overruns <= 13u);
-      CHECK(r.overruns >= 9u);  // it still tries again
+      CHECK(r.overruns <= 18u);
+      CHECK(r.overruns >= 14u);  // it still tries again
       // The back-off grows: each wait is at least as long as the one before, up to the 10 s limit.
-      bool grows = r.overrun_ticks.size() >= 9u;
-      for (size_t i = 8; i < r.overrun_ticks.size(); ++i) {
+      bool grows = r.overrun_ticks.size() >= 14u;
+      for (size_t i = 13; i < r.overrun_ticks.size(); ++i) {
         grows = grows && r.overrun_ticks[i] - r.overrun_ticks[i - 1] >= r.overrun_ticks[i - 1] - r.overrun_ticks[i - 2];
       }
       CHECK(grows);
@@ -2957,9 +2961,26 @@ void TestGuardOverAFight() {
       const FightTotals h = RunFight(late_and_held, kMinute, order, [](uint32_t, uint32_t extra) {
         return extra > 1u ? BatchFate{0u, 3.0} : BatchFate{extra, 0.0};
       });
-      // Each wait delays a real picture: three of them at 3 passes, not six, then one at 2; the next try is 240 ticks on.
-      CHECK(h.overrun_ticks.size() >= 5u && h.overrun_ticks[3] == 3u && h.overrun_ticks[4] == 244u);
-      CHECK(h.overruns <= 10u);
+      // Each wait delays a real picture: three of them at 3 passes, not six, and three at 2; the next try is 240 ticks on.
+      CHECK(h.overrun_ticks.size() >= 7u && h.overrun_ticks[5] == 5u && h.overrun_ticks[6] == 246u);
+      CHECK(h.overruns <= 12u);
+    }
+  }
+  CASE("fight.a_hitch_of_four_ticks_keeps_two_passes");
+  {
+    // Ample headroom, and every 10 s four ticks in a row that miss everything and are waited for. The first three take
+    // the third pass away. NOT a guard that lets the fourth take the second one too: 240 of 600 ticks at one pass.
+    for (const ReportOrder order : {ReportOrder::kPacingFirst, ReportOrder::kHoldWaitFirst}) {
+      BudgetGuard g;
+      uint32_t at_one = 0;
+      const FightTotals r = RunFight(g, kMinute, order, [&](uint32_t t, uint32_t extra) {
+        at_one += extra == 1u;
+        const uint32_t at = t % kTenSeconds;
+        return at >= 300u && at < 304u ? BatchFate{0u, 3.0} : BatchFate{extra, 0.0};
+      });
+      CHECK(at_one == 0u);
+      CHECK(r.overruns == 24u);
+      CHECK(double(r.shown) >= 0.9 * double(3u * kMinute));
     }
   }
   CASE("fight.three_passes_never_fit_two_do");
@@ -3212,7 +3233,7 @@ void TestSceneSpan() {
       g.ObserveReal(2.0);
     }
     CHECK(new_scenes == 1u);
-    CHECK(overruns <= 13u);
+    CHECK(overruns <= 18u);
     CHECK(overruns >= 4u);
   }
 }

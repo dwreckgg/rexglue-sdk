@@ -249,8 +249,8 @@ class BudgetGuard {
  private:
   // One report about a tick with `count` passes, `missed` of its pictures not shown. Returns whether the guard stepped
   // down: when a third of the pictures of the last kMissWindow reports was missed, since three passes with one picture
-  // missed at every tick show no more than two passes do. A tick that shows nothing at a cap no picture has confirmed
-  // yet (just lowered, or just raised) steps down at once, so a GPU that never makes it is not tried for a whole window.
+  // missed at every tick show no more than two passes do. A tick that shows nothing at a cap that was just raised and
+  // that no picture has confirmed yet steps down at once, so a GPU that never makes it is not tried for a whole window.
   bool NoteMisses(uint32_t count, uint32_t missed) {
     if (count > max_extra_cap_) return false;  // submitted before the last step down: already charged
     const uint8_t share = uint8_t(missed * kAllMissed / count);
@@ -283,7 +283,8 @@ class BudgetGuard {
     if (multi_backoff_level_ < 4u) ++multi_backoff_level_;
     multi_failed_extra_ = failed_extra;
     multi_steady_ticks_ = 0;
-    multi_unproven_ = true;
+    // A hitch longer than the step down took must not cost the lower count too: that one gets its own window.
+    multi_unproven_ = false;
     ClearMisses();
   }
 
@@ -311,7 +312,7 @@ class BudgetGuard {
   uint32_t multi_backoff_level_ = 0;
   uint32_t multi_failed_extra_ = 0;      // pass count of the last step down
   uint32_t multi_steady_ticks_ = 0;      // ticks at that count or more without a step down, since the last level change
-  bool multi_unproven_ = false;          // the cap changed and no picture shown at it has confirmed it yet
+  bool multi_unproven_ = false;          // the cap was raised and no picture shown at it has confirmed it yet
   uint32_t consecutive_late_ticks_ = 0;
   std::array<uint8_t, kMissWindow> misses_{};  // the share missed per report, a ring
   uint32_t miss_sum_ = 0;
