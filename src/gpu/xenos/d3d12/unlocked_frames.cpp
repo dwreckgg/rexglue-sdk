@@ -3788,8 +3788,9 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   if (need_alias) AliasPair(post);
   UnitEnd(post, GpuPart::kPass);  // B3d: end stamp and resolve, the last commands of post before its Close
   if (FAILED(post->Close())) return block(PassBlock::kObjects, "no pass: list close");
-  // Submit each pass's batch with its own fence signal so pass 0 can present at 4.17 ms while pass 1/2 render (240 fps).
-  // For extra_count == 1 (120 fps), this executes all lists in one ExecuteCommandLists + one Signal (identical overhead).
+  // Each pass's lists go out with their own fence signal, so a picture can be shown once its own pass is complete.
+  // All of them are on the queue by then, so the copy and the present of pass 0's picture still run behind pass 1 and
+  // 2 on the GPU: at 240 fps slot 0 is on time only when the three passes together fit before it.
   ID3D12CommandList* lists[64];
   const uint32_t count = list_cursor;
   if (count > 64) return block(PassBlock::kObjects, "no pass: too many lists");
@@ -4268,8 +4269,6 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
   s.copy_cmds.clear();
   s.ring_stage.clear();
   s.tick_pred = UnitState::TickPred{};
-  // Note: v0.13 runs presentation on a dedicated present_thread (no separate d3d12_present_vsync flag),
-  // so predicted refreshes wake PresentLoop via NotifyPredictedPresent without blocking the GPU thread.
   uint32_t scale_x = 1, scale_y = 1;
   CpAccess::Scale(*ctx.cp, scale_x, scale_y);
   if (!neutral::ScaleOffered(scale_x, scale_y)) {
@@ -4368,7 +4367,7 @@ void Start(D3D12CommandProcessor& cp) {
   }
   const int rate_num = l.rate == neutral::Rate::k240 ? 240 : (l.rate == neutral::Rate::kUnlocked ? 0 : (l.enabled ? 120 : 60));
   neutral::SetActiveRate(rate_num);
-  neutral::SetStoodDown(l.enabled);  // starts in menus/boot: allow direct present until a fight begins
+  neutral::SetStoodDown(l.enabled);  // starts in menus/boot
   if (l.enabled) {
     if (ID3D12Device* dev = CpAccess::Device(cp)) EnsureObjects(dev);
   }

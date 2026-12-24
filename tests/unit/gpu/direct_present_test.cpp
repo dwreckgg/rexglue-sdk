@@ -255,16 +255,26 @@ REX_TEST_CASE("direct present needs every condition", "[gpu][direct_present]") {
   STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.has_overlay = true}));
   STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.present_vsync = true}));
   STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.frame_limit = 30.0}));
-  STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.active_rate = 120}));
-  STATIC_REQUIRE_FALSE(IsDirectPresent(PresentRoute{.active_rate = 0}));
-  STATIC_REQUIRE(IsDirectPresent(PresentRoute{.active_rate = 120, .unlocked_stood_down = true}));
-  STATIC_REQUIRE(IsDirectPresent(PresentRoute{.active_rate = 0, .unlocked_stood_down = true}));
-  STATIC_REQUIRE_FALSE(IsDirectPresent(
-      PresentRoute{.has_overlay = true, .active_rate = 0, .unlocked_stood_down = true}));
-  STATIC_REQUIRE_FALSE(IsDirectPresent(
-      PresentRoute{.present_vsync = true, .active_rate = 0, .unlocked_stood_down = true}));
-  STATIC_REQUIRE_FALSE(IsDirectPresent(
-      PresentRoute{.frame_limit = 60.0, .active_rate = 0, .unlocked_stood_down = true}));
+}
+
+REX_TEST_CASE("a swap told early counts as one frame", "[gpu][direct_present]") {
+  rex::test::FakeDriverContext context;
+  rex::gpu::null::NullXenosGraphicsDriver driver;
+  REQUIRE(driver.Initialize(context));
+  driver.WaitForFrame(0);
+
+  // The picture is ready: the present thread wakes. The call after the IssueSwap adds nothing.
+  driver.NotifySwapEarly();
+  CHECK(driver.WaitForFrame(0).new_frame);
+  driver.NotifySwap();
+  CHECK_FALSE(driver.WaitForFrame(0).new_frame);
+
+  // The next swap, told only after its IssueSwap, counts again.
+  driver.NotifySwap();
+  CHECK(driver.WaitForFrame(0).new_frame);
+  driver.NotifySwap();
+  CHECK(driver.WaitForFrame(0).new_frame);
+  driver.Shutdown();
 }
 
 #if REX_PLATFORM_WIN32
@@ -337,61 +347,61 @@ REX_TEST_CASE("a texture is uploaded although the frame shows nothing", "[gpu][d
   f.draw_data.Textures = nullptr;
 }
 
-REX_TEST_CASE("predicted frames are never presented by the guest thread",
+REX_TEST_CASE("with predicted frames every picture is presented before the refresh returns",
               "[gpu][direct_present]") {
   Fixture f;
-  SECTION("while the rate is unlocked") {
-    rex::gpu::unlocked::SetActiveRate(120);
-    f.Present();
-    f.presenter().Take();
-    for (u32 frame = 1; frame <= 4; ++frame) {
-      f.Swap(frame % 2 == 0);
-      CHECK(f.presenter().Take().empty());
-      f.Present();
-      // The layer is registered, with nothing in it to draw.
-      f.CheckOnePaint(false, true, frame);
-    }
-  }
-  SECTION("before the present thread has seen the rate change") {
-    f.Swap(true);
-    CHECK(f.presenter().Take().empty());
-    f.Present();
-    f.CheckOnePaint(false, false, 1);
-    f.Swap();
-    f.Present();
-    f.CheckOnePaint(true, false, 2);
-  }
-  SECTION("when unlocked stands down in pause or menus, direct present resumes cleanly") {
-    rex::gpu::unlocked::SetActiveRate(0);
-    rex::gpu::unlocked::SetStoodDown(true);
-    f.Present();
-    f.presenter().Take();
-    // Paused / menu: real frames present directly on the guest thread.
-    f.Swap();
-    f.Present();
-    f.CheckOnePaint(true, false, 1);
-
-    // Entering a fight switches back to the present thread before predicted frames arrive.
-    rex::gpu::unlocked::SetStoodDown(false);
-    f.Present();
-    f.presenter().Take();
+  const rex::i32 rate = GENERATE(120, 240, 0);
+  rex::gpu::unlocked::SetActiveRate(rate);
+  rex::gpu::unlocked::SetStoodDown(GENERATE(true, false));
+  f.Present();
+  CHECK(f.presenter().Take().empty());  // a rate alone changes no route
+  u32 frame = 0;
+  for (u32 tick = 0; tick < 4; ++tick) {
+    // The real one: on the swap chain when the GPU command thread goes on to record the passes.
     f.Swap(false);
-    CHECK(f.presenter().Take().empty());
-    f.Present();
-    f.CheckOnePaint(false, true, 2);
-    f.Swap(true);
-    CHECK(f.presenter().Take().empty());
-    f.Present();
-    f.CheckOnePaint(false, true, 3);
-
-    // Pausing again returns to direct present cleanly.
-    rex::gpu::unlocked::SetStoodDown(true);
-    f.Present();
-    f.CheckOnePaint(false, false, 3);
-    f.Swap();
-    f.Present();
-    f.CheckOnePaint(true, false, 4);
+    f.CheckOnePaint(true, false, ++frame);
+    f.Present();  // the wake of the present thread for it
+    for (u32 predicted = 0; predicted < 3; ++predicted) {
+      f.Swap(true);
+      f.CheckOnePaint(true, false, ++frame);
+      f.Present();
+    }
+    CHECK(f.presenter().Take().empty());  // no picture twice
   }
+  CHECK(f.presenter().GetGuestThreadPresentCount() == frame);
+}
+
+REX_TEST_CASE("an overlay takes predicted frames to the present thread and back",
+              "[gpu][direct_present]") {
+  Fixture f;
+  rex::gpu::unlocked::SetActiveRate(120);
+  f.Present();
+  f.Swap(false);
+  f.Swap(true);
+  REQUIRE(f.presenter().Take().size() == 2);
+
+  f.PresentWithOverlay();
+  f.CheckOnePaint(false, true, 2);
+  f.Swap(false);
+  CHECK(f.presenter().Take().empty());
+  f.PresentWithOverlay();
+  f.CheckOnePaint(false, true, 3);
+  f.Swap(true);
+  CHECK(f.presenter().Take().empty());
+  f.PresentWithOverlay();
+  f.CheckOnePaint(false, true, 4);
+  // The present thread was late: the newest picture only, never the older one after it.
+  f.Swap(false);
+  f.Swap(true);
+  f.PresentWithOverlay();
+  f.CheckOnePaint(false, true, 6);
+
+  f.Present();
+  f.CheckOnePaint(false, false, 6);
+  f.Swap(true);
+  f.CheckOnePaint(true, false, 7);
+  f.Swap(false);
+  f.CheckOnePaint(true, false, 8);
 }
 
 REX_TEST_CASE("the display vsync and the frame limit keep the present thread",
@@ -438,8 +448,10 @@ REX_TEST_CASE("a resize and an outdated swap chain reconnect on the present thre
   f.CheckOnePaint(true, false, 2);
 
   f.presenter().next_result = FakePresenter::Result::kNotPresentedConnectionOutdated;
+  const auto direct_before = f.presenter().GetGuestThreadPresentCount();
   f.Swap();
   f.CheckOnePaint(true, false, 3);
+  CHECK(f.presenter().GetGuestThreadPresentCount() == direct_before);  // it reached no screen
   CHECK(f.presenter().connects == connects + 1);
   f.Present();
   CHECK(f.presenter().connects == connects + 2);
@@ -471,14 +483,21 @@ REX_TEST_CASE("DOA4_DIRECT_PRESENT=0 keeps the present thread", "[gpu][direct_pr
 REX_TEST_CASE("the two threads never share the swap chain while overlays come and go",
               "[gpu][direct_present]") {
   Fixture f;
+  // At 120 every second picture is a predicted one.
+  const bool predicted = GENERATE(false, true);
+  rex::gpu::unlocked::SetActiveRate(predicted ? 120 : 60);
   constexpr u32 kFrames = 3000;
   f.presenter().hold_us = 100;
   std::atomic<bool> done{false};
   std::atomic<u32> made{0};
   std::thread guest([&] {
     for (u32 i = 0; i < kFrames; ++i) {
-      f.presenter().RefreshGuestOutput(1280, 720, 16, 9,
-                                       [](Presenter::GuestOutputRefreshContext&) { return true; });
+      auto refresh = [](Presenter::GuestOutputRefreshContext&) { return true; };
+      if (predicted && i % 2 == 1) {
+        f.presenter().RefreshPredictedGuestOutput(1280, 720, 16, 9, refresh);
+      } else {
+        f.presenter().RefreshGuestOutput(1280, 720, 16, 9, refresh);
+      }
       ++made;
       // Long enough for the present thread to change the route many times.
       const auto next = std::chrono::steady_clock::now() + std::chrono::microseconds(200);

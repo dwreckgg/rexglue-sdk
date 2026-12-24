@@ -305,15 +305,12 @@ bool Presenter::RefreshGuestOutputInternal(
         RequestPaintOrConnectionRecoveryViaWindow(true);
         break;
       case PaintMode::kGuestOutputThreadImmediately:
-        // The present thread paces predicted frames. It takes every present over as soon as it sees
-        // that they are made, and until then it paints them on request.
-        if (is_predicted) {
-          RequestPaintOrConnectionRecoveryViaWindow(true);
-          break;
-        }
         if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
           paint_result = PaintAndPresent(false);
-          guest_thread_present_count_.fetch_add(1, std::memory_order_relaxed);
+          if (paint_result == PaintResult::kPresented ||
+              paint_result == PaintResult::kPresentedSuboptimal) {
+            guest_thread_present_count_.fetch_add(1, std::memory_order_relaxed);
+          }
           if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
             RequestPaintOrConnectionRecoveryViaWindow(true);
           }

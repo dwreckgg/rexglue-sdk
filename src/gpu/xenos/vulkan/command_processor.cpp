@@ -2828,6 +2828,10 @@ bool VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
   // The frame ends even without presenting, otherwise per frame resources leak.
   EndSubmission(true);
   if (unlocked::Enabled()) {  // unlocked
+    // The present thread presents: it starts before the passes are recorded, not after them.
+    if (refreshed && graphics_system_) {
+      graphics_system_->NotifySwapEarly();
+    }
     unlocked::MakePredicted({this, presenter, refreshed}, unlocked::PredictT());  // unlocked
   }  // unlocked
   return refreshed;

@@ -159,8 +159,8 @@ REX_GPU_UNLOCKED_API void AddPresentedCount(uint64_t delta);
 // Latched active rate: 60 (default/off), 120, 240, or 0 (unlocked).
 REX_GPU_UNLOCKED_API int32_t ActiveRate();
 REX_GPU_UNLOCKED_API void SetActiveRate(int32_t rate);
-// True while unlocked frame prediction is stood down (menus, loading, pause, replays, etc.),
-// allowing presentation to use direct present on the GPU thread just like 60 fps.
+// True while unlocked frame prediction is stood down (menus, loading, pause, replays, etc.). Presentation
+// does not depend on it: the present route is the same with and without predicted frames.
 REX_GPU_UNLOCKED_API bool StoodDown();
 REX_GPU_UNLOCKED_API void SetStoodDown(bool stood_down);
 

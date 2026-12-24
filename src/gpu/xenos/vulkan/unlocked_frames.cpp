@@ -4519,7 +4519,8 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   }
 
   // Phase 2: Submit each pass independently on QueueFamilyGraphicsCompute queue 0 signaling its
-  // own fence so pass 0 can present at +4.17 ms while passes 1..2 render in parallel on the GPU.
+  // own fence, so a picture can be shown once its own pass is complete. All of them are on the queue
+  // by then, so pass 0's copy and present still run behind passes 1..2 on the GPU.
   for (u32 pass_idx = 0; pass_idx < extra; ++pass_idx) {
     VkCommandBuffer cmd = o.pass_cmds[pass_idx];
     VkFence fence = o.pass_fences[pass_idx];

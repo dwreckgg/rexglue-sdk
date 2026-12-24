@@ -133,6 +133,12 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   void NotifySwap();
   /** Wakes WaitForFrame for a predicted intermediate frame without bumping the real swap count. */
   void NotifyPredictedPresent();
+  /**
+   * NotifySwap for a swap whose picture is ready while its IssueSwap still has work to do, so that
+   * the present thread does not wait for that work. The NotifySwap after the IssueSwap then does
+   * nothing. GPU command thread, as NotifySwap.
+   */
+  void NotifySwapEarly();
 
   xenos::RegisterFile* GetRegisterFile() { return &register_file_; }
   CommandProcessor* GetCommandProcessor() const { return command_processor_.get(); }
@@ -234,6 +240,8 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
   u64 swap_seen_ = 0;
   u64 predicted_present_count_ = 0;
   u64 predicted_present_seen_ = 0;
+  /** NotifySwapEarly told of the swap that the next NotifySwap is for. */
+  bool swap_notified_early_ = false;
 
   // Lag-trace present mark ring and per-driver state (single-producer presenter, single-consumer drainer).
   static constexpr u32 kLagMarkCount = 4096;

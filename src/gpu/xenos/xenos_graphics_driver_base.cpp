@@ -331,11 +331,19 @@ FrameStatus XenosGraphicsDriverBase::WaitForFrame(u32 timeout_ms) {
 }
 
 void XenosGraphicsDriverBase::NotifySwap() {
+  if (std::exchange(swap_notified_early_, false)) {
+    return;
+  }
   {
     std::lock_guard lock(frame_mutex_);
     ++swap_count_;
   }
   frame_signal_.notify_all();
+}
+
+void XenosGraphicsDriverBase::NotifySwapEarly() {
+  NotifySwap();
+  swap_notified_early_ = true;
 }
 
 void XenosGraphicsDriverBase::NotifyPredictedPresent() {

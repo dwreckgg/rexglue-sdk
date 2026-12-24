@@ -2179,7 +2179,11 @@ bool D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
 
   // End the frame even without presenting, to prevent leaking per frame resources.
   EndSubmission(true);
-  if (unlocked::Enabled()) unlocked::MakePredicted({this, presenter, refreshed}, unlocked::PredictT());  // unlocked
+  if (unlocked::Enabled()) {  // unlocked
+    // When the present thread presents (an overlay is up), it starts before the passes are recorded, not after them.
+    if (refreshed && graphics_system_) graphics_system_->NotifySwapEarly();
+    unlocked::MakePredicted({this, presenter, refreshed}, unlocked::PredictT());
+  }  // unlocked
   return refreshed;
 }
 
