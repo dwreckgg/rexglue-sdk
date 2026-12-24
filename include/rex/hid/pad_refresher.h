@@ -72,6 +72,8 @@ class PadRefresher {
 
   struct Options {
     std::function<void()> refresh;
+    /** Other work of the thread, run after a round has been reported and after Nudge(). */
+    std::function<void()> between_rounds;
     std::function<void()> thread_setup;
     std::function<int64_t()> now_us;
     int64_t recent_us = 1000;
@@ -174,6 +176,12 @@ class PadRefresher {
     }
   }
 
+  /** Wakes the thread for between_rounds, without a round and without a wait. */
+  void Nudge() {
+    wake_.fetch_add(1);
+    wake_.notify_one();
+  }
+
   void Stop() {
     stopped_.store(true);
     wake_.fetch_add(1);
@@ -233,6 +241,9 @@ class PadRefresher {
         options_.after_noted();
       }
       if (noted == served) {
+        if (options_.between_rounds) {
+          options_.between_rounds();
+        }
         wake_.wait(woken);
         continue;
       }
@@ -260,6 +271,9 @@ class PadRefresher {
       rounds_.fetch_add(1);
       done_.store(noted);
       served = noted;
+      if (options_.between_rounds) {
+        options_.between_rounds();
+      }
     }
   }
 

@@ -14,6 +14,7 @@ add_executable(
   hid/input_system_test.cpp
   hid/sdl3_input_test.cpp
   hid/tap_latch_test.cpp
+  hid/pad_refresher_test.cpp
   hid/bindings_test.cpp
   hid/input_source_test.cpp
   hid/key_capture_test.cpp
