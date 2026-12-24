@@ -10,6 +10,10 @@
 
 #include "rex_test.h"
 
+#include <chrono>
+#include <memory>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <SDL3/SDL_gamepad.h>
@@ -74,6 +78,61 @@ struct Fixture {
 
   rex::ModuleGroup group;
 };
+
+using RumbleCalls = std::vector<std::pair<u16, u16>>;
+
+bool SDLCALL OnRumble(void* userdata, Uint16 low, Uint16 high) {
+  static_cast<RumbleCalls*>(userdata)->emplace_back(low, high);
+  return true;
+}
+
+/** A gamepad SDL knows as attached, gone with the object. */
+class VirtualPad {
+ public:
+  explicit VirtualPad(RumbleCalls* rumbles = nullptr) {
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = 0x7FFF;
+    desc.axis_mask = 0x3F;
+    desc.name = "virtual pad";
+    if (rumbles) {
+      desc.userdata = rumbles;
+      desc.Rumble = &OnRumble;
+    }
+    instance_ = SDL_AttachVirtualJoystick(&desc);
+    joystick_ = instance_ ? SDL_OpenJoystick(instance_) : nullptr;
+  }
+  VirtualPad(const VirtualPad&) = delete;
+  VirtualPad& operator=(const VirtualPad&) = delete;
+  ~VirtualPad() {
+    if (joystick_) {
+      SDL_CloseJoystick(joystick_);
+    }
+    if (instance_) {
+      SDL_DetachVirtualJoystick(instance_);
+    }
+  }
+
+  SDL_Joystick* joystick() const { return joystick_; }
+
+ private:
+  SDL_JoystickID instance_ = 0;
+  SDL_Joystick* joystick_ = nullptr;
+};
+
+/** The driver's id of the only pad it has. */
+rex::hid::PadDeviceID FindOnlyPad(rex::hid::IInputDriver& driver, TrackingContext& context) {
+  std::vector<rex::hid::PadDevice> devices;
+  for (int attempt = 0; attempt < 10 && devices.empty(); ++attempt) {
+    context.RunPosted();
+    driver.EnumerateDevices(devices);
+  }
+  REQUIRE(devices.size() == 1);
+  return devices[0].id;
+}
 
 }  // namespace
 
@@ -194,6 +253,46 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a press and release between two reads is a p
 
   SDL_CloseJoystick(joystick);
   SDL_DetachVirtualJoystick(instance);
+  driver->Shutdown();
+  context.RunPosted();
+}
+
+REX_TEST_CASE_METHOD(Fixture, "sdl3 a vibration ends soon after the game stops sending it",
+                     "[hid][sdl3]") {
+  using std::chrono::milliseconds;
+  using Clock = std::chrono::steady_clock;
+  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+  auto driver = Create();
+  REQUIRE(driver);
+  TrackingContext context;
+  REQUIRE(driver->Initialize(context).has_value());
+  {
+    RumbleCalls rumbles;
+    VirtualPad pad(&rumbles);
+    REQUIRE(pad.joystick() != nullptr);
+    const rex::hid::PadDeviceID id = FindOnlyPad(*driver, context);
+
+    // The game sends the value again every frame, 20 times a second in its slow motion.
+    const rex::hid::PadVibration on{0x4000, 0x8000};
+    Clock::time_point sent;
+    for (int frame = 0; frame < 16; ++frame) {
+      sent = Clock::now();
+      REQUIRE(driver->SetDeviceVibration(id, on).has_value());
+      while (Clock::now() - sent < milliseconds(50)) {
+        SDL_UpdateJoysticks();
+        std::this_thread::sleep_for(milliseconds(2));
+      }
+    }
+    CHECK(rumbles == RumbleCalls{{0x4000, 0x8000}});
+
+    // Then it freezes. The window's thread goes on updating the pads.
+    while (rumbles.size() == 1 && Clock::now() - sent < milliseconds(1000)) {
+      SDL_UpdateJoysticks();
+      std::this_thread::sleep_for(milliseconds(2));
+    }
+    CHECK(rumbles == RumbleCalls{{0x4000, 0x8000}, {0, 0}});
+    CHECK(Clock::now() - sent < milliseconds(500));
+  }
   driver->Shutdown();
   context.RunPosted();
 }
