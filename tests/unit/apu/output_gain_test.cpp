@@ -150,6 +150,19 @@ REX_TEST_CASE("the limiter keeps every sample of a chunk with two peaks inside t
   CHECK(std::fabs(out.At(kFrames + 3) - kCeiling) < 1e-5f);
 }
 
+REX_TEST_CASE("the limiter holds the ceiling against samples far out of range", "[apu][gain]") {
+  // A line that ends at 1e-7 of the gain is only as exact as the 1 it starts at.
+  for (const f32 loud : {30.0f, 1e5f, 1e7f, 3e38f}) {
+    for (const size_t at : {size_t{0}, size_t{100}, kFrames - 1}) {
+      const Signal in =
+          Make(2, 2, [&](size_t frame) { return frame == kFrames + at ? loud : 0.5f; });
+      const Signal out = Limit(in);
+      CAPTURE(loud, at);
+      CHECK(Peak(out) <= kCeiling + kRounding);
+    }
+  }
+}
+
 REX_TEST_CASE("the limiter falls a second time without a step in a second louder chunk",
               "[apu][gain]") {
   for (const u32 channels : {2u, 6u}) {
