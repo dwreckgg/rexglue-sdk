@@ -244,6 +244,8 @@ struct SDL3InputDriver::State : public std::enable_shared_from_this<SDL3InputDri
   u64 batch = 0;
   std::atomic<bool> work_waits{false};
   std::atomic<u32> opens_waiting{0};
+  /** Until the first look at the events, which finds the pads connected at the start. */
+  std::atomic<bool> first_look{true};
 
   /** Held through RunPadWork, taken before `mutex`. */
   std::mutex work_mutex;
@@ -307,13 +309,17 @@ std::unique_lock<std::mutex> SDL3InputDriver::State::DrainAndLock() {
   const u64 batch_before = batch;
   ProcessPendingLocked();
   const bool found_pads = batch != batch_before;
-  if (work_waits) {
+  const bool wait_for_all = first_look.exchange(false);
+  // The pad thread takes work_waits back before it opens the first pad.
+  if (work_waits || found_pads) {
     guard.unlock();
     StartPadWork();
     if (found_pads) {
       // Most pads open in well under a millisecond and are there for the read that found them.
+      // At the start no game runs yet that could stand still, and the title may look only once.
       const auto deadline = std::chrono::steady_clock::now() + kPadThreadWait;
-      while (opens_waiting != 0 && std::chrono::steady_clock::now() < deadline) {
+      while (opens_waiting != 0 && running &&
+             (wait_for_all || std::chrono::steady_clock::now() < deadline)) {
         std::this_thread::yield();
       }
     }
@@ -389,7 +395,9 @@ void SDL3InputDriver::State::RunPadWork() {
         LogJoystick(instance);
         break;
       case PadWork::kOpen:
-        OpenPad(instance);
+        if (running) {
+          OpenPad(instance);
+        }
         --opens_waiting;
         break;
       case PadWork::kClose:
@@ -621,8 +629,16 @@ void SDL3InputDriver::State::PumpAsync() {
       s->pump_queued.store(false, std::memory_order_release);
     }
   });
+  // Run at once means that this is the UI thread, whose loop pumps by itself. A pump here could
+  // wait for a pad that is found or opened, with the caller's locks held, and the game behind them.
+  thread_local bool is_posting = false;
+  is_posting = true;
+  ScopeGuard posted([]() { is_posting = false; });
   context->PostToUIThread([weak = std::move(weak), reset = std::move(reset)]() {
     if (auto s = weak.lock()) {
+      if (is_posting) {
+        return;
+      }
       if (s->running && s->events_up) {
         SDL_PumpEvents();
       }

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_joystick.h>
@@ -47,6 +48,10 @@ class TrackingContext final : public rex::IDriverContext {
     return rex::Ok();
   }
   void PostToUIThread(rex::MoveOnlyFunction<void()> fn) override {
+    if (runs_posts_at_once) {
+      fn();
+      return;
+    }
     posted.push_back(std::move(fn));
   }
 
@@ -59,6 +64,8 @@ class TrackingContext final : public rex::IDriverContext {
   }
 
   std::vector<rex::MoveOnlyFunction<void()>> posted;
+  /** As AppDriverContext does it for a caller on the UI thread. */
+  bool runs_posts_at_once = false;
 };
 
 /**
@@ -158,6 +165,13 @@ class VirtualPad {
  private:
   SDL_JoystickID instance_ = 0;
 };
+
+/** One look at the pads. */
+std::vector<rex::hid::PadDevice> Look(rex::hid::IInputDriver& driver) {
+  std::vector<rex::hid::PadDevice> devices;
+  driver.EnumerateDevices(devices);
+  return devices;
+}
 
 /** The driver's id of the only pad it has. */
 rex::hid::PadDeviceID FindOnlyPad(rex::hid::IInputDriver& driver, TrackingContext& context) {
@@ -357,6 +371,7 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad that opens at once is there for the re
   auto driver = Create();
   REQUIRE(driver);
   REQUIRE(driver->Initialize(context).has_value());
+  Look(*driver);
   // The read waits 2 ms at most, which a busy PC misses now and then.
   bool there = false;
   for (int attempt = 0; attempt < 50 && !there; ++attempt) {
@@ -419,11 +434,131 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 the reading thread does not wait for a pad t
   context.RunPosted();
 }
 
+REX_TEST_CASE_METHOD(Fixture,
+                     "sdl3 a read on the UI thread does not wait for a pad that opens slowly",
+                     "[hid][sdl3][open]") {
+  // The game's pad tick: the input system is locked around such a read, so the game thread would
+  // wait too. A pump asked for on the UI thread runs at once, and SDL's lock is held by the open.
+  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+  auto driver = Create();
+  REQUIRE(driver);
+  REQUIRE(driver->Initialize(context).has_value());
+  {
+    PadHooks playing;
+    VirtualPad first(playing);
+    const rex::hid::PadDeviceID id = FindOnlyPad(*driver, context);
+    // A pump that is still queued would keep the read from asking for its own.
+    context.RunPosted();
+    context.runs_posts_at_once = true;
+    PadHooks plugged;
+    plugged.open_time = milliseconds(500);
+    VirtualPad second(plugged);
+    REQUIRE(second.instance() != 0);
+    Look(*driver);
+    const auto start = Clock::now();
+    while (plugged.updates == 0 && Clock::now() - start < std::chrono::seconds(10)) {
+      std::this_thread::yield();
+    }
+    REQUIRE(plugged.updates != 0);
+
+    const auto read = Clock::now();
+    const bool there = driver->TryGetDeviceState(id).has_value();
+    const auto took = std::chrono::duration_cast<milliseconds>(Clock::now() - read).count();
+    context.runs_posts_at_once = false;
+    CHECK(there);
+    CHECK(took < 200);
+
+    // What another thread asks for is still pumped, by the UI thread later.
+    std::vector<rex::hid::PadDevice> devices;
+    WaitForPads(*driver, 2, devices);
+    context.RunPosted();
+    const int updates = playing.updates;
+    REQUIRE(driver->TryGetDeviceState(id).has_value());
+    CHECK(playing.updates == updates);
+    context.RunPosted();
+    CHECK(playing.updates > updates);
+  }
+  driver->Shutdown();
+  context.RunPosted();
+}
+
+REX_TEST_CASE_METHOD(Fixture,
+                     "sdl3 the first look after the start waits for a pad that opens slowly",
+                     "[hid][sdl3][open]") {
+  // The game picks its button pictures by the pad it finds with one look at the start.
+  auto driver = Create();
+  REQUIRE(driver);
+  REQUIRE(driver->Initialize(context).has_value());
+  {
+    PadHooks slow;
+    slow.name = "switch pad";
+    slow.open_time = milliseconds(300);
+    VirtualPad pad(slow);
+    const std::vector<rex::hid::PadDevice> devices = Look(*driver);
+    REQUIRE(devices.size() == 1);
+    CHECK(devices[0].name == "switch pad");
+  }
+  driver->Shutdown();
+  context.RunPosted();
+}
+
+REX_TEST_CASE_METHOD(Fixture,
+                     "sdl3 a pad that cannot be opened does not hide the one found with it",
+                     "[hid][sdl3][open]") {
+  auto driver = Create();
+  REQUIRE(driver);
+  REQUIRE(driver->Initialize(context).has_value());
+  for (const bool first_look : {true, false}) {
+    CAPTURE(first_look);
+    SDL_Event unknown{};
+    unknown.type = SDL_EVENT_GAMEPAD_ADDED;
+    unknown.gdevice.which = 987654;
+    REQUIRE(SDL_PushEvent(&unknown));
+    PadHooks hooks;
+    hooks.name = "good pad";
+    VirtualPad pad(hooks);
+    std::vector<rex::hid::PadDevice> devices;
+    WaitForPads(*driver, 1, devices);
+    REQUIRE(devices.size() == 1);
+    CHECK(devices[0].name == "good pad");
+    pad.Detach();
+    WaitForPads(*driver, 0, devices);
+  }
+  driver->Shutdown();
+  context.RunPosted();
+}
+
+REX_TEST_CASE_METHOD(Fixture, "sdl3 stopping does not open the pads that still wait for it",
+                     "[hid][sdl3][open]") {
+  auto driver = Create();
+  REQUIRE(driver);
+  REQUIRE(driver->Initialize(context).has_value());
+  Look(*driver);
+  {
+    PadHooks opening;
+    opening.open_time = milliseconds(300);
+    PadHooks waiting;
+    waiting.open_time = milliseconds(300);
+    VirtualPad first(opening);
+    VirtualPad second(waiting);
+    Look(*driver);
+    const auto start = Clock::now();
+    while (opening.updates == 0 && Clock::now() - start < std::chrono::seconds(10)) {
+      std::this_thread::yield();
+    }
+    REQUIRE(opening.updates != 0);
+    driver->Shutdown();
+    CHECK(waiting.updates == 0);
+  }
+  context.RunPosted();
+}
+
 REX_TEST_CASE_METHOD(Fixture, "sdl3 pads found together appear together and in their order",
                      "[hid][sdl3][open]") {
   auto driver = Create();
   REQUIRE(driver);
   REQUIRE(driver->Initialize(context).has_value());
+  Look(*driver);
   {
     PadHooks slow;
     slow.name = "slow pad";
@@ -459,6 +594,7 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad unplugged while it opens is closed and
   auto driver = Create();
   REQUIRE(driver);
   REQUIRE(driver->Initialize(context).has_value());
+  Look(*driver);
   {
     PadHooks slow;
     slow.open_time = milliseconds(200);
