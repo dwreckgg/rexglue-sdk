@@ -68,6 +68,7 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 opens 2 or 6 channels", "[apu][sdl3]") {
   });
   REQUIRE(channels.has_value());
   CHECK((*channels == 2 || *channels == 6));
+  CHECK(driver->GetDeviceChannels() > 0);
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (pulls < 5 && std::chrono::steady_clock::now() < end) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -75,5 +76,6 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 opens 2 or 6 channels", "[apu][sdl3]") {
   CHECK(pulls >= 5);
   CHECK(aligned);
   driver->CloseDevice();
+  CHECK(driver->GetDeviceChannels() == 0);
   driver->Shutdown();
 }

@@ -78,7 +78,6 @@ Result<u32> SDL3AudioDriver::OpenDeviceWithMode(u32 channels, bool allow_stereo_
   stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &OnPull, this);
   if (!stream_) {
     channels_ = 0;
-    device_channels_.store(0, std::memory_order_release);
     fill_ = nullptr;
     return Err<u32>(ErrorCategory::kPlatform,
                     std::format("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError()));
@@ -88,7 +87,6 @@ Result<u32> SDL3AudioDriver::OpenDeviceWithMode(u32 channels, bool allow_stereo_
       SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, nullptr);
   const u32 reported_device_channels =
       (have_device_spec && device.channels > 0) ? static_cast<u32>(device.channels) : channels;
-  device_channels_.store(reported_device_channels, std::memory_order_release);
 
   if (allow_stereo_fallback && have_device_spec && device.channels > 0 && device.channels <= 2 &&
       channels > 2) {
@@ -98,7 +96,6 @@ Result<u32> SDL3AudioDriver::OpenDeviceWithMode(u32 channels, bool allow_stereo_
     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &OnPull, this);
     if (!stream_) {
       channels_ = 0;
-      device_channels_.store(0, std::memory_order_release);
       fill_ = nullptr;
       return Err<u32>(ErrorCategory::kPlatform,
                       std::format("SDL_OpenAudioDeviceStream() stereo failed: {}", SDL_GetError()));
@@ -121,7 +118,6 @@ void SDL3AudioDriver::CloseDeviceLocked() {
     stream_ = nullptr;
   }
   channels_ = 0;
-  device_channels_.store(0, std::memory_order_release);
   fill_ = nullptr;
 }
 
@@ -136,7 +132,18 @@ bool SDL3AudioDriver::IsDeviceLost() const {
 }
 
 u32 SDL3AudioDriver::GetDeviceChannels() const {
-  return device_channels_.load(std::memory_order_acquire);
+  SDL_AudioDeviceID id = 0;
+  {
+    std::lock_guard lock(stream_mutex_);
+    id = stream_ ? SDL_GetAudioStreamDevice(stream_) : 0;
+  }
+  // Asked every time: the id stays when SDL moves the stream to a new default device, and names
+  // that device then. Outside the lock, because SDL answers only when such a move is over.
+  SDL_AudioSpec device = {};
+  if (id == 0 || !SDL_GetAudioDeviceFormat(id, &device, nullptr) || device.channels <= 0) {
+    return 0;
+  }
+  return static_cast<u32>(device.channels);
 }
 
 bool SDL3AudioDriver::SetFrequencyRatio(f32 ratio) {

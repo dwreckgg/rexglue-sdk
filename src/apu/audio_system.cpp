@@ -131,6 +131,7 @@ struct AudioSystem::State {
   bool device_open = false;
   bool reopen_failed = false;
   u32 reopen_wait = 0;
+  SpeakerWatch speaker_watch;
   u64 latency_sum_us = 0;
   u64 latency_count = 0;
   Clock::time_point latency_window = Clock::now();
@@ -626,6 +627,7 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       s.channels.store(*opened, std::memory_order_release);
       const u32 dev_ch = s.driver->GetDeviceChannels();
       s.device_channels.store(dev_ch ? dev_ch : *opened, std::memory_order_release);
+      s.speaker_watch.Opened(ResolveSpeakerMode(), dev_ch ? dev_ch : *opened, *opened);
       s.device_open = true;
       s.device_open_atomic.store(true, std::memory_order_release);
     } else {
@@ -636,6 +638,21 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
   s.thread = std::thread([this, make_fill] {
     State& s = *state_;
     auto next = Clock::now() + kPeriod;
+    // From here the loop itself runs the streams' callbacks until the device opens again.
+    const auto close_device = [&](u32 reopen_wait) {
+      s.driver->CloseDevice();
+      s.device_open = false;
+      s.device_open_atomic.store(false, std::memory_order_release);
+      s.channels.store(2, std::memory_order_release);
+      s.device_channels.store(0, std::memory_order_release);
+      {
+        std::lock_guard rlock(s.ratio_mutex);
+        s.applied_ratio = 1.0f;
+        s.applied_ratio_hint.store(1.0f, std::memory_order_relaxed);
+      }
+      s.reopen_wait = reopen_wait;
+      next = Clock::now() + kPeriod;
+    };
     for (;;) {
       const bool pulled = s.driver && s.device_open;
       {
@@ -648,18 +665,11 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       if (pulled) {
         if (s.driver->IsDeviceLost()) {
           REXAPU_WARN("the audio device was lost");
-          s.driver->CloseDevice();
-          s.device_open = false;
-          s.device_open_atomic.store(false, std::memory_order_release);
-          s.channels.store(2, std::memory_order_release);
-          s.device_channels.store(0, std::memory_order_release);
-          {
-            std::lock_guard rlock(s.ratio_mutex);
-            s.applied_ratio = 1.0f;
-            s.applied_ratio_hint.store(1.0f, std::memory_order_relaxed);
-          }
-          s.reopen_wait = kReopenPeriods;
-          next = Clock::now() + kPeriod;
+          close_device(kReopenPeriods);
+        } else if (const u32 dev_ch = s.driver->GetDeviceChannels();
+                   s.speaker_watch.NeedsReopen(ResolveSpeakerMode(), dev_ch)) {
+          REXAPU_INFO("Audio output: the device now has {} channels, opening it again", dev_ch);
+          close_device(0);
         }
       } else {
         next += kPeriod;
@@ -683,6 +693,7 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
               s.channels.store(*opened, std::memory_order_release);
               const u32 dev_ch = s.driver->GetDeviceChannels();
               s.device_channels.store(dev_ch ? dev_ch : *opened, std::memory_order_release);
+              s.speaker_watch.Opened(ResolveSpeakerMode(), dev_ch ? dev_ch : *opened, *opened);
               s.device_open = true;
               s.device_open_atomic.store(true, std::memory_order_release);
               {

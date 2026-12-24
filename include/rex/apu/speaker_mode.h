@@ -55,4 +55,47 @@ inline u8 ChooseStreamChannels(SpeakerMode mode, u32 device_channels) {
   }
 }
 
+/**
+ * Says when an open stream no longer fits the device under it. SDL moves an open stream to the new
+ * default device by itself, but the channels of the mix are chosen when the stream opens. Not
+ * thread safe.
+ */
+class SpeakerWatch {
+ public:
+  /** The stream opened under `mode` with `stream` channels on a device of `device` channels. */
+  void Opened(SpeakerMode mode, u32 device, u32 stream) {
+    // A reopen that did not give the channels it was for would only be repeated.
+    refused_ =
+        asked_ != 0 && ChooseStreamChannels(SpeakerMode::kAuto, asked_) != stream ? asked_ : 0;
+    asked_ = 0;
+    opened_ = device;
+    // The device can change while the stream opens, a misfit counts as a change not seen yet.
+    seen_ = ChooseStreamChannels(mode, device) == stream ? device : 0;
+    stream_ = stream;
+  }
+
+  /** True once per change of the device's channel count that needs another stream, 0 is unknown. */
+  bool NeedsReopen(SpeakerMode mode, u32 device) {
+    if (mode != SpeakerMode::kAuto || device == 0 || device == seen_) {
+      return false;
+    }
+    seen_ = device;
+    if (device != refused_ && device != opened_) {
+      refused_ = 0;
+    }
+    if (device == refused_ || ChooseStreamChannels(mode, device) == stream_) {
+      return false;
+    }
+    asked_ = device;
+    return true;
+  }
+
+ private:
+  u32 stream_ = 0;
+  u32 opened_ = 0;  /**< The device's count when the stream opened. */
+  u32 seen_ = 0;    /**< The device's count at the last look. */
+  u32 asked_ = 0;   /**< The count the last reopen was for. */
+  u32 refused_ = 0; /**< The count a reopen did not help with. */
+};
+
 }  // namespace rex::apu

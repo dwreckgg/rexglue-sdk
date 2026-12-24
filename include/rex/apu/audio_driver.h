@@ -65,7 +65,8 @@ class IAudioDriver : public IDriver {
   }
 
   /**
-   * Returns the channel count reported by the OS default playback device (0 if unknown / closed).
+   * Returns the channel count of the device the open stream plays on now, which can change while
+   * the stream is open (0 if unknown / closed).
    */
   virtual u32 GetDeviceChannels() const { return 0; }
 
