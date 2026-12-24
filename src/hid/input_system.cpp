@@ -378,14 +378,16 @@ Result<InputSystem::PadReading> InputSystem::State::ReadUserLocked(u32 user) {
     consumed[user] &= state.buttons;
     state.buttons = static_cast<u16>(state.buttons & ~consumed[user]);
   }
-  if (user == 0) {
-    const u16 test_bits = test_buttons.load(std::memory_order_relaxed);
-    if (test_bits != 0) {
-      state.buttons = static_cast<u16>(state.buttons | test_bits);
-      if (!owner.GetSettings().guide_button.Get()) {
-        state.buttons = static_cast<u16>(state.buttons & ~rex::hid::kPadGuide);
-      }
+  const u16 test_bits = user == 0 ? test_buttons.load(std::memory_order_relaxed) : u16{0};
+  if (test_bits != 0) {
+    state.buttons = static_cast<u16>(state.buttons | test_bits);
+    if (!owner.GetSettings().guide_button.Get()) {
+      state.buttons = static_cast<u16>(state.buttons & ~rex::hid::kPadGuide);
     }
+  }
+  // Last, so that nothing after it can bring a pair back.
+  state.buttons = detail::CancelOppositeDirections(state.buttons);
+  if (user == 0) {
     u32 last = test_log_last.load(std::memory_order_relaxed);
     if (test_bits != 0 || last != 0) {
       TestLogEdge step = NextTestLogEdge(user, test_bits, state.buttons, last);

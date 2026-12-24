@@ -85,7 +85,8 @@ REX_DECLARE_INTERFACE(IInputSystem, 8)
 
   struct PadReading {
     u32 packet = 0; /**< Increases whenever the state changes. */
-    PadState state; /**< After deadzone and guide masking, neutral while blocked or not captured. */
+    PadState state; /**< After deadzone and guide masking, neutral while blocked or not captured.
+                         Opposite D-pad directions are both up. */
   };
 
   virtual InputSettings& GetSettings() = 0;
