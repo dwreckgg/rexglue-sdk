@@ -34,9 +34,11 @@ inline f32 OutputGainFor(i32 volume_percent, u32 stream_channels) {
 
 /**
  * Applies a gain to interleaved float samples chunk by chunk and keeps peaks inside the ceiling.
- * A chunk whose peak times gain exceeds kCeiling is scaled down as a whole at once (no sample
- * clips); afterwards the reduction relaxes by kReleasePerChunk per chunk, ramped across the chunk,
- * and never faster than the current chunk allows. One instance per output mix; not thread safe.
+ * A chunk whose peak times gain exceeds kCeiling falls to the lower gain on a straight line that
+ * starts at the gain of the chunk before, so the border has no step, and is steep enough that no
+ * sample clips. Afterwards the reduction relaxes by kReleasePerChunk per chunk, ramped across the
+ * chunk, and never faster than the current chunk allows. One instance per output mix; not thread
+ * safe.
  */
 class OutputGain {
  public:
@@ -44,8 +46,11 @@ class OutputGain {
   /** One chunk is 256 frames at 48 kHz (5.33 ms): full recovery takes about half a second. */
   static constexpr f32 kReleasePerChunk = 0.01f;
 
-  /** Returns true when the limiter reduced any sample of this chunk. */
-  bool Process(f32* samples, size_t count, f32 gain) {
+  /**
+   * Scales `count` interleaved samples of `channels` channels in place. Returns true when the
+   * limiter reduced any sample of this chunk.
+   */
+  bool Process(f32* samples, size_t count, u32 channels, f32 gain) {
     if (count == 0) {
       return false;
     }
@@ -59,8 +64,12 @@ class OutputGain {
     const f32 scaled = peak * gain;
     const f32 target = scaled > kCeiling ? kCeiling / scaled : 1.0f;
     const f32 start = reduction_;
-    if (target <= start) {
+    if (target < start) {
+      Fall(samples, count, channels, gain, start, target);
       reduction_ = target;
+      return true;
+    }
+    if (target == start) {
       if (gain == 1.0f && target == 1.0f) {
         return false;
       }
@@ -84,6 +93,29 @@ class OutputGain {
   f32 reduction() const { return reduction_; }
 
  private:
+  /** Lowers the reduction from `start` to `target` by the same amount per frame. */
+  static void Fall(f32* samples, size_t count, u32 channels, f32 gain, f32 start, f32 target) {
+    const size_t frames = count / channels;
+    // The gentlest line that is under the ceiling at every loud frame.
+    f32 step = 0.0f;
+    for (size_t frame = 0; frame < frames; ++frame) {
+      f32 peak = 0.0f;
+      for (u32 channel = 0; channel < channels; ++channel) {
+        peak = std::max(peak, std::fabs(samples[frame * channels + channel]));
+      }
+      const f32 scaled = peak * gain;
+      if (scaled > kCeiling) {
+        step = std::min(step, (kCeiling / scaled - start) / static_cast<f32>(frame + 1));
+      }
+    }
+    for (size_t frame = 0; frame < frames; ++frame) {
+      const f32 factor = gain * std::max(target, start + step * static_cast<f32>(frame + 1));
+      for (u32 channel = 0; channel < channels; ++channel) {
+        samples[frame * channels + channel] *= factor;
+      }
+    }
+  }
+
   f32 reduction_ = 1.0f;
 };
 

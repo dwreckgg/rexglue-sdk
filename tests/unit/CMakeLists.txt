@@ -8,6 +8,7 @@ add_executable(
   crash_child_runner.cpp
   hid/xam_input_error_test.cpp
   apu/audio_system_test.cpp
+  apu/output_gain_test.cpp
   apu/sdl3_audio_test.cpp
   hid/input_system_test.cpp
   hid/sdl3_input_test.cpp

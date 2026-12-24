@@ -508,7 +508,7 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       }
       const f32 stage_gain =
           out_channels == 2 ? constant_gain * kStereoDownmixMakeup : constant_gain;
-      if (s.output_gain.Process(s.out.data(), out_samples, stage_gain) &&
+      if (s.output_gain.Process(s.out.data(), out_samples, out_channels, stage_gain) &&
           s.limited_chunks++ == 0) {
         REXAPU_INFO("Audio output: the limiter engaged for the first time (gain={:.2f})",
                     settings_.gain.Get());
