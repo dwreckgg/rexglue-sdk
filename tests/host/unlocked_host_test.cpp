@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <limits>
 #include <vector>
 
@@ -2849,11 +2850,13 @@ struct FightTotals {
 // otherwise; the guard must cope with both.
 enum class ReportOrder { kPacingFirst, kHoldWaitFirst };
 
+// real_ms, pass_ms: the GPU time of the real frame and of one pass.
 template <typename Fate>
-FightTotals RunFight(BudgetGuard& g, uint32_t ticks, ReportOrder order, Fate fate) {
+FightTotals RunFight(BudgetGuard& g, uint32_t ticks, ReportOrder order, Fate fate, double real_ms = 2.0,
+                     double pass_ms = 2.0) {
   FightTotals r;
-  g.ObserveReal(2.0);
-  g.ObservePass(2.0, 0.05, 1);
+  g.ObserveReal(real_ms);
+  g.ObservePass(pass_ms, 0.05, 1);
   for (uint32_t t = 0; t < ticks; ++t) {
     const uint32_t extra = g.AllowedExtraPasses(3);
     if (extra == 0) {
@@ -2870,10 +2873,24 @@ FightTotals RunFight(BudgetGuard& g, uint32_t ticks, ReportOrder order, Fate fat
     if (order == ReportOrder::kHoldWaitFirst && f.hold_ms > 0.0) g.NoteHoldWait(f.hold_ms);
     g.NotePassPacing(extra, f.shown, extra - f.shown);
     if (order == ReportOrder::kPacingFirst && f.hold_ms > 0.0) g.NoteHoldWait(f.hold_ms);
-    g.ObserveReal(2.0);
-    g.ObservePass(2.0 + 1.7 * double(extra - 1u), 0.05, extra);
+    g.ObserveReal(real_ms);
+    g.ObservePass(pass_ms + 0.85 * pass_ms * double(extra - 1u), 0.05, extra);
   }
   return r;
+}
+
+// Multi-pass ticks on an ample GPU, wholly late where `late` has a true: whether the guard has stepped down after them.
+bool StepsDown(std::initializer_list<bool> late) {
+  BudgetGuard g;
+  g.ObserveReal(2.0);
+  g.ObservePass(2.0, 0.05, 1);
+  for (const bool l : late) {
+    const uint32_t extra = g.AllowedExtraPasses(3);
+    if (extra < 3u) return true;
+    g.NoteSubmittedExtra(extra);
+    g.NotePassPacing(extra, l ? 0u : extra, l ? extra : 0u);
+  }
+  return g.AllowedExtraPasses(3) < 3u;
 }
 
 // Two late ticks in a row at 3 passes, `clean` clean ticks at 3 passes once the guard is back there, two late ticks
@@ -2998,6 +3015,95 @@ void TestGuardOverAFight() {
       CHECK(g.hold_wait_bumps() == 6u);
       CHECK(r.shown == 3u * kMinute - 6u * (3u + 120u));
     }
+  }
+}
+
+// Late ticks that are neither single nor in a row, and a GPU whose estimates never allow three passes.
+void TestGuardLatePatterns() {
+  constexpr uint32_t kMinute = 3600;
+  CASE("fight.two_pass_gpu_one_late_tick_costs_only_itself_after_a_step_down");
+  {
+    // Real 5 ms and pass 5 ms leave room for two passes. The first two ticks are late, which gives 240 ticks at one
+    // pass; from then on one late tick every 10 s. The cap goes back up to 3, a count this GPU never tries: NOT a guard
+    // that takes the cap for unconfirmed for ever and steps down at each single late tick.
+    BudgetGuard g;
+    const FightTotals r = RunFight(
+        g, kMinute, ReportOrder::kPacingFirst,
+        [](uint32_t t, uint32_t extra) {
+          return BatchFate{t < 2u || t % 600u == 599u ? 0u : extra, 0.0};
+        },
+        5.0, 5.0);
+    CHECK(r.overruns == 2u + 6u);
+    CHECK(r.shown == 2u * kMinute - 2u * 2u - 240u - 6u * 2u);
+    CHECK(g.max_extra_cap() == 3u);
+  }
+  CASE("fight.wholly_late_at_every_third_tick_steps_down");
+  {
+    // Never two in a row, and a third of the pictures lost. NOT a guard that only looks at streaks: 1200 overruns.
+    BudgetGuard g;
+    const FightTotals r = RunFight(g, kMinute, ReportOrder::kPacingFirst, [](uint32_t t, uint32_t extra) {
+      return BatchFate{t % 3u == 0u ? 0u : extra, 0.0};
+    });
+    CHECK(r.overruns <= 60u);
+    CHECK(r.overruns >= 6u);  // it still tries again
+  }
+  CASE("fight.three_wholly_late_ticks_in_eight");
+  {
+    CHECK(StepsDown({true, false, true, false, true}));
+    CHECK(StepsDown({true, false, false, true, false, false, false, true}));          // the first and the eighth
+    CHECK(!StepsDown({true, false, false, true, false, false, false, false, true}));  // the first and the ninth
+    CHECK(!StepsDown({true, false, false, false, true, false, false, false}));        // two in eight
+  }
+  CASE("fight.partly_late_ticks_need_a_streak");
+  {
+    // One of three pictures late at every third tick: stepping down would cost more pictures than it saves.
+    BudgetGuard g;
+    const FightTotals r = RunFight(g, kMinute, ReportOrder::kPacingFirst, [](uint32_t t, uint32_t extra) {
+      return BatchFate{t % 3u == 0u && extra > 1u ? extra - 1u : extra, 0.0};
+    });
+    CHECK(r.shown == 3u * kMinute - kMinute / 3u);
+  }
+  CASE("fight.what_counts_as_late_in_the_window");
+  {
+    // Partly late ticks do not count, even when a wholly late one follows.
+    BudgetGuard partly;
+    for (int i = 0; i < 2; ++i) {
+      partly.NotePassPacing(3, 2, 1);
+      partly.NotePassPacing(3, 3, 0);
+    }
+    partly.NotePassPacing(3, 0, 3);
+    CHECK(partly.max_extra_cap() == 3u);
+    // Late ticks with a single pass have their own cooldown and do not count.
+    BudgetGuard single;
+    for (int i = 0; i < 2; ++i) {
+      single.NotePassPacing(1, 0, 1);
+      single.NotePassPacing(1, 1, 0);
+    }
+    single.NotePassPacing(3, 0, 3);
+    CHECK(single.max_extra_cap() == 3u);
+    // A step down starts the window again: at two passes, one clean tick and one late tick are no second step.
+    BudgetGuard again;
+    for (int i = 0; i < 2; ++i) {
+      again.NotePassPacing(3, 0, 3);
+      again.NotePassPacing(3, 3, 0);
+    }
+    again.NotePassPacing(3, 0, 3);
+    CHECK(again.max_extra_cap() == 2u);
+    again.NotePassPacing(2, 2, 0);
+    again.NotePassPacing(2, 0, 2);
+    CHECK(again.max_extra_cap() == 2u);
+  }
+  CASE("fight.a_new_scene_forgets_the_late_ticks");
+  {
+    BudgetGuard g;
+    for (int i = 0; i < 2; ++i) {
+      g.NotePassPacing(3, 0, 3);
+      g.NotePassPacing(3, 3, 0);
+    }
+    g.OnSceneEnter();
+    g.NotePassPacing(3, 0, 3);
+    CHECK(g.max_extra_cap() == 3u);
+    CHECK(g.late_bumps() == 0u);
   }
 }
 
@@ -3200,6 +3306,7 @@ int main() {
   TestGpuTime();
   TestBatch4();
   TestGuardOverAFight();
+  TestGuardLatePatterns();
   TestSceneSpan();
   TestVkPassHelpers();
   (void)FromBits;

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -27,6 +28,7 @@ struct BudgetConfig {
   uint32_t multi_backoff_max_ticks = 600;     // maximum exponential backoff ticks (10 s) for repeated multi-pass overruns
   uint32_t multi_level_decay_ticks = 120;     // clean ticks at the pass count that failed, per backoff level given back
   uint32_t late_streak_threshold = 2;         // consecutive late ticks before backing off (avoids tripping on isolated hitches)
+  uint32_t late_window_threshold = 3;         // wholly late multi-pass ticks among the last 8 that back off without a streak
   uint32_t late_cooldown_ticks = 30;          // initial ticks to stand down after sustained single-pass SlotLatest misses (0.5 s)
   uint32_t late_cooldown_max_ticks = 240;     // maximum exponential cooldown ticks (4 s) for repeated single-pass late probes
   uint32_t probe_interval = 60;               // re-probe once per 60 skipped ticks if real frame has room
@@ -54,6 +56,7 @@ class BudgetGuard {
     multi_unproven_ = false;
     consecutive_late_ticks_ = 0;
     whole_late_ticks_ = 0;
+    whole_late_history_ = 0;
     late_backoff_level_ = 0;
   }
 
@@ -153,9 +156,14 @@ class BudgetGuard {
   // preventing 100%-late thrash loops while tolerating isolated single-tick hitches: a step down needs
   // late_streak_threshold late ticks in a row. The wholly late ones among them count one step each, so a GPU that never
   // makes it ends up where a step per tick would have put it. A wholly late tick at a cap no clean tick has confirmed
-  // yet (just lowered by this rule, or just raised) steps down at once.
+  // yet (just lowered by this rule, or just raised) steps down at once; one with fewer passes than the cap says nothing
+  // about it. late_window_threshold wholly late ticks among the last 8 step down too, in a row or not.
   void NotePassPacing(uint32_t extra_count, uint32_t presented_count, uint32_t late_or_dropped_count) {
     if (extra_count == 0) return;
+    if (extra_count > 1) {
+      const bool whole_late = late_or_dropped_count != 0 && presented_count == 0;
+      whole_late_history_ = uint8_t((whole_late_history_ << 1) | (whole_late ? 1u : 0u));
+    }
     if (late_or_dropped_count == 0) {
       if (presented_count > 0) {
         consecutive_late_ticks_ = 0;
@@ -171,8 +179,9 @@ class BudgetGuard {
     if (extra_count > 1) {
       multi_clean_ticks_ = 0;
       if (presented_count == 0) ++whole_late_ticks_;
-      const bool failed_again = multi_unproven_ && presented_count == 0;
-      if (failed_again || consecutive_late_ticks_ >= cfg_.late_streak_threshold) {
+      const bool failed_again = multi_unproven_ && extra_count >= max_extra_cap_ && presented_count == 0;
+      const bool often = presented_count == 0 && uint32_t(std::popcount(whole_late_history_)) >= cfg_.late_window_threshold;
+      if (failed_again || often || consecutive_late_ticks_ >= cfg_.late_streak_threshold) {
         ++late_bumps_;
         StepDownMulti(extra_count, std::max(whole_late_ticks_, 1u));
         multi_unproven_ = true;
@@ -277,6 +286,7 @@ class BudgetGuard {
     multi_failed_extra_ = failed_extra;
     multi_clean_ticks_ = 0;
     multi_unproven_ = false;
+    whole_late_history_ = 0;
   }
 
   // A tick whose passes were all in time. Only ticks with at least as many passes as the last failure had give a level
@@ -308,6 +318,7 @@ class BudgetGuard {
   bool multi_unproven_ = false;          // the cap changed and no clean tick has confirmed it yet
   uint32_t consecutive_late_ticks_ = 0;
   uint32_t whole_late_ticks_ = 0;        // those of the late streak that showed no predicted picture
+  uint8_t whole_late_history_ = 0;       // the last 8 multi-pass ticks since a step down, newest in bit 0, 1 = no picture
   uint32_t late_backoff_level_ = 0;
   uint64_t skips_ = 0;
   uint64_t hold_wait_bumps_ = 0;
