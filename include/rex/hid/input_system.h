@@ -77,7 +77,7 @@ class REX_HID_API InputSettings final : public SettingOwner {
  * one when nothing else is present. Without input capture only the keyboard and mouse source reads
  * neutral, and AcquireUIBlock makes every user neutral. Any thread.
  */
-REX_DECLARE_INTERFACE(IInputSystem, 8)
+REX_DECLARE_INTERFACE(IInputSystem, 9)
   static constexpr u32 kMaxUsers = 4;
 
   /** The user value for GetKeystroke that takes a keystroke from any user. */
@@ -92,12 +92,20 @@ REX_DECLARE_INTERFACE(IInputSystem, 8)
   virtual InputSettings& GetSettings() = 0;
 
   /**
-   * Reads a user's pad.
+   * Reads a user's pad. A button pressed and let go since the last read of the calling thread
+   * counts as down in this one, unless that read is more than 250 ms ago or a UI block, a neutral
+   * hold or a focus loss came between. Threads do not take each other's.
    *
    * @param user Slot 0 to 3.
    * @return The reading, or kNotFound when no pad is assigned to the user.
    */
   [[nodiscard]] virtual Result<PadReading> GetState(u32 user) = 0;
+
+  /**
+   * Reads a user's pad as GetState does, but reports only what is down now and leaves a short press
+   * for the next GetState.
+   */
+  [[nodiscard]] virtual Result<PadReading> PeekState(u32 user) = 0;
 
   /**
    * Returns the pad buttons that went down since the last call, and clears them. A press and

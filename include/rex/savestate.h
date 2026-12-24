@@ -937,6 +937,12 @@ struct GpuDiscardStats {
   uint64_t draws = 0;
   uint64_t waits = 0;
 };
+// True between BeginGpuDiscard() and EndGpuDiscard(), so while a rollback runs frames again. Any thread. It lives in
+// savestate_switch.cpp and not in the glue because rexxam asks it and does not link rexkernel.
+REX_SAVESTATE_API bool IsGpuDiscardActive();
+namespace detail {
+REX_SAVESTATE_API void SetGpuDiscardActive(bool active);
+}  // namespace detail
 // Declared in <rex/kernel/savestate_glue.h> (REX_KERNEL_API): void BeginGpuDiscard();
 // Declared in <rex/kernel/savestate_glue.h> (REX_KERNEL_API): void EndGpuDiscard();
 // Declared in <rex/kernel/savestate_glue.h> (REX_KERNEL_API): GpuDiscardStats GetGpuDiscardStats();

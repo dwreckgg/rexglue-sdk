@@ -116,14 +116,23 @@ inline rex::kernel::X_RESULT TakeInputKeystroke(rex::hid::IInputSystem& input, u
       std::clamp(settings.mnk_user_index.Get(), 0,
                  static_cast<i32>(rex::hid::IInputSystem::kMaxUsers - 1)));
   for (u32 candidate = first; candidate < last; ++candidate) {
-    if (want_gamepad && input.GetState(candidate)) {
+    if (want_gamepad && input.PeekState(candidate)) {
       return rex::kernel::X_ERROR_EMPTY;
     }
-    if (keyboard_attached && candidate == keyboard_slot && input.GetState(candidate)) {
+    if (keyboard_attached && candidate == keyboard_slot && input.PeekState(candidate)) {
       return rex::kernel::X_ERROR_EMPTY;
     }
   }
   return rex::kernel::X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+/**
+ * Reads a user's pad for the title. A frame that a rollback runs again takes its recorded input, so
+ * `rerun` leaves a short press for the next new frame.
+ */
+inline Result<rex::hid::IInputSystem::PadReading> ReadInputState(rex::hid::IInputSystem& input,
+                                                                 u32 user, bool rerun) {
+  return rerun ? input.PeekState(user) : input.GetState(user);
 }
 
 /**

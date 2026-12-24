@@ -112,6 +112,31 @@ REX_TEST_CASE("an any user keystroke reports the user that produced it", "[kerne
   });
 }
 
+REX_TEST_CASE("a short press stays for the state read of a new frame",
+              "[kernel][xam][input][tap]") {
+  using namespace rex::test_input;
+  using rex::hid::kPadA;
+  Run("fake_a", [](rex::hid::IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    g_fake[0].states[1] = Buttons(0);
+    const auto read = [&](bool rerun) {
+      auto reading = rex::xam::ReadInputState(input, 0, rerun);
+      REQUIRE(reading.has_value());
+      return reading->state.buttons;
+    };
+    CHECK(read(false) == 0);
+    g_fake[0].presses[1] = kPadA;
+    CHECK(read(true) == 0);
+    // An empty keystroke queue asks whether the pad is there.
+    u32 user = 0;
+    rex::xam::X_INPUT_KEYSTROKE out{};
+    CHECK(rex::xam::TakeInputKeystroke(input, user, rex::xam::kXInputFlagGamepad, out) ==
+          rex::kernel::X_ERROR_EMPTY);
+    CHECK(read(false) == kPadA);
+    CHECK(read(false) == 0);
+  });
+}
+
 REX_TEST_CASE("a keystroke query without the gamepad bit leaves a pad key queued",
               "[kernel][xam][input]") {
   using namespace rex::test_input;
