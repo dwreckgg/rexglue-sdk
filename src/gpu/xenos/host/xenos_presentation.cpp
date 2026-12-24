@@ -5,6 +5,7 @@
 
 #include <imgui.h>
 
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/logging/log_category.h>
 
 #include "gpu/xenos/env_switch.h"
@@ -110,7 +111,8 @@ bool XenosPresentation::CanPresentDirectly() const {
   return presenter_->SupportsGuestThreadPaint() &&
          IsDirectPresent({.switched_on = direct_present_on_,
                           .has_overlay = draw_data_ != nullptr,
-                          .present_vsync = driver_.IsPresentVSyncEnabled(),
+                          .present_vsync = IsDisplayVsync(driver_.IsPresentVSyncEnabled(),
+                                                          unlocked::ActiveRate()),
                           .frame_limit = driver_.GetFrameLimit()});
 }
 

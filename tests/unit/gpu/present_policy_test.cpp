@@ -153,6 +153,16 @@ REX_TEST_CASE("Only a non zero sync interval makes the present vsync implicit", 
   CHECK_FALSE(IsVsyncImplicit(ChoosePresentSync(false, false)));
 }
 
+REX_TEST_CASE("The vsync setting has an effect only at rate 60", "[gpu][present]") {
+  using rex::gpu::IsDisplayVsync;
+  STATIC_REQUIRE(IsDisplayVsync(true, 60));
+  STATIC_REQUIRE_FALSE(IsDisplayVsync(false, 60));
+  for (const rex::i32 rate : {120, 240, 0}) {  // 0: unlocked
+    CHECK_FALSE(IsDisplayVsync(true, rate));
+    CHECK_FALSE(IsDisplayVsync(false, rate));
+  }
+}
+
 REX_TEST_CASE("A paint connection is stale when the requested vsync differs", "[gpu][present]") {
   CHECK_FALSE(IsPaintConnectionVsyncStale(true, true));
   CHECK_FALSE(IsPaintConnectionVsyncStale(false, false));

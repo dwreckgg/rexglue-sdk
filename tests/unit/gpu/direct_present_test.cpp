@@ -74,6 +74,8 @@ class FakePresenter final : public Presenter {
 
   std::atomic<PaintResult> next_result{PaintResult::kPresented};
   std::atomic<int> connects{0};
+  /** The vsync value of the newest connection, which the Vulkan swap chain keeps for its life. */
+  std::atomic<bool> connected_vsync{false};
   std::atomic<bool> overlap{false};
   /** How long a paint or a connection stays in the swap chain. The real one takes 100 us. */
   std::atomic<int> hold_us{0};
@@ -86,6 +88,7 @@ class FakePresenter final : public Presenter {
     Enter();
     ++connects;
     width = new_width;
+    connected_vsync = GetPaintConnectionVsync();
     is_vsync_implicit_out = GetPaintConnectionVsync();
     Leave();
     return SurfacePaintConnectResult::kSuccess;
@@ -428,6 +431,61 @@ REX_TEST_CASE("the display vsync and the frame limit keep the present thread",
   f.Swap();
   f.Present();
   f.CheckOnePaint(true, false, 2);
+}
+
+REX_TEST_CASE("an unlocked rate drops the display vsync and rate 60 takes it back",
+              "[gpu][direct_present]") {
+  Fixture f;
+  const bool overlay = GENERATE(false, true);
+  const auto present = [&] { overlay ? f.PresentWithOverlay() : f.Present(); };
+  REQUIRE(f.settings.present_vsync.Set(true));
+  present();
+  CHECK(f.presenter().connected_vsync);
+  int connects = f.presenter().connects;
+  for (const rex::i32 rate : {120, 60, 0, 60, 240}) {
+    // The rate is known only when a title starts, so it changes under an open window.
+    rex::gpu::unlocked::SetActiveRate(rate);
+    f.Swap();
+    present();
+    present();
+    // One new swap chain for the change, none for the frames after it.
+    CHECK(f.presenter().connects == ++connects);
+    CHECK(f.presenter().connected_vsync == (rate == 60));
+    for (u32 frame = 0; frame < 5; ++frame) {
+      f.presenter().Take();
+      f.Swap();
+      present();
+      const auto paints = f.presenter().Take();
+      REQUIRE(paints.size() == 1);
+      CHECK((paints[0].thread == f.guest_thread) == (rate != 60 && !overlay));
+    }
+    CHECK(f.presenter().connects == connects);
+  }
+  // At an unlocked rate the setting changes nothing.
+  REQUIRE(f.settings.present_vsync.Set(false));
+  f.Swap();
+  present();
+  CHECK(f.presenter().connects == connects);
+}
+
+REX_TEST_CASE("the guest thread leaves a swap chain of the old vsync value to the present thread",
+              "[gpu][direct_present]") {
+  Fixture f;
+  REQUIRE(f.settings.present_vsync.Set(true));
+  rex::gpu::unlocked::SetActiveRate(120);
+  f.Present();
+  f.Swap();
+  f.presenter().Take();
+  const int connects = f.presenter().connects;
+
+  rex::gpu::unlocked::SetActiveRate(60);
+  f.Swap();
+  CHECK(f.presenter().Take().empty());
+  CHECK(f.presenter().connects == connects);
+  f.Present();
+  CHECK(f.presenter().connects == connects + 1);
+  CHECK(f.presenter().connected_vsync);
+  f.CheckOnePaint(false, true, 2);
 }
 
 REX_TEST_CASE("a resize and an outdated swap chain reconnect on the present thread",

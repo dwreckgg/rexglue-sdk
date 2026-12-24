@@ -43,6 +43,17 @@ constexpr bool IsVsyncImplicit(const PresentSync& sync) {
   return sync.sync_interval != 0;
 }
 
+/**
+ * Reports whether presents wait for the display. Predicted frames go out between the real ones, at
+ * times a wait would move, so the vsync setting has an effect only at rate 60.
+ *
+ * @param requested gpu.present_vsync.
+ * @param active_rate unlocked::ActiveRate, 60 when no predicted frames are made.
+ */
+constexpr bool IsDisplayVsync(bool requested, i32 active_rate) {
+  return requested && active_rate == 60;
+}
+
 /** Reports whether a connection made for one vsync value no longer matches the requested value. */
 constexpr bool IsPaintConnectionVsyncStale(bool connected_vsync, bool requested_vsync) {
   return connected_vsync != requested_vsync;

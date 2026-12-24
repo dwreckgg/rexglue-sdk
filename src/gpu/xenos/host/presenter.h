@@ -403,6 +403,8 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
    * instead of the cvar, so both keep the same value until the next reconnection.
    */
   bool GetPaintConnectionVsync() const { return surface_paint_connection_vsync_; }
+  /** The vsync value a paint connection made now gets. It differs after a change of the rate too. */
+  bool GetRequestedVsync() const;
 
   const XenosGraphicsDriverBase& GetDriver() const { return driver_; }
 
