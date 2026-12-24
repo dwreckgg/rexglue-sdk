@@ -98,7 +98,7 @@ class LateWindow {
 
   bool Allowed() const { return !tripped_; }
 
-  // The scene gate going false.
+  // A new scene (scene.h SceneSpan).
   void Reset() { Clear(); }
 
  private:

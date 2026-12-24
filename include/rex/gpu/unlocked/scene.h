@@ -65,6 +65,27 @@ constexpr bool SceneGate(uint64_t now, uint64_t prev) {
   return SceneAllows(now) && SceneAllows(prev);
 }
 
+// Whether a fight that starts again is a new scene, whose GPU cost the budget guard has to learn from nothing. A
+// rollback closes the gate for a frame or two at a time in the middle of a round: the stage and its cost are the same,
+// and a guard that forgot them would try the pass counts that already failed after every rollback. A menu, a load or a
+// round change closes it for longer. Swap numbers may wrap.
+inline constexpr uint32_t kSceneGapSwaps = 30;  // swaps in a row without a fight tick (half a second) make a new scene
+class SceneSpan {
+ public:
+  void NoteFightSwap(uint32_t swap) {
+    had_fight_ = true;
+    last_fight_swap_ = swap;
+  }
+  // enter_swap: the first swap of the fight that starts now.
+  bool IsNewScene(uint32_t enter_swap) const {
+    return !had_fight_ || enter_swap - last_fight_swap_ > kSceneGapSwaps;
+  }
+
+ private:
+  bool had_fight_ = false;
+  uint32_t last_fight_swap_ = 0;
+};
+
 // The game's thread: applies SceneWrite(current word, allows, game_frame) by a compare-exchange loop (Task 8 wires the
 // game; DOA4_UF_FORCE=scene_on in Task 4).
 REX_GPU_UNLOCKED_API void SetSceneAllows(bool allows, uint32_t game_frame);

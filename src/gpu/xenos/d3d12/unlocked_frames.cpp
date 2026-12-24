@@ -514,6 +514,7 @@ struct UnitState {
       UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
   bool in_fight = false;
   uint32_t fight_enter_swap = 0;
+  neutral::SceneSpan scene_span;
   uint32_t start_skipped_guard_swap = UINT32_MAX;  // swap whose start save StartTick skipped for BudgetGuard
   uint32_t guard_drained_to = 0;
   uint32_t last_scale_area = 0;  // reset guard on scale change
@@ -1626,6 +1627,15 @@ void ResetTick(KeptTick& t, uint32_t swap, uint64_t first_frame) {
 void TakeStartSave(D3D12CommandProcessor& cp, uint32_t swap);
 void CarryTick(KeptTick& t, uint32_t swap);
 
+// The first fight tick after the gate was shut. Timings of earlier ticks still on the GPU stay dropped
+// (fight_enter_swap); the guard starts over only in a new scene.
+void EnterFight(UnitState& s, uint32_t swap) {
+  if (s.in_fight) return;
+  s.in_fight = true;
+  s.fight_enter_swap = swap;
+  if (s.scene_span.IsNewScene(swap)) s.guard.OnSceneEnter();
+}
+
 // A new tick's first BeginSubmission: whether it is kept; a kept tick needs the hold of the one before over (at the
 // latest here, waiting once).
 void StartTick(D3D12CommandProcessor& cp) {
@@ -1647,11 +1657,7 @@ void StartTick(D3D12CommandProcessor& cp) {
     s.last_scale_area = area;
     s.guard.Reset();
   }
-  if (!s.in_fight) {
-    s.in_fight = true;
-    s.fight_enter_swap = swap;
-    s.guard.OnSceneEnter();
-  }
+  EnterFight(s, swap);
   s.fight_tick_ring[swap & 15u] = swap;
   // The hold's decisions are HoldMachine::StartKeptTick's: the fence is asked only while holding, the wait only when
   // the pass is not complete.
@@ -4534,11 +4540,8 @@ PassResult MakePredicted(const Context& ctx, float t) {
     s.in_fight = false;
     neutral::SetStoodDown(true);
   } else if (gate) {
-    if (!s.in_fight) {
-      s.in_fight = true;
-      s.fight_enter_swap = swap;
-      s.guard.OnSceneEnter();
-    }
+    EnterFight(s, swap);
+    s.scene_span.NoteFightSwap(swap);
     s.fight_tick_ring[swap & 15u] = swap;
     neutral::SetStoodDown(false);
     if (s.counts.fight_ticks > 0) {

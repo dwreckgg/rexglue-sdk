@@ -3001,6 +3001,76 @@ void TestGuardOverAFight() {
   }
 }
 
+// scene.h SceneSpan: which gaps between fight ticks keep what the budget guard learnt.
+void TestSceneSpan() {
+  CASE("scene_span.first_fight");
+  {
+    const SceneSpan span;
+    CHECK(span.IsNewScene(0));
+    CHECK(span.IsNewScene(1));
+    CHECK(span.IsNewScene(100000));
+  }
+  CASE("scene_span.gap_lengths");
+  {
+    SceneSpan span;
+    span.NoteFightSwap(1000);
+    CHECK(!span.IsNewScene(1001));  // no swap without a fight tick
+    CHECK(!span.IsNewScene(1003));  // one scene discontinuity: the gate is shut at two swaps
+    CHECK(!span.IsNewScene(1000 + kSceneGapSwaps));      // 29 swaps between
+    CHECK(span.IsNewScene(1000 + kSceneGapSwaps + 1));   // exactly 30
+    CHECK(span.IsNewScene(1000 + 3600));
+    span.NoteFightSwap(5000);  // measured from the newest fight tick
+    CHECK(!span.IsNewScene(5003));
+  }
+  CASE("scene_span.swap_numbers_wrap");
+  {
+    SceneSpan span;
+    span.NoteFightSwap(0xFFFFFFFEu);
+    CHECK(!span.IsNewScene(1));
+    CHECK(span.IsNewScene(40));
+  }
+  CASE("scene_span.rollbacks_do_not_make_the_guard_try_again");
+  {
+    // A minute of a fight on a GPU that never makes a multi-pass tick, a rollback every second (two swaps without a
+    // fight tick each). The guard is asked as the backends ask it. NOT a guard that starts over at every rollback: two
+    // overrunning ticks after each of them.
+    constexpr uint32_t kMinute = 3600;
+    BudgetGuard g;
+    SceneSpan span;
+    bool in_fight = false;
+    uint32_t new_scenes = 0;
+    uint32_t overruns = 0;
+    for (uint32_t swap = 10; swap < 10 + kMinute; ++swap) {
+      if (swap % 60u >= 58u) {
+        in_fight = false;
+        continue;
+      }
+      if (!in_fight) {
+        in_fight = true;
+        if (span.IsNewScene(swap)) {
+          g.OnSceneEnter();
+          ++new_scenes;
+        }
+      }
+      span.NoteFightSwap(swap);
+      const uint32_t extra = g.AllowedExtraPasses(3);
+      if (extra == 0) {
+        g.NoteSkipped();
+      } else {
+        g.NoteSubmittedExtra(extra);
+        const uint32_t shown = extra > 1 ? 0u : extra;
+        if (extra > 1) ++overruns;
+        g.NotePassPacing(extra, shown, extra - shown);
+        g.ObservePass(2.0 + 1.7 * double(extra - 1u), 0.05, extra);
+      }
+      g.ObserveReal(2.0);
+    }
+    CHECK(new_scenes == 1u);
+    CHECK(overruns <= 8u);
+    CHECK(overruns >= 4u);
+  }
+}
+
 void TestVkPassHelpers() {
   CASE("vk.pass_helpers");
   {
@@ -3130,6 +3200,7 @@ int main() {
   TestGpuTime();
   TestBatch4();
   TestGuardOverAFight();
+  TestSceneSpan();
   TestVkPassHelpers();
   (void)FromBits;
   if (g_failures != 0) {

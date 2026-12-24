@@ -1363,6 +1363,7 @@ struct UnitState {
       UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
   bool in_fight = false;
   u32 fight_enter_swap = 0;
+  neutral::SceneSpan scene_span;
   u32 start_skipped_guard_swap = UINT32_MAX;
   u32 last_scale_area = 0;
   bool last_tick_made = false;
@@ -2352,6 +2353,18 @@ void ResetTick(KeptTick& t, u32 swap, u64 first_frame) {
   t.swap_tail_elements = 0;
 }
 
+// The first fight tick after the gate was shut. Timings of earlier ticks still on the GPU stay dropped
+// (fight_enter_swap); the guard, or the late window that stands in for it, starts over only in a new scene.
+void EnterFight(UnitState& s, u32 swap) {
+  if (s.in_fight) return;
+  s.in_fight = true;
+  s.fight_enter_swap = swap;
+  if (s.scene_span.IsNewScene(swap)) {
+    s.guard.OnSceneEnter();
+    s.late_window.Reset();
+  }
+}
+
 void StartTick(VulkanCommandProcessor& cp) {
   UnitState& s = St();
   s.tick_started = true;
@@ -2371,12 +2384,7 @@ void StartTick(VulkanCommandProcessor& cp) {
     s.guard.Reset();
     s.late_window.Reset();
   }
-  if (!s.in_fight) {
-    s.in_fight = true;
-    s.fight_enter_swap = swap;
-    s.guard.OnSceneEnter();
-    s.late_window.Reset();
-  }
+  EnterFight(s, swap);
   s.fight_tick_ring[swap & 15u] = swap;
 
   const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
@@ -4768,12 +4776,8 @@ PassResult MakePredicted(const Context& ctx, float t) {
 
   StandDown reason = StandDown::kScene;
   if (gate) {
-    if (!s.in_fight) {
-      s.in_fight = true;
-      s.fight_enter_swap = swap;
-      s.guard.OnSceneEnter();
-      s.late_window.Reset();
-    }
+    EnterFight(s, swap);
+    s.scene_span.NoteFightSwap(swap);
     s.fight_tick_ring[swap & 15u] = swap;
     neutral::SetStoodDown(false);
     if (s.counts.fight_ticks > 0) {
@@ -4797,7 +4801,6 @@ PassResult MakePredicted(const Context& ctx, float t) {
   } else {
     ClearPendingPresents(false);
     s.in_fight = false;
-    s.late_window.Reset();
     neutral::SetStoodDown(true);
     s.current_gap = 0;
     s.last_tick_presented_any = false;

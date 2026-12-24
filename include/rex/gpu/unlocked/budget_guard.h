@@ -57,8 +57,8 @@ class BudgetGuard {
     late_backoff_level_ = 0;
   }
 
-  // Called when entering an active fight scene (scene gate false -> true) so stale estimates from
-  // menus, loading screens, or a lighter previous stage never cause a cold-start overshoot.
+  // Called when a new scene starts (scene.h SceneSpan) so stale estimates from menus, loading screens, or a
+  // lighter previous stage never cause a cold-start overshoot.
   void OnSceneEnter() { Reset(); }
 
   void ObserveReal(double real_gpu_ms) {
