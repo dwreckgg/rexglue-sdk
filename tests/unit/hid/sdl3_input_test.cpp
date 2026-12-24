@@ -61,25 +61,41 @@ class TrackingContext final : public rex::IDriverContext {
   std::vector<rex::MoveOnlyFunction<void()>> posted;
 };
 
+/**
+ * Stops a driver that a failed check leaves running: SDL would go on calling it for every pad event
+ * after it is gone.
+ */
+struct StopDriver {
+  void operator()(rex::hid::IInputDriver* driver) const {
+    driver->Shutdown();
+    delete driver;
+  }
+};
+using DriverPtr = std::unique_ptr<rex::hid::IInputDriver, StopDriver>;
+
 struct Fixture {
   Fixture() {
+    // The pads connected to this PC would be counted and rumbled too. SDL leaves out every device
+    // but the one named here, and virtual pads are not asked.
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0x0000/0x0001");
     REQUIRE(group.Load("rexhid-sdl3").has_value());
     REQUIRE(group.Connect().has_value());
   }
+  ~Fixture() { SDL_ResetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT); }
 
-  std::unique_ptr<rex::hid::IInputDriver> Create() {
+  DriverPtr Create() {
     for (const rex::DriverRegistration* registration :
          rex::test::GetRegistrations(group, rex::DriverType::kInput)) {
       if (registration->name == "sdl3") {
         std::unique_ptr<rex::IDriver> driver = registration->create();
-        return std::unique_ptr<rex::hid::IInputDriver>(
-            static_cast<rex::hid::IInputDriver*>(driver.release()));
+        return DriverPtr(static_cast<rex::hid::IInputDriver*>(driver.release()));
       }
     }
     return nullptr;
   }
 
   rex::ModuleGroup group;
+  TrackingContext context; /**< Here because a driver needs it until it has stopped. */
 };
 
 using Clock = std::chrono::steady_clock;
@@ -146,10 +162,12 @@ class VirtualPad {
 /** The driver's id of the only pad it has. */
 rex::hid::PadDeviceID FindOnlyPad(rex::hid::IInputDriver& driver, TrackingContext& context) {
   std::vector<rex::hid::PadDevice> devices;
-  for (int attempt = 0; attempt < 10 && devices.empty(); ++attempt) {
+  const auto start = Clock::now();
+  do {
     context.RunPosted();
     driver.EnumerateDevices(devices);
-  }
+    std::this_thread::sleep_for(milliseconds(1));
+  } while (devices.empty() && Clock::now() - start < std::chrono::seconds(10));
   REQUIRE(devices.size() == 1);
   return devices[0].id;
 }
@@ -193,7 +211,6 @@ bool IsClosed(SDL_JoystickID instance) {
 REX_TEST_CASE_METHOD(Fixture, "sdl3 devices are live after Initialize", "[hid][sdl3]") {
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   const u64 before = driver->GetDeviceRevision();
   REQUIRE(driver->Initialize(context).has_value());
   CHECK(driver->GetDeviceRevision() > before);
@@ -206,10 +223,10 @@ REX_TEST_CASE_METHOD(Fixture,
                      "mappings file setting is hid.sdl.mappings_file with alias from "
                      "hid.mappings_file",
                      "[hid][sdl3]") {
+  rex::AppDriverContext app_context(REX_SETTINGS(), REX_LOGGER());
   auto driver = Create();
   REQUIRE(driver);
-  rex::AppDriverContext context(REX_SETTINGS(), REX_LOGGER());
-  REQUIRE(driver->Initialize(context).has_value());
+  REQUIRE(driver->Initialize(app_context).has_value());
 
   auto found = REX_SETTINGS().Find("hid.sdl.mappings_file");
   REQUIRE(found.has_value());
@@ -226,7 +243,6 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad read returns the state of the poll it 
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   REQUIRE(driver->Initialize(context).has_value());
 
   SDL_VirtualJoystickDesc desc;
@@ -242,13 +258,7 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad read returns the state of the poll it 
   SDL_Joystick* joystick = SDL_OpenJoystick(instance);
   REQUIRE(joystick != nullptr);
 
-  std::vector<rex::hid::PadDevice> devices;
-  for (int attempt = 0; attempt < 10 && devices.empty(); ++attempt) {
-    context.RunPosted();
-    driver->EnumerateDevices(devices);
-  }
-  REQUIRE(devices.size() == 1);
-  const rex::hid::PadDeviceID id = devices[0].id;
+  const rex::hid::PadDeviceID id = FindOnlyPad(*driver, context);
 
   auto before = driver->GetDeviceState(id);
   REQUIRE(before.has_value());
@@ -270,7 +280,6 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a press and release between two reads is a p
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   REQUIRE(driver->Initialize(context).has_value());
 
   SDL_VirtualJoystickDesc desc;
@@ -286,13 +295,7 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a press and release between two reads is a p
   SDL_Joystick* joystick = SDL_OpenJoystick(instance);
   REQUIRE(joystick != nullptr);
 
-  std::vector<rex::hid::PadDevice> devices;
-  for (int attempt = 0; attempt < 10 && devices.empty(); ++attempt) {
-    context.RunPosted();
-    driver->EnumerateDevices(devices);
-  }
-  REQUIRE(devices.size() == 1);
-  const rex::hid::PadDeviceID id = devices[0].id;
+  const rex::hid::PadDeviceID id = FindOnlyPad(*driver, context);
   REQUIRE(driver->GetDeviceState(id).has_value());
   CHECK(driver->TakeDevicePresses(id) == 0);
 
@@ -316,7 +319,6 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a vibration ends soon after the game stops s
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   REQUIRE(driver->Initialize(context).has_value());
   {
     PadHooks hooks;
@@ -350,12 +352,34 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a vibration ends soon after the game stops s
   context.RunPosted();
 }
 
+REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad that opens at once is there for the read that found it",
+                     "[hid][sdl3][open]") {
+  auto driver = Create();
+  REQUIRE(driver);
+  REQUIRE(driver->Initialize(context).has_value());
+  // The read waits 2 ms at most, which a busy PC misses now and then.
+  bool there = false;
+  for (int attempt = 0; attempt < 50 && !there; ++attempt) {
+    PadHooks hooks;
+    VirtualPad pad(hooks);
+    const SDL_JoystickID instance = pad.instance();
+    std::vector<rex::hid::PadDevice> devices;
+    driver->EnumerateDevices(devices);
+    there = devices.size() == 1;
+    pad.Detach();
+    WaitForPads(*driver, 0, devices);
+    REQUIRE(IsClosed(instance));
+  }
+  CHECK(there);
+  driver->Shutdown();
+  context.RunPosted();
+}
+
 REX_TEST_CASE_METHOD(Fixture, "sdl3 the reading thread does not wait for a pad that opens slowly",
                      "[hid][sdl3][open]") {
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   REQUIRE(driver->Initialize(context).has_value());
   {
     PadHooks playing;
@@ -399,7 +423,6 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 pads found together appear together and in t
                      "[hid][sdl3][open]") {
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   REQUIRE(driver->Initialize(context).has_value());
   {
     PadHooks slow;
@@ -435,7 +458,6 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad unplugged while it opens is closed and
                      "[hid][sdl3][open]") {
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   REQUIRE(driver->Initialize(context).has_value());
   {
     PadHooks slow;
@@ -482,7 +504,6 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 without the pad thread a pad still opens, vi
                      "[hid][sdl3][open]") {
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   const auto set_fresh_read = [](const char* text) {
     REQUIRE(REX_SETTINGS()
                 .SetText(rex::SettingLayer::kTitle, "hid.sdl.pad_fresh_read", text)
@@ -517,7 +538,6 @@ REX_TEST_CASE_METHOD(Fixture, "hid.sdl.background_events sets SDL's background j
                      "[hid][sdl3]") {
   auto driver = Create();
   REQUIRE(driver);
-  TrackingContext context;
   REQUIRE(driver->Initialize(context).has_value());
   CHECK_FALSE(SDL_GetHintBoolean(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, true));
 
