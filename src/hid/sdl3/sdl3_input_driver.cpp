@@ -631,6 +631,8 @@ void SDL3InputDriver::State::PumpAsync() {
   });
   // Run at once means that this is the UI thread, whose loop pumps by itself. A pump here could
   // wait for a pad that is found or opened, with the caller's locks held, and the game behind them.
+  // An app without a UI has no such loop. Its first thread finds a pad plugged in later only while
+  // it reads another one, since the pad thread refreshes SDL for reads alone.
   thread_local bool is_posting = false;
   is_posting = true;
   ScopeGuard posted([]() { is_posting = false; });
