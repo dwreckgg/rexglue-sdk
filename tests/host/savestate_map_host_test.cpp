@@ -253,8 +253,8 @@ static void GroupD(const Space& space) {
     }
     index++;
   }
-  // E0 last page (P5's edge): it lies one page past the physical memory, on no heap, so no store reaches it and it is
-  // no byte's alias; its key is page 0's (R52), inside the table.
+  // E0 last page (P5's edge): on no heap, so no store reaches it; its key is page 0's (R52), inside the table. With
+  // 4 KB host pages it lies one page past the physical memory, with larger ones it is physical page 0.
   CHECK(ss::PageKey(0xFFFFF234u) == 0xA0000u, "PageKey(FFFFF234) is %05X, want A0000", ss::PageKey(0xFFFFF234u));
   // Outside every alias set: the address's own page.
   CHECK(ss::PageKey(0x00010000u) == 0x00010u, "PageKey(00010000) is %05X, want 00010", ss::PageKey(0x00010000u));

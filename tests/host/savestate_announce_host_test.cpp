@@ -522,7 +522,12 @@ static void RunKeys() {
   PrepareAll({phys_page, last_page, g_key, range[0], range[1], range[2], range[3], range[4]});
   // The test space's own check (as T5's group d): the host pointer of guest 0xFFFFE000 and physical_membase +
   // 0x1FFFF000 are one byte of the file, and the guest rule gives the same page.
+  // Committed through these pointers first: with a wrong mapping the checks below fail by name, not in a crash.
   uint8_t* const last_host = Host(0xFFFFE000u);
+  if (!CommitPage(last_host) || !CommitPage(Host(0xE0300000u))) {
+    CHECK(false, "precondition: a page of the E view could not be committed");
+    return;
+  }
   last_host[100] = 0xA5;
   CHECK(g_space.physical_membase[0x1FFFF000ull + 100] == 0xA5,
         "precondition: the host pointer of guest 0xFFFFE000 is not physical page 0x1FFFF");
@@ -592,6 +597,52 @@ static void RunKeys() {
   EndGroup();
   BeginGroup("g");
   CHECK(Same(g_key, g_before), "E0 host pointer: Load(1) did not restore page %05X", unsigned(g_key));
+  EndGroup();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Group q: the 0xE0000000 view's two edges. The wanted keys are worked out by hand: guest 0xDFFFF000 and 0xFFFFE000 are
+// physical page 0x1FFFF, 0xE0000000 is physical page 1, and the last page (0xFFFFF000) takes physical page 0's key.
+
+static void RunEdges() {
+  if (!SetUp("edges")) {
+    return;
+  }
+  BeginGroup("q");
+  const uint32_t pages[] = {0xA0000, 0xA0001, 0xA0002, 0xBFFFE, 0xBFFFF};
+  PrepareAll({pages[0], pages[1], pages[2], pages[3], pages[4]});
+  for (const uint32_t page : pages) {
+    ss::Watch(page, 1);
+  }
+  struct Case {
+    const char* what;
+    uint32_t guest;
+    size_t length;
+    int want[5];  // the map bytes after the announce: 0 = saved
+  };
+  const Case cases[] = {
+      {"across 0xE0000000", 0xDFFFF800u, 0x1000, {1, 0, 1, 1, 0}},
+      {"into the last page", 0xFFFFE800u, 0x1000, {0, 1, 1, 1, 0}},
+      {"the last page alone", 0xFFFFF010u, 16, {0, 1, 1, 1, 1}},
+  };
+  uint32_t frame = 1;
+  for (const Case& c : cases) {
+    ss::Boundary(frame++);
+    int got[5];
+    for (int i = 0; i < 5; ++i) {
+      got[i] = MapAt(pages[i]);
+    }
+    CHECK(got[0] == 1 && got[1] == 1 && got[2] == 1 && got[3] == 1 && got[4] == 1,
+          "%s: precondition: map bytes %d %d %d %d %d, want all armed", c.what, got[0], got[1], got[2], got[3], got[4]);
+    ss::BeforeHostWrite(Host(c.guest), c.length);
+    bool same = true;
+    for (int i = 0; i < 5; ++i) {
+      got[i] = MapAt(pages[i]);
+      same = same && got[i] == c.want[i];
+    }
+    CHECK(same, "%s: map bytes of A0000 A0001 A0002 BFFFE BFFFF are %d %d %d %d %d, want %d %d %d %d %d", c.what, got[0],
+          got[1], got[2], got[3], got[4], c.want[0], c.want[1], c.want[2], c.want[3], c.want[4]);
+  }
   EndGroup();
 }
 
@@ -1035,7 +1086,7 @@ struct ModeRun {
 
 static const ModeRun kRuns[] = {
     {"off", {"e"}},        {"helpers", {"a", "b", "b2"}}, {"detector", {"c"}},
-    {"keys", {"d", "g"}},  {"ranges", {"f", "h", "r"}},   {"kinds", {"k"}},
+    {"keys", {"d", "g"}},  {"edges", {"q"}},  {"ranges", {"f", "h", "r"}},   {"kinds", {"k"}},
     {"logged", {"z", "w", "y", "x", "v"}},  {"loggedoff", {"o"}},
 };
 
@@ -1102,6 +1153,8 @@ int main(int argc, char** argv) {
     RunDetector();
   } else if (mode == "keys") {
     RunKeys();
+  } else if (mode == "edges") {
+    RunEdges();
   } else if (mode == "ranges") {
     RunRanges();
   } else if (mode == "kinds") {

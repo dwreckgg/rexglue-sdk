@@ -528,8 +528,8 @@ static void GroupD(const Space& space) {
 
 static void GroupE(const Space& space) {
   BeginGroup("e");
-  // V3: the last E0 page lies one page past the physical memory, on no heap; its save pointer stays inside the view,
-  // on physical page 0 (savestate_place.h). The last page a store can reach is the one before it.
+  // V3: the last E0 page is on no heap and, with this host's 4 KB pages, one page past the physical memory; its save
+  // pointer stays inside the view, on physical page 0 (savestate_place.h). The page before it is the last one checked.
   uint8_t* last = ss::SavePtr(0xFFFFF000u);
   uint8_t* a0 = ss::SavePtr(0xA0000000u);
   CHECK(last && last == a0, "SavePtr(FFFFF000) = %p, SavePtr(A0000000) = %p", static_cast<void*>(last),

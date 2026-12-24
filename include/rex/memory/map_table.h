@@ -45,19 +45,22 @@ inline constexpr size_t kViewCount = sizeof(kViews) / sizeof(kViews[0]);
 // The file offset the host maps a row at: the row's target rounded down to the host's PAGE size. Every host the SDK
 // runs on takes a page aligned offset (Windows through placeholders, see MapFileView), so with 4 KB pages the
 // 0xE0000000 row keeps its 0x1000; with larger pages it loses it and code adds it (detail::PhysicalHostOffset,
-// mapped_ptr.h). The one copy of this rule: Memory::MapViews, the announce's page key and the host tests' guest space
-// all call it. A second copy, left on the old 64 KB rounding, made the announce save the page before the written one.
+// mapped_ptr.h). The one copy of this rule: GuestAddressSpace::MapViews, the announce's page key and the host tests'
+// guest space all call it. A second copy, left on the old 64 KB rounding, made the announce save the page before the
+// written one.
 inline constexpr uint64_t ViewFileOffset(const ViewRow& row, uint64_t host_page_size) {
   return row.target_address & ~(host_page_size - 1);
 }
 static_assert(ViewFileOffset(kViews[7], 0x1000) == 0x100001000ull, "4 KB pages keep the 0xE0000000 view's page");
 static_assert(ViewFileOffset(kViews[7], 0x4000) == 0x100000000ull, "16 KB pages cannot");
 
-// The size Memory::Initialize makes the section: the views end one page past the physical memory (the 0xE0000000
-// row), rounded up to the host's allocation granularity.
+// The size of the section GuestAddressSpace makes. With 4 KB pages the 0xE0000000 row ends one page past the physical
+// memory; the size is rounded up to the host's allocation granularity.
 inline constexpr uint64_t SectionSize(uint64_t host_granularity) {
   return (0x120000000ull + host_granularity + host_granularity - 1) / host_granularity * host_granularity;
 }
+static_assert(SectionSize(0x10000) == 0x120010000ull, "Windows: 64 KB granularity");
+static_assert(SectionSize(0x1000) == 0x120001000ull, "Linux with 4 KB pages");
 
 // The part of the backing file the save view covers ("entire 4gb space + 512mb physical").
 inline constexpr uint64_t MappingFileSize() {

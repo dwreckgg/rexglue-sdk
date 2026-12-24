@@ -16,9 +16,9 @@
 namespace rex::savestate::detail {
 
 // Where a guest page's bytes live, as one number: for a physical row, the offset into the 512 MiB of physical
-// memory, taken modulo that size; otherwise the file offset. The modulo is for the last E0 page (0xFFFFF000) alone: it
-// lies one page past the physical memory, on no heap (they end at 0xFFD00000), so no store reaches it, and treating it
-// as physical page 0 only keeps its key inside the table and arms a byte no store tests.
+// memory, taken modulo that size; otherwise the file offset. The modulo is for the last E0 page (0xFFFFF000) alone.
+// It is on no heap (they end at 0xFFD00000), so no store reaches it. With 4 KB host pages it lies one page past the
+// physical memory and page 0's key only keeps it inside the table; with larger host pages it IS physical page 0.
 struct Place {
   bool physical;
   uint64_t offset;

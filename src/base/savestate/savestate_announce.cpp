@@ -66,7 +66,8 @@ uint64_t EViewFileOffset() {
 
 // The key of the page a host offset (from virtual_membase, below kHostSpan) reaches.
 // O(1) direct arithmetic matching map_table::kViews; e_view is EViewFileOffset(), read once per range. The E view's last
-// page lies past the physical memory and on no heap; it takes page 0's key, as PageKey gives it (savestate_place.h).
+// page is on no heap and takes page 0's key, as PageKey gives it; with 4 KB host pages it lies past the physical memory,
+// with larger ones it is page 0 (savestate_place.h).
 inline uint32_t KeyOfHostOffsetWithEView(uint64_t offset, uint64_t e_view) {
   if (__builtin_expect(offset < 0x7F000000ull, 1)) {
     return uint32_t(offset >> 12);
