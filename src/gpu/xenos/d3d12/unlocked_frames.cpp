@@ -2049,8 +2049,10 @@ HANDLE EnsureFenceEvent() {
 }
 
 // AtExit only (M2): one wait on the unit's fence for the last value it signalled (the exit wait), then every object
-// goes. When the process is ended by the app's shutdown watchdog before ShutdownContext runs (B3a's reading of the
-// teardown), AtExit never runs and nothing is released: accepted (the process is gone).
+// goes, the texture references of the start saves (start_tex, carry_tex) included: St() is a function-local static, so
+// what it still holds is released at static destruction, when d3d12.dll may be unloaded (the crash at the end of a close
+// up to 0.4.46). When the process is ended by the app's shutdown watchdog before ShutdownContext runs (B3a's reading
+// of the teardown), AtExit never runs and nothing is released: accepted (the process is gone).
 // Fix round 2 (S1), narrowed in fix round 3 (S3, re-review m1): what a failed exit wait leaves is the unit's OWN
 // objects only: the pass objects (fence included), the start-save texture references, and the GPU-time query heap
 // and readback. St() and Go() are function-local statics, so their destructors would release these at static
@@ -2070,7 +2072,17 @@ struct LeftAtExit {
 bool ReleaseObjects() {
   UnitState& s = St();
   PassObjects& o = s.obj;
-  if (!o.fence) return true;
+  const size_t tex_refs = s.start_tex.size() + s.carry_tex[0].size() + s.carry_tex[1].size();
+  auto release_tex_refs = [&s, tex_refs] {
+    s.start_tex.clear();
+    for (std::vector<StartTex>& carry : s.carry_tex) carry.clear();
+    REXGPU_INFO("unlocked: exit released {} texture reference(s)", tex_refs);
+  };
+  if (!o.fence) {
+    // No pass object was made, so no list of the unit's is on the GPU; the CP's await covers the base's.
+    release_tex_refs();
+    return true;
+  }
   if (!WaitPass(o.marks.last_signal)) {
     // Fix round 2 (S1, re-review m1): the GPU may still use the unit's own objects. They move into a holder that is
     // deliberately never destroyed (the one heap allocation at exit, allowed here; not counted: the exit line was written
@@ -2099,6 +2111,7 @@ bool ReleaseObjects() {
     o.fence_event = nullptr;
   }
   o = PassObjects();
+  release_tex_refs();
   return true;
 }
 
