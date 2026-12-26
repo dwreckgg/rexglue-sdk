@@ -101,7 +101,8 @@ constinit std::unique_ptr<uint64_t[]> g_watch_seq;
 constinit uint64_t g_unwatch_skipped = 0;
 constinit std::unique_ptr<uint64_t[]> g_logset;      // the pages armed and logged: watched now or listed by a kept frame
 constinit std::unique_ptr<uint64_t[]> g_scratch;     // the next logset, built by Boundary and Load
-constinit std::unique_ptr<uint64_t[]> g_seen;        // Load's pages done
+constinit std::unique_ptr<uint64_t[]> g_seen;        // Load's pages done (kept zeroed between loads)
+constinit std::unique_ptr<uint32_t[]> g_seen_words;  // Touched word indices in g_seen during Load
 constinit std::shared_ptr<const Bits> g_snapshot;    // a copy of g_watched, null when stale
 constinit const uint64_t* g_logset_snapshot = nullptr;   // non-null when g_logset equals this single immutable snapshot
 constinit Seams g_seams = {};
@@ -790,6 +791,7 @@ void Stop() {
   g_logset_snapshot = nullptr;
   DropMasksOutside();  // T11s: the logged set is empty; a watched page keeps its mask, as it keeps its watch
   g_seen.reset();
+  g_seen_words.reset();
   g_started = false;
   g_has_open = false;
   g_kept = 0;
@@ -892,12 +894,20 @@ LoadResult Load(uint32_t frame) {
     const uint64_t* const wanted = listed.get();
     LoadCounts counts = {};
     const uint32_t keep = g_kept - (g_open - frame);
+    bool same_snapshot = (wanted != nullptr && g_snapshot.get() == wanted && g_logset_snapshot == wanted);
+    for (uint32_t i = 0; same_snapshot && i < keep; ++i) {
+      if (Ring(frame - (keep - 1) + i).listed.get() != wanted) {
+        same_snapshot = false;
+      }
+    }
     // R64: the pages an older kept frame lists (g_scratch, Load's and Boundary's scratch set, until the new logged set
-    // is built below). A page one of them lists and `frame` does not is not written back (L3), but its oldest copy
-    // from `frame` on is the page as at Boundary(frame), which the reopened frame's log must keep so a later Load of
-    // the older frame finds it (6.4).
-    UnionListed(frame - (keep - 1), keep - 1, nullptr);
-    const uint64_t* const older = g_scratch.get();
+    // is built below). When `same_snapshot` is true, every older kept frame has listed == wanted so no page can be in
+    // `older` without also being in `wanted` (carries == 0 guaranteed).
+    const uint64_t* older = nullptr;
+    if (!same_snapshot) {
+      UnionListed(frame - (keep - 1), keep - 1, nullptr);
+      older = g_scratch.get();
+    }
     std::vector<uint32_t> carry_keys;
     std::vector<uint8_t> carry_pages;
     // T15s (P3, carry R66 N2): every buffer the walk below grows is reserved first, from a first walk of the same
@@ -908,13 +918,23 @@ LoadResult Load(uint32_t frame) {
     // A failure (std::bad_alloc, or a size above SetCarryLimitForTest's limit) refuses kNoMemory with nothing written:
     // no guest byte, no map byte, no frame, no watched set, no count. After this, nothing in Load allocates.
     size_t carry_buffered = 0;
+    size_t seen_word_count = 0;
     try {
       if (!g_seen) {
         g_seen = NewBits();
-      } else {
-        std::memset(g_seen.get(), 0, kWords * sizeof(uint64_t));
+      }
+      if (!g_seen_words) {
+        g_seen_words = std::make_unique<uint32_t[]>(kWords);
       }
       uint64_t* const seen = g_seen.get();
+      uint32_t* const seen_words = g_seen_words.get();
+      auto mark_seen = [&](uint32_t key) {
+        const uint32_t w = key >> 6;
+        if (seen[w] == 0) {
+          seen_words[seen_word_count++] = w;
+        }
+        seen[w] |= uint64_t(1) << (key & 63);
+      };
       size_t carries = 0, physical_found = 0;
       for (uint32_t f = frame;; f++) {
         ForEachCopy(Ring(f), [&](uint32_t key, const uint8_t*) {
@@ -922,28 +942,44 @@ LoadResult Load(uint32_t frame) {
             return;
           }
           if (!Has(wanted, key)) {
-            if (Has(older, key)) {
-              seen[key >> 6] |= uint64_t(1) << (key & 63);
+            if (older != nullptr && Has(older, key)) {
+              mark_seen(key);
               carries++;
             }
             return;
           }
-          seen[key >> 6] |= uint64_t(1) << (key & 63);
+          mark_seen(key);
           physical_found += key >= kPhysicalFirst && key <= kPhysicalLast;
         });
         if (f == g_open) {
           break;
         }
       }
-      std::memset(seen, 0, kWords * sizeof(uint64_t));
+      for (size_t i = 0; i < seen_word_count; ++i) {
+        seen[seen_words[i]] = 0;
+      }
+      seen_word_count = 0;
       carry_buffered = std::min(carries, size_t(g_log_limit));  // the reopened frame's limit (OpenFrame below)
       ReserveOrThrow(carry_keys, carries);
       ReserveOrThrow(carry_pages, carry_buffered * kPageSize);
       ReserveOrThrow(physical, physical_found);
     } catch (const std::bad_alloc&) {
+      if (g_seen && g_seen_words) {
+        for (size_t i = 0; i < seen_word_count; ++i) {
+          g_seen[g_seen_words[i]] = 0;
+        }
+      }
       return LoadResult::kNoMemory;
     }
     uint64_t* const seen = g_seen.get();
+    uint32_t* const seen_words = g_seen_words.get();
+    auto mark_seen2 = [&](uint32_t key) {
+      const uint32_t w = key >> 6;
+      if (seen[w] == 0) {
+        seen_words[seen_word_count++] = w;
+      }
+      seen[w] |= uint64_t(1) << (key & 63);
+    };
     // Oldest first: a page's copy in the oldest frame from `frame` on is the page as at Boundary(frame).
     for (uint32_t f = frame;; f++) {
       ForEachCopy(Ring(f), [&](uint32_t key, const uint8_t* copy) {
@@ -951,8 +987,8 @@ LoadResult Load(uint32_t frame) {
           return;  // an older copy was taken
         }
         if (!Has(wanted, key)) {
-          if (Has(older, key)) {  // not listed by `frame` (L3): carried, not written
-            seen[key >> 6] |= uint64_t(1) << (key & 63);
+          if (older != nullptr && Has(older, key)) {  // not listed by `frame` (L3): carried, not written
+            mark_seen2(key);
             if (carry_keys.size() < carry_buffered) {  // within the reservation: no allocation
               carry_pages.insert(carry_pages.end(), copy, copy + kPageSize);
             }
@@ -960,7 +996,7 @@ LoadResult Load(uint32_t frame) {
           }
           return;
         }
-        seen[key >> 6] |= uint64_t(1) << (key & 63);
+        mark_seen2(key);
         uint8_t* const to = SavePtr(key << 12);
         // T11s (TS2): a masked page is compared and written on its mask's bytes only; a whole page as before.
         const MaskEntry* const masked = g_masks.empty() ? nullptr : FindMask(key);
@@ -982,15 +1018,39 @@ LoadResult Load(uint32_t frame) {
         break;
       }
     }
-    // The watched set is the one at Boundary(frame) (L3); the kept frames are those up to `frame`.
-    if (wanted) {
-      std::memcpy(g_watched.get(), wanted, kWords * sizeof(uint64_t));
-      g_snapshot = listed;
+    for (size_t i = 0; i < seen_word_count; ++i) {
+      seen[seen_words[i]] = 0;
     }
-    UnionListed(frame - (keep - 1), keep, nullptr);
-    Rearm(&Ring(g_open));
-    g_logset_snapshot = nullptr;
-    DropMasksOutside();  // T11s: a page the load took out of the logged set (watched after Boundary(frame))
+    // The watched set is the one at Boundary(frame) (L3); the kept frames are those up to `frame`.
+    if (same_snapshot) {
+      // Fast path: g_watched, g_logset, and every kept frame already share the exact same immutable snapshot
+      // (0 joins, 0 leaves, 0 masks dropped). Re-arm only pages copied by Ring(g_open) and preserve
+      // g_logset_snapshot so the next Boundary() stays on the fast path too.
+      Frame& closing = Ring(g_open);
+      const uint64_t* const cur = g_logset.get();
+      if (closing.overflow.load(std::memory_order_acquire) != 0) {
+        for (uint32_t w = 0; w < kWords; w++) {
+          for (uint64_t bits = cur[w]; bits; bits &= bits - 1) {
+            SetPageArmed(w * 64 + uint32_t(__builtin_ctzll(bits)), true);
+          }
+        }
+      } else {
+        ForEachCopy(closing, [&](uint32_t key, const uint8_t*) {
+          if (Has(cur, key)) {
+            SetPageArmed(key, true);
+          }
+        });
+      }
+    } else {
+      if (wanted) {
+        std::memcpy(g_watched.get(), wanted, kWords * sizeof(uint64_t));
+        g_snapshot = listed;
+      }
+      UnionListed(frame - (keep - 1), keep, nullptr);
+      Rearm(&Ring(g_open));
+      g_logset_snapshot = nullptr;
+      DropMasksOutside();  // T11s: a page the load took out of the logged set (watched after Boundary(frame))
+    }
     for (uint32_t f = frame + 1; f - 1 != g_open; f++) {
       Retire(Ring(f));
     }

@@ -31,6 +31,8 @@ REX_KERNEL_API bool CopyThreadNv(uint32_t thread_id, uint8_t* out);
 REX_KERNEL_API void CopyThreadsNvBatch(const uint32_t* thread_ids, uint8_t* const* outs,
                                        bool* oks, size_t count);
 REX_KERNEL_API bool WriteThreadNv(uint32_t thread_id, const uint8_t* in);
+REX_KERNEL_API void WriteThreadsNvBatch(const uint32_t* thread_ids, const uint8_t* const* ins,
+                                        bool* oks, size_t count);
 
 // Registers a free-running guest memory range (e.g. KeTimeStampBundle uptime) for the judge.
 REX_KERNEL_API void NoteFreeRunning(uint32_t guest_address, uint32_t bytes, const char* name);

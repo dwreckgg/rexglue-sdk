@@ -348,6 +348,113 @@ static void RunDrainWaitRelease() {
   CHECK(active.load() == 0, "after outer scope exit counter is %u (want 0)", active.load());
 }
 
+// Group f: pre-swap bypass + stale-vblank clobber recovery on the next frame's scratch writeback fence.
+static void RunPreSwapScratchGuard() {
+  Group("f");
+  constexpr uint32_t kScratch1 = 0x1f56d004u;
+  constexpr uint32_t kScratch0 = 0x1f56d000u;
+  constexpr uint32_t kMaskAll = 0xFFFFFFFFu;
+
+  // 1. Without a prior pre-swap bypass, recovery must never fire.
+  {
+    cd::PreSwapScratchGuard guard;
+    guard.OnScratchWrite(kScratch1, 1u);
+    uint32_t restore = 0xDEADBEEFu;
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "must not recover when no pre-swap wait was bypassed");
+    CHECK(guard.recovered_count() == 0, "recovered_count=%llu want 0",
+          static_cast<unsigned long long>(guard.recovered_count()));
+  }
+
+  // 2. Exact deadlock repro: bypass pre-swap wait (writes 0), then next frame writes scratch=1,
+  //    stale vblank clobbers it back to 0 before WAIT_REG_MEM(==1) reads it.
+  {
+    cd::PreSwapScratchGuard guard;
+    guard.OnPreSwapWaitBypassed(kScratch1, 0u);
+    guard.OnScratchWrite(kScratch1, 1u);
+    uint32_t restore = 0;
+    CHECK(guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "must recover scratch writeback fence clobbered back to 0 after pre-swap bypass");
+    CHECK(restore == 1u, "restore=%u want 1", restore);
+    CHECK(guard.recovered_count() == 1, "recovered_count=%llu want 1",
+          static_cast<unsigned long long>(guard.recovered_count()));
+
+    // Recovery disarms the bypass flag so a second call without a new bypass must not fire.
+    guard.OnScratchWrite(kScratch1, 1u);
+    restore = 0;
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "must not recover a second time after disarm");
+  }
+
+  // 3. Wrong address, wrong wait function, unexpected observed value, or non-matching written value.
+  {
+    cd::PreSwapScratchGuard guard;
+    guard.OnPreSwapWaitBypassed(kScratch1, 0u);
+    guard.OnScratchWrite(kScratch1, 1u);
+    uint32_t restore = 0;
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch0, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "wrong poll address must not recover");
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 4u, kMaskAll, 1u, 0u, 1u, &restore),
+          "non-equality wait function must not recover");
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 2u, 1u, &restore),
+          "observed value other than bypassed released value must not recover");
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 2u, 0u, 1u, &restore),
+          "written value not matching ref must not recover");
+    // Still armed after rejected probes.
+    CHECK(guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "rejected probes must not disarm valid recovery");
+  }
+
+  // 4. An intervening non-NOP packet clears last-scratch tracking.
+  {
+    cd::PreSwapScratchGuard guard;
+    guard.OnPreSwapWaitBypassed(kScratch1, 0u);
+    guard.OnScratchWrite(kScratch1, 1u);
+    guard.ClearLastScratchWrite();
+    uint32_t restore = 0;
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "cleared last-scratch write must not recover");
+    // Bypass stays armed across frames until a real pre-swap wait completes or recovery runs.
+    guard.OnScratchWrite(kScratch1, 1u);
+    CHECK(guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "bypass must stay armed for the subsequent frame's scratch write");
+  }
+
+  // 5. Normal completion of a pre-swap wait on the same address disarms; other address does not.
+  {
+    cd::PreSwapScratchGuard guard;
+    guard.OnPreSwapWaitBypassed(kScratch1, 0u);
+    guard.OnPreSwapWaitCompletedNormally(kScratch0);
+    guard.OnScratchWrite(kScratch1, 1u);
+    uint32_t restore = 0;
+    CHECK(guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "completion on unrelated address must not disarm");
+
+    guard.OnPreSwapWaitBypassed(kScratch1, 0u);
+    guard.OnPreSwapWaitCompletedNormally(kScratch1);
+    guard.OnScratchWrite(kScratch1, 1u);
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "normal pre-swap wait completion on same address must disarm");
+  }
+
+  // 6. Reset clears both armed bypass and last-scratch state, and host_val is returned verbatim.
+  {
+    cd::PreSwapScratchGuard guard;
+    guard.OnPreSwapWaitBypassed(kScratch1, 0u);
+    guard.OnScratchWrite(kScratch1, 0x01000000u);
+    uint32_t restore = 0;
+    CHECK(guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "decoded_written_val matches ref while host_val is returned verbatim");
+    CHECK(restore == 0x01000000u, "restore=%#x want 0x01000000", restore);
+
+    guard.OnPreSwapWaitBypassed(kScratch1, 0u);
+    guard.OnScratchWrite(kScratch1, 1u);
+    guard.Reset();
+    CHECK(!guard.TryRecoverClobberedScratchFence(kScratch1, 3u, kMaskAll, 1u, 0u, 1u, &restore),
+          "Reset must disarm guard");
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::thread([] {
@@ -363,6 +470,7 @@ int main() {
   RunWaitSignalled();
   RunTimeout();
   RunDrainWaitRelease();
+  RunPreSwapScratchGuard();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <rex/gpu/cp_discard.h>
+#include <rex/gpu/cp_drain.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include <rex/pace_stats.h>
@@ -558,6 +559,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   cp_discard::DiscardTracker discard_tracker_;
   cp_discard::DiscardTracker::LocalCache discard_cache_;
+  cp_drain::PreSwapScratchGuard preswap_scratch_guard_;
   std::atomic<u64> discard_swaps_executed_{0};
   std::atomic<u32> drain_release_wait_{0};
 

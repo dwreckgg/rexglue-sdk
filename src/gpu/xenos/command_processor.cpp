@@ -594,6 +594,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
       u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
       u32 mem_addr = scratch_addr + (scratch_reg * 4);
       StoreReleaseHost(physical_memory_, mem_addr, value);
+      preswap_scratch_guard_.OnScratchWrite(mem_addr & kPhysicalAddressMask, value);
       NoteEmulatorWrite(mem_addr, sizeof(u32));
       NoteGuestWrite();
     }
@@ -926,6 +927,14 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
         ++pending.after_wait_packets;
       }
     }
+  }
+
+  const bool keep_last_scratch =
+      packet_type == 0x02 ||
+      (packet_type == 0x03 &&
+       (((packet >> 8) & 0x7F) == PM4_NOP || ((packet >> 8) & 0x7F) == PM4_WAIT_REG_MEM));
+  if (!keep_last_scratch) {
+    preswap_scratch_guard_.ClearLastScratchWrite();
   }
 
   switch (packet_type) {
@@ -1419,6 +1428,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   u32 wait = reader->ReadAndSwap<u32>();
 
   bool is_memory = (wait_info & 0x10) != 0;
+  const u32 wait_phys_addr = (poll_reg_addr & ~static_cast<u32>(0x3)) & kPhysicalAddressMask;
+  const auto wait_endian = static_cast<xenos::Endian>(poll_reg_addr & 0x3);
+  bool bypassed_preswap = false;
+  bool waited = false;
 
   i64 lag_wait_enter = 0;
   bool early_tried = false;
@@ -1481,6 +1494,28 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     }
     if (!matched) {
       if (is_memory && rex::savestate::Enabled()) {
+        // Recover from a stale vblank ISR clobbering a SCRATCH_REG writeback fence immediately
+        // after an earlier cp_discard / DrainGpu pre-swap wait bypass.
+        const u32 decoded_written =
+            xenos::GPUSwap(rex::byte_swap(preswap_scratch_guard_.last_scratch_host_val_for_decode()),
+                           wait_endian);
+        u32 restore_host_val = 0;
+        if (preswap_scratch_guard_.TryRecoverClobberedScratchFence(
+                wait_phys_addr, wait_function, mask, ref, value, decoded_written,
+                &restore_host_val)) {
+          static bool logged_scratch_recovery = false;
+          if (!logged_scratch_recovery) {
+            logged_scratch_recovery = true;
+            REXGPU_WARN(
+                "cp_discard: recovered scratch writeback fence clobbered after bypassed pre-swap "
+                "wait (poll_addr={:#x} ref={:#x} observed={:#x})",
+                poll_reg_addr, ref, value);
+          }
+          StoreReleaseHost(physical_memory_, wait_phys_addr, restore_host_val);
+          NoteGuestWrite();
+          matched = true;
+          break;
+        }
         const bool discard_wait = IsDiscardingFrame();
         const bool drain_wait =
             !discard_wait &&
@@ -1500,13 +1535,13 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
           if ((wait_info & 0x7) == 0x3) {
             const u32 next_val = (value & ~mask) | (ref & mask);
             if ((next_val & mask) == ref) {
-              const u32 phys_addr = poll_reg_addr & ~static_cast<u32>(0x3);
-              const auto endian = static_cast<xenos::Endian>(poll_reg_addr & 0x3);
-              StoreRelease(physical_memory_, phys_addr, xenos::GPUSwap(next_val, endian));
+              StoreRelease(physical_memory_, wait_phys_addr, xenos::GPUSwap(next_val, wait_endian));
+              preswap_scratch_guard_.OnPreSwapWaitBypassed(wait_phys_addr, next_val);
               NoteGuestWrite();
               if (discard_wait) {
                 discard_tracker_.CountWait();
               }
+              bypassed_preswap = true;
               matched = true;
               break;
             }
@@ -1517,6 +1552,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         lag_wait_enter = static_cast<i64>(Clock::GetHostTickCount());
       }
       if (unlocked::Instrumented()) unlocked::NoteWaitEnter();  // unlocked: the first unmet check's stamp
+      waited = true;
       if (wait >= 0x100) {
         if (!early_tried && !IsDiscardingFrame() && graphics_system_ &&
             graphics_system_->IsVSyncEnabled() &&
@@ -1544,6 +1580,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       }
     }
   } while (!matched);
+  preswap_scratch_guard_.ClearLastScratchWrite();
+  if (is_memory && !bypassed_preswap && waited && preswap_scratch_guard_.bypassed_active() &&
+      IsWaitBeforeXeSwap(*reader)) {
+    preswap_scratch_guard_.OnPreSwapWaitCompletedNormally(wait_phys_addr);
+  }
   if (unlocked::Instrumented()) unlocked::NoteWake(uf_early);  // unlocked: the wake, when this loop waited
 
   if (lag_wait_enter && graphics_system_) {

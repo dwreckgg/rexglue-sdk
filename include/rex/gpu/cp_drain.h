@@ -124,4 +124,83 @@ class DrainWaitScope {
   std::atomic<uint32_t>& counter_;
 };
 
+// Guards against a deadlock when cp_discard or DrainGpu bypasses a pre-swap vblank WAIT_REG_MEM
+// by writing the release value (0) directly to the scratch word without disarming the title's
+// D3D vblank countdown. If the stale vblank ISR later fires between the next frame's
+// WriteRegister(SCRATCH_REGx, 1) and its immediately following writeback-fence WAIT_REG_MEM(==1),
+// the ISR overwrites the scratch word back to 0 and WAIT_REG_MEM would otherwise wait forever.
+// Command processor worker thread only (no locks or atomics).
+class PreSwapScratchGuard {
+ public:
+  void OnPreSwapWaitBypassed(uint32_t phys_addr, uint32_t released_val) {
+    bypassed_active_ = true;
+    bypassed_phys_addr_ = phys_addr;
+    bypassed_released_val_ = released_val;
+  }
+
+  void OnPreSwapWaitCompletedNormally(uint32_t phys_addr) {
+    if (bypassed_active_ && phys_addr == bypassed_phys_addr_) {
+      bypassed_active_ = false;
+    }
+  }
+
+  void OnScratchWrite(uint32_t phys_addr, uint32_t host_val) {
+    last_scratch_valid_ = true;
+    last_scratch_phys_addr_ = phys_addr;
+    last_scratch_host_val_ = host_val;
+  }
+
+  void ClearLastScratchWrite() { last_scratch_valid_ = false; }
+
+  bool TryRecoverClobberedScratchFence(uint32_t phys_addr, uint32_t wait_function, uint32_t mask,
+                                       uint32_t ref, uint32_t observed_val,
+                                       uint32_t decoded_written_val,
+                                       uint32_t* out_restore_host_val) {
+    if (!bypassed_active_ || !last_scratch_valid_) {
+      return false;
+    }
+    if (phys_addr != bypassed_phys_addr_ || phys_addr != last_scratch_phys_addr_) {
+      return false;
+    }
+    if (wait_function != 0x3u) {
+      return false;
+    }
+    if ((decoded_written_val & mask) != ref) {
+      return false;
+    }
+    if ((observed_val & mask) != (bypassed_released_val_ & mask)) {
+      return false;
+    }
+    if (out_restore_host_val != nullptr) {
+      *out_restore_host_val = last_scratch_host_val_;
+    }
+    bypassed_active_ = false;
+    last_scratch_valid_ = false;
+    ++recovered_count_;
+    return true;
+  }
+
+  void Reset() {
+    bypassed_active_ = false;
+    bypassed_phys_addr_ = 0;
+    bypassed_released_val_ = 0;
+    last_scratch_valid_ = false;
+    last_scratch_phys_addr_ = 0;
+    last_scratch_host_val_ = 0;
+  }
+
+  bool bypassed_active() const { return bypassed_active_; }
+  uint32_t last_scratch_host_val_for_decode() const { return last_scratch_host_val_; }
+  uint64_t recovered_count() const { return recovered_count_; }
+
+ private:
+  bool bypassed_active_ = false;
+  uint32_t bypassed_phys_addr_ = 0;
+  uint32_t bypassed_released_val_ = 0;
+  bool last_scratch_valid_ = false;
+  uint32_t last_scratch_phys_addr_ = 0;
+  uint32_t last_scratch_host_val_ = 0;
+  uint64_t recovered_count_ = 0;
+};
+
 }  // namespace rex::gpu::cp_drain

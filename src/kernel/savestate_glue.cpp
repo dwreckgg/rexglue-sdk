@@ -263,6 +263,38 @@ bool WriteThreadNv(uint32_t thread_id, const uint8_t* in) {
   return ok;
 }
 
+void WriteThreadsNvBatch(const uint32_t* thread_ids, const uint8_t* const* ins, bool* oks, size_t count) {
+  if (!thread_ids || !ins || !oks || count == 0) {
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    oks[i] = false;
+  }
+  if (!CutHeldByCaller()) {
+    return;
+  }
+  TitleState* const state = ActiveState();
+  if (!state) {
+    return;
+  }
+  state->GetThreadRegistryImpl().ForEachLocked([&](KernelThread* thread) {
+    if (!thread || !thread->GetThreadState() || !thread->GetThreadState()->GetContext()) {
+      return;
+    }
+    const uint32_t tid = thread->GetThreadID();
+    for (size_t i = 0; i < count; ++i) {
+      if (thread_ids[i] != tid || !ins[i]) {
+        continue;
+      }
+      const ThreadRecord rec = ReadThreadRecord(*thread->GetSavestateRecord());
+      if (NvAllowed(rec.kind)) {
+        WriteNvSet(*thread->GetThreadState()->GetContext(), ins[i]);
+        oks[i] = true;
+      }
+    }
+  });
+}
+
 void NoteFreeRunning(uint32_t guest_address, uint32_t bytes, const char* name) {
   if (!detail::AddFreeRunning(guest_address, bytes, name)) {
     REXKRNL_ERROR(
