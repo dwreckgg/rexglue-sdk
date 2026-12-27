@@ -13,9 +13,12 @@
 #include <rex/driver.h>
 #include <rex/platform/native_window.h>
 #include <rex/overlay_renderer.h>
+#include <rex/gpu/xenos_title_control.h>
 #include <rex/guest.h>
 #include <rex/memory/host.h>
+#include <rex/pace_stats.h>
 #include <rex/result.h>
+#include <rex/savestate.h>
 #include <rex/title.h>
 #include <rex/types.h>
 
@@ -91,6 +94,32 @@ class IGraphicsDriver : public IDriver, public IOverlayRenderer {
 
   /** Finishes the present started by a BeginPresent that returned true. */
   virtual void EndPresent() = 0;
+
+  /**
+   * Returns true when this driver must present on the main thread via
+   * IGraphicsControl::TickMainThreadPresent() instead of spawning a dedicated present thread.
+   */
+  virtual bool RequiresMainThreadPresent() const { return false; }
+
+  // Optional title-facing control / telemetry and rollback drain hooks with safe defaults.
+  virtual u64 GetSwapCount() const { return 0; }
+  virtual u32 GetLastGuestSwap(i64* qpc_out) const {
+    if (qpc_out) {
+      *qpc_out = 0;
+    }
+    return 0;
+  }
+  virtual savestate::GpuDrain DrainGpu([[maybe_unused]] u32 timeout_ms) {
+    return savestate::GpuDrain::kNoGpu;
+  }
+  virtual void BeginGpuDiscard() {}
+  virtual void EndGpuDiscard() {}
+  virtual void ResetGpuDiscard() {}
+  virtual savestate::GpuDiscardStats GetGpuDiscardStats() const { return {}; }
+  virtual bool CaptureGuestOutput([[maybe_unused]] CapturedFrame& out) { return false; }
+  virtual bool GetGpuTimingStats([[maybe_unused]] pace_stats::GpuTimingStats* out) const {
+    return false;
+  }
 };
 
 }  // namespace rex::gpu

@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "gpu/graphics_control.h"
+#include "gpu/native_driver_policy.h"
 #include "kernel/kernel_control.h"
 #include <rex/platform/file.h>
 #include <rex/platform/process.h>
@@ -301,7 +302,19 @@ Result<void> App::Fail(std::string_view step, Error error) {
 }
 
 bool App::RunFrame() {
-  return state_->ui_control->RunFrame(kFrameWaitMs) && !IsShutdownRequested();
+  const bool main_thread_present =
+      state_->graphics_control != nullptr && state_->graphics_control->UsesMainThreadPresent();
+  const u32 wait_ms = gpu::native_policy::RunFrameWaitTimeoutMs(main_thread_present, kFrameWaitMs);
+  if (!state_->ui_control->RunFrame(wait_ms)) {
+    return false;
+  }
+  if (IsShutdownRequested()) {
+    return false;
+  }
+  if (main_thread_present) {
+    state_->graphics_control->TickMainThreadPresent();
+  }
+  return true;
 }
 
 Result<void> App::Init(const CLIArgList& args) {

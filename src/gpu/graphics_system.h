@@ -59,6 +59,8 @@ class GraphicsSystem final : public rex::gpu::IGraphicsSystem,
   void EndGpuDiscard() override;
   void ResetGpuDiscard() override;
   savestate::GpuDiscardStats GetGpuDiscardStats() const override;
+  bool UsesMainThreadPresent() const override;
+  void TickMainThreadPresent() override;
 
   // IXenosTitleControl
   u64 SwapCount() const override;

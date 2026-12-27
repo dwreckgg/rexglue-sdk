@@ -25,6 +25,7 @@ class IDriverContext;
 enum class GraphicsFamily : u8 {
   kNone,
   kXenos,
+  kAny,
 };
 
 /** Returns the module name text of a graphics family, empty for kNone. */

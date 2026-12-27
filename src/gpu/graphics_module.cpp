@@ -1,4 +1,5 @@
 #include "gpu/graphics_module.h"
+#include "gpu/native_driver_policy.h"
 
 #include <format>
 
@@ -64,17 +65,19 @@ Result<void> GraphicsModule::Init() {
     return std::unexpected(selected.error());
   }
   if (selected->empty()) {
-    if (needs_->graphics_family == GraphicsFamily::kXenos) {
+    if (needs_->graphics_family == GraphicsFamily::kXenos ||
+        needs_->graphics_family == GraphicsFamily::kAny) {
       return Err(ErrorCategory::kConfig,
                  std::format("gpu.driver '{}' selects no graphics driver, and the app needs the "
-                             "xenos family",
-                             driver_name));
+                             "{} family",
+                             driver_name,
+                             needs_->graphics_family == GraphicsFamily::kXenos ? "xenos" : "any"));
     }
     return Ok();
   }
   driver_ = std::move(selected->front());
   auto* driver = static_cast<rex::gpu::IGraphicsDriver*>(driver_.get());
-  if (needs_->graphics_family == GraphicsFamily::kXenos && driver->AsXenos() == nullptr) {
+  if (!native_policy::AcceptsGraphicsDriver(needs_->graphics_family, driver->AsXenos() != nullptr)) {
     driver_->Shutdown();
     driver_.reset();
     return Err(ErrorCategory::kConfig,

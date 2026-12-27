@@ -79,6 +79,7 @@ std::string_view GetGraphicsFamilyName(GraphicsFamily family) {
     case GraphicsFamily::kNone:
       return {};
     case GraphicsFamily::kXenos:
+    case GraphicsFamily::kAny:
       return "xenos";
   }
   return {};

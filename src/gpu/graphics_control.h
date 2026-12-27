@@ -93,6 +93,10 @@ REX_DECLARE_PRIVATE_INTERFACE(IGraphicsControl, 1)
   virtual void EndGpuDiscard() = 0;
   virtual void ResetGpuDiscard() = 0;
   virtual savestate::GpuDiscardStats GetGpuDiscardStats() const = 0;
+
+  // Main-thread presentation support for drivers whose RequiresMainThreadPresent() returns true.
+  virtual bool UsesMainThreadPresent() const = 0;
+  virtual void TickMainThreadPresent() = 0;
 };
 
 }  // namespace rex::gpu

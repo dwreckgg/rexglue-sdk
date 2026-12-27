@@ -10,6 +10,7 @@
 #include <rex/utility.h>
 
 #include "gpu/graphics_state.h"
+#include "gpu/native_driver_policy.h"
 
 namespace rex::gpu {
 
@@ -132,9 +133,16 @@ Result<void> GraphicsSystem::Start(rex::gpu::IGraphicsDriver* graphics_driver) {
   state.driver = graphics_driver;
   if (graphics_driver == nullptr) {
     state.xenos = nullptr;
+    state.main_thread_present.store(false, std::memory_order_release);
     return {};
   }
   state.xenos = graphics_driver->AsXenos();
+  const bool main_thread_present = graphics_driver->RequiresMainThreadPresent();
+  state.main_thread_present.store(main_thread_present, std::memory_order_release);
+  if (!native_policy::ShouldSpawnPresentThread(true, main_thread_present)) {
+    state.present_finished = true;
+    return {};
+  }
   state.present_finished = false;
   state.present_thread = std::jthread([&state](const std::stop_token& stop) {
     rex::platform::SetCurrentThreadName("GPU Present");
@@ -157,22 +165,40 @@ void GraphicsSystem::Stop() {
   }
   state.driver = nullptr;
   state.xenos = nullptr;
+  state.main_thread_present.store(false, std::memory_order_release);
+}
+
+bool GraphicsSystem::UsesMainThreadPresent() const {
+  return state_->main_thread_present.load(std::memory_order_acquire);
+}
+
+void GraphicsSystem::TickMainThreadPresent() {
+  if (state_->main_thread_present.load(std::memory_order_acquire) && state_->driver != nullptr) {
+    state_->PresentOnce(0);
+  }
 }
 
 Result<void> GraphicsSystem::AttachTitle(const TitleInfo& info, IPhysicalMemory& memory,
                                          IPhysicalWriteWatch& watch, IGuestInterrupts& interrupts) {
-  if (state_->driver == nullptr) {
+  if (state_->xenos == nullptr) {
     state_->title_info = info;
     state_->memory = &memory;
+  }
+  if (state_->driver == nullptr) {
     return {};
   }
-  return state_->driver->AttachTitle(info, memory, watch, interrupts);
+  auto attached = state_->driver->AttachTitle(info, memory, watch, interrupts);
+  if (!attached && state_->xenos == nullptr) {
+    state_->memory = nullptr;
+  }
+  return attached;
 }
 
 void GraphicsSystem::DetachTitle() {
   if (state_->driver != nullptr) {
     state_->driver->DetachTitle();
-  } else {
+  }
+  if (state_->xenos == nullptr) {
     state_->memory = nullptr;
   }
 }
@@ -200,28 +226,24 @@ void GraphicsSystem::InitializeRingBuffer(u32 address, u32 size_log2) {
 }
 
 void GraphicsSystem::EnableReadPointerWriteBack(u32 address, u32 block_size_log2) {
-  if (state_->xenos == nullptr) {
-    if (state_->driver != nullptr) {
-      state_->WarnNoXenos("VdEnableRingBufferRPtrWriteBack");
-    } else {
-      state_->null_writeback.store(address, std::memory_order_release);
-    }
+  if (native_policy::UsesNullRegisterFallback(state_->xenos != nullptr)) {
+    state_->null_writeback.store(address, std::memory_order_release);
     return;
   }
   state_->xenos->EnableReadPointerWriteBack(address, block_size_log2);
 }
 
 u32 GraphicsSystem::ReadRegister(u32 index) {
-  if (state_->xenos != nullptr) {
+  if (!native_policy::UsesNullRegisterFallback(state_->xenos != nullptr)) {
     return state_->xenos->ReadRegister(index);
   }
-  return state_->driver == nullptr ? state_->ReadNullRegister(index) : 0;
+  return state_->ReadNullRegister(index);
 }
 
 void GraphicsSystem::WriteRegister(u32 index, u32 value) {
-  if (state_->xenos != nullptr) {
+  if (!native_policy::UsesNullRegisterFallback(state_->xenos != nullptr)) {
     state_->xenos->WriteRegister(index, value);
-  } else if (state_->driver == nullptr) {
+  } else {
     state_->WriteNullRegister(index, value);
   }
 }
@@ -236,35 +258,50 @@ void GraphicsSystem::OnGuestSwap(GuestSwapReadFn read_fn, void* read_ctx,
 }
 
 savestate::GpuDrain GraphicsSystem::DrainGpu(u32 timeout_ms) {
-  return state_->xenos != nullptr ? state_->xenos->DrainGpu(timeout_ms)
-                                  : savestate::GpuDrain::kNoGpu;
+  if (state_->xenos != nullptr) {
+    return state_->xenos->DrainGpu(timeout_ms);
+  }
+  return state_->driver != nullptr ? state_->driver->DrainGpu(timeout_ms)
+                                   : savestate::GpuDrain::kNoGpu;
 }
 
 void GraphicsSystem::BeginGpuDiscard() {
   if (state_->xenos != nullptr) {
     state_->xenos->BeginGpuDiscard();
+  } else if (state_->driver != nullptr) {
+    state_->driver->BeginGpuDiscard();
   }
 }
 
 void GraphicsSystem::EndGpuDiscard() {
   if (state_->xenos != nullptr) {
     state_->xenos->EndGpuDiscard();
+  } else if (state_->driver != nullptr) {
+    state_->driver->EndGpuDiscard();
   }
 }
 
 void GraphicsSystem::ResetGpuDiscard() {
   if (state_->xenos != nullptr) {
     state_->xenos->ResetGpuDiscard();
+  } else if (state_->driver != nullptr) {
+    state_->driver->ResetGpuDiscard();
   }
 }
 
 savestate::GpuDiscardStats GraphicsSystem::GetGpuDiscardStats() const {
-  return state_->xenos != nullptr ? state_->xenos->GetGpuDiscardStats()
-                                  : savestate::GpuDiscardStats{};
+  if (state_->xenos != nullptr) {
+    return state_->xenos->GetGpuDiscardStats();
+  }
+  return state_->driver != nullptr ? state_->driver->GetGpuDiscardStats()
+                                   : savestate::GpuDiscardStats{};
 }
 
 u64 GraphicsSystem::SwapCount() const {
-  return state_->xenos != nullptr ? state_->xenos->GetSwapCount() : 0;
+  if (state_->xenos != nullptr) {
+    return state_->xenos->GetSwapCount();
+  }
+  return state_->driver != nullptr ? state_->driver->GetSwapCount() : 0;
 }
 
 u32 GraphicsSystem::GuestWriteProgress() const {
@@ -305,6 +342,9 @@ u32 GraphicsSystem::LastGuestSwap(i64* qpc_out) const {
   if (state_->xenos != nullptr) {
     return state_->xenos->GetLastGuestSwap(qpc_out);
   }
+  if (state_->driver != nullptr) {
+    return state_->driver->GetLastGuestSwap(qpc_out);
+  }
   if (qpc_out) {
     *qpc_out = 0;
   }
@@ -312,11 +352,17 @@ u32 GraphicsSystem::LastGuestSwap(i64* qpc_out) const {
 }
 
 bool GraphicsSystem::GetGpuTimingStats(pace_stats::GpuTimingStats* out) const {
-  return state_->xenos != nullptr && state_->xenos->GetGpuTimingStats(out);
+  if (state_->xenos != nullptr) {
+    return state_->xenos->GetGpuTimingStats(out);
+  }
+  return state_->driver != nullptr && state_->driver->GetGpuTimingStats(out);
 }
 
 bool GraphicsSystem::CaptureGuestOutput(CapturedFrame& out) {
-  return state_->xenos != nullptr && state_->xenos->CaptureGuestOutput(out);
+  if (state_->xenos != nullptr) {
+    return state_->xenos->CaptureGuestOutput(out);
+  }
+  return state_->driver != nullptr && state_->driver->CaptureGuestOutput(out);
 }
 
 }  // namespace rex::gpu

@@ -60,7 +60,8 @@ class IXenosGraphicsDriver : public IGraphicsDriver {
   }
 
   // Title-facing control and telemetry hooks (forwarded by GraphicsSystem::IXenosTitleControl).
-  virtual u64 GetSwapCount() const { return 0; }
+  // Swap count, last guest swap, timing stats, capture, and drain/discard virtuals live on
+  // IGraphicsDriver so native drivers can implement them as well.
   virtual u32 GetGuestWriteProgress() const { return 0; }
   virtual bool WaitForGuestWriteProgress([[maybe_unused]] u32 seen,
                                          [[maybe_unused]] u32 timeout_us) {
@@ -74,25 +75,6 @@ class IXenosGraphicsDriver : public IGraphicsDriver {
     return 0;
   }
   virtual u64 GetLagMarksDropped() const { return 0; }
-  virtual u32 GetLastGuestSwap(i64* qpc_out) const {
-    if (qpc_out) {
-      *qpc_out = 0;
-    }
-    return 0;
-  }
-  virtual bool GetGpuTimingStats([[maybe_unused]] pace_stats::GpuTimingStats* out) const {
-    return false;
-  }
-  virtual bool CaptureGuestOutput([[maybe_unused]] CapturedFrame& out) { return false; }
-
-  // Rollback savestate GPU drain / discard controls (default no-op for non-Xenos drivers).
-  virtual savestate::GpuDrain DrainGpu([[maybe_unused]] u32 timeout_ms) {
-    return savestate::GpuDrain::kNoGpu;
-  }
-  virtual void BeginGpuDiscard() {}
-  virtual void EndGpuDiscard() {}
-  virtual void ResetGpuDiscard() {}
-  virtual savestate::GpuDiscardStats GetGpuDiscardStats() const { return {}; }
 };
 
 }  // namespace rex::gpu

@@ -35,39 +35,46 @@ void SleepUntil(std::chrono::steady_clock::time_point deadline, const std::stop_
 
 }  // namespace
 
+bool GraphicsSystem::State::PresentOnce(u32 wait_ms) {
+  const rex::gpu::FrameStatus status = driver->WaitForFrame(wait_ms);
+  if (status.new_frame) {
+    CountFrame();
+  }
+
+  bool resize = false;
+  u32 new_width = 0;
+  u32 new_height = 0;
+  {
+    std::lock_guard lock(resize_mutex);
+    resize = resize_pending;
+    new_width = width;
+    new_height = height;
+    resize_pending = false;
+  }
+  if (resize) {
+    driver->ResizeSurface(new_width, new_height);
+  }
+
+  if (!driver->BeginPresent()) {
+    return false;
+  }
+  {
+    std::lock_guard lock(hook_mutex);
+    if (overlay_hook) {
+      overlay_hook(*driver);
+    }
+  }
+  driver->EndPresent();
+  return true;
+}
+
 void GraphicsSystem::State::PresentLoop(const std::stop_token& stop) {
   auto next_present = std::chrono::steady_clock::now();
   while (!stop.stop_requested()) {
-    const rex::gpu::FrameStatus status = driver->WaitForFrame(kFrameWaitMs);
-    if (status.new_frame) {
-      CountFrame();
-    }
-
-    bool resize = false;
-    u32 new_width = 0;
-    u32 new_height = 0;
-    {
-      std::lock_guard lock(resize_mutex);
-      resize = resize_pending;
-      new_width = width;
-      new_height = height;
-      resize_pending = false;
-    }
-    if (resize) {
-      driver->ResizeSurface(new_width, new_height);
-    }
-
-    if (!driver->BeginPresent()) {
+    if (!PresentOnce(kFrameWaitMs)) {
       SleepUntil(std::chrono::steady_clock::now() + kSkipDelay, stop);
       continue;
     }
-    {
-      std::lock_guard lock(hook_mutex);
-      if (overlay_hook) {
-        overlay_hook(*driver);
-      }
-    }
-    driver->EndPresent();
 
     const f64 limit = owner.GetSettings().frame_limit.Get();
     const auto now = std::chrono::steady_clock::now();

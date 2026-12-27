@@ -34,6 +34,8 @@ struct GraphicsSystem::State {
 
   void CountFrame();
 
+  bool PresentOnce(u32 wait_ms);
+
   void PresentLoop(const std::stop_token& stop);
 
   /** Warns once that a Vd call arrived with no Xenos driver. */
@@ -48,6 +50,7 @@ struct GraphicsSystem::State {
   MoveOnlyFunction<bool(std::chrono::milliseconds)> serve_ui;
   rex::gpu::IXenosGraphicsDriver* xenos = nullptr;
   std::jthread present_thread;
+  std::atomic<bool> main_thread_present{false};
   std::atomic<bool> present_finished{false};
 
   mutable std::mutex stats_mutex;
