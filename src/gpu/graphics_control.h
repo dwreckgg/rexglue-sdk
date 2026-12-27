@@ -96,7 +96,7 @@ REX_DECLARE_PRIVATE_INTERFACE(IGraphicsControl, 1)
 
   // Main-thread presentation support for drivers whose RequiresMainThreadPresent() returns true.
   virtual bool UsesMainThreadPresent() const = 0;
-  virtual void TickMainThreadPresent() = 0;
+  virtual bool TickMainThreadPresent() = 0;
 };
 
 }  // namespace rex::gpu

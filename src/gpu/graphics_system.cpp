@@ -172,10 +172,11 @@ bool GraphicsSystem::UsesMainThreadPresent() const {
   return state_->main_thread_present.load(std::memory_order_acquire);
 }
 
-void GraphicsSystem::TickMainThreadPresent() {
+bool GraphicsSystem::TickMainThreadPresent() {
   if (state_->main_thread_present.load(std::memory_order_acquire) && state_->driver != nullptr) {
-    state_->PresentOnce(0);
+    return state_->PresentOnce(0);
   }
+  return false;
 }
 
 Result<void> GraphicsSystem::AttachTitle(const TitleInfo& info, IPhysicalMemory& memory,

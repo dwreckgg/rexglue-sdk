@@ -42,4 +42,15 @@ constexpr bool ShouldSpawnPresentThread(bool has_driver,
   return has_driver && !requires_main_thread_present;
 }
 
+// Returns the App::OnRun() post-frame sleep in milliseconds:
+// - 1 ms for Xenos / non-main-thread drivers (preserves original behavior)
+// - 0 ms when main-thread present actually presented a frame (avoids OS timer jitter)
+// - 5 ms (kSkipDelay) when main-thread present was skipped (e.g. minimized window)
+constexpr uint32_t OnRunSleepMs(bool main_thread_present, bool presented) noexcept {
+  if (!main_thread_present) {
+    return 1u;
+  }
+  return presented ? 0u : 5u;
+}
+
 }  // namespace rex::gpu::native_policy

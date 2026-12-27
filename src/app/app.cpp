@@ -137,6 +137,8 @@ struct App::State final : IAppInfo {
   bool headless = false;
   bool on_init_done = false;
   bool ended_early = false;
+  bool last_main_thread_present = false;
+  bool last_main_thread_presented = false;
   i32 final_code = 0;
   AppSysRequirements needs;
   IInterfaceFactory* private_host = nullptr;
@@ -268,7 +270,11 @@ Result<void> App::OnInit() {
 
 void App::OnRun() {
   while (RunFrame()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const u32 sleep_ms = gpu::native_policy::OnRunSleepMs(
+        state_->last_main_thread_present, state_->last_main_thread_presented);
+    if (sleep_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+    }
   }
 }
 
@@ -311,9 +317,9 @@ bool App::RunFrame() {
   if (IsShutdownRequested()) {
     return false;
   }
-  if (main_thread_present) {
-    state_->graphics_control->TickMainThreadPresent();
-  }
+  state_->last_main_thread_present = main_thread_present;
+  state_->last_main_thread_presented =
+      main_thread_present && state_->graphics_control->TickMainThreadPresent();
   return true;
 }
 
