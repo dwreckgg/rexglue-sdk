@@ -4676,6 +4676,7 @@ PassResult MakePredicted(const Context& ctx, float t) {
   // The hold covers everything the unit submitted for this tick (the pass, or the start save alone).
   const uint64_t fence_value = s.obj.marks.last_signal;
   if (ctx.draining || (ctx.cp && ctx.cp->IsDraining())) {
+    s.closed_through = swap;
     AbortOnDrain(s);
   } else {
     CloseTick(swap, fence_value);

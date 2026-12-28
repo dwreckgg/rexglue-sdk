@@ -4863,6 +4863,7 @@ PassResult MakePredicted(const Context& ctx, float t) {
     }
   }
   if (ctx.draining || (ctx.cp && ctx.cp->IsDraining())) {
+    s.closed_through = swap;
     AbortOnDrain(s);
   } else {
     CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
