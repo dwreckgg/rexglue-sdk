@@ -388,6 +388,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    */
   virtual void OnSubmitSnapshotFrameBoundary([[maybe_unused]] u32 swap_ordinal,
                                              [[maybe_unused]] bool discarded = false) {}
+  bool IsDiscardingFrame();
   void ExecuteIndirectBuffer(u32 ptr, u32 length);
   bool ExecutePacket(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, u32 packet);
@@ -556,7 +557,6 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   bool PeekFollowingXeSwap(memory::RingBuffer peek, u32* out_fetch, u32* out_frontbuffer_ptr,
                            u32* out_width, u32* out_height, u32* out_lag_swap_index) const;
   bool IsWaitBeforeXeSwap(memory::RingBuffer peek) const;
-  bool IsDiscardingFrame();
 
   cp_discard::DiscardTracker discard_tracker_;
   cp_discard::DiscardTracker::LocalCache discard_cache_;
