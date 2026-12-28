@@ -39,6 +39,7 @@ class AudioSystem final : public rex::apu::IAudioSystem,
   u32 GetOutputChannels() const override;
   rex::apu::AudioStats GetStats() const override;
   void SetFocused(bool focused) override;
+  void SetHostMixCallback(rex::apu::IAudioSystem::HostMixCallback cb) override;
 
   // IAudioTitleControl
   void GetOutputStats(u64* silence_fills, u32* queue_depth) const override;

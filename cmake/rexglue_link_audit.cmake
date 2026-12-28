@@ -192,7 +192,7 @@ function (rexglue_audit_host_service_links)
   endif ()
   set(module_allowed
       "rexfilesystem=rexbase|excrypt|mspack"
-      "rexapu=rexbase"
+      "rexapu=rexbase|libavcodec|libavutil"
       "rexhid=rexbase"
       "rexui=rexbase"
       "rexxbdm=rexbase|rexppc|simde"

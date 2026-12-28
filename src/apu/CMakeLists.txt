@@ -1,4 +1,4 @@
-add_library(rexapu-objects OBJECT audio_module.cpp audio_system.cpp mix.cpp)
+add_library(rexapu-objects OBJECT audio_decode.cpp audio_module.cpp audio_system.cpp mix.cpp)
 add_library(rexapu SHARED module_entry.cpp $<TARGET_OBJECTS:rexapu-objects>)
 add_library(rex::apu ALIAS rexapu)
 rex_target_headers(rexapu DIRS apu)
@@ -16,7 +16,7 @@ foreach (apu_target rexapu-objects rexapu)
     ${apu_target} PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src
                           ${PROJECT_SOURCE_DIR}/thirdparty
   )
-  target_link_libraries(${apu_target} PUBLIC rexbase)
+  target_link_libraries(${apu_target} PUBLIC rexbase PRIVATE libavcodec libavutil)
 endforeach ()
 rex_target_pch(rexapu-objects)
 rexglue_add_version_resource(rexapu DESCRIPTION "ReXGlue audio")

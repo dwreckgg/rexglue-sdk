@@ -112,6 +112,8 @@ struct AudioSystem::State {
   f32 applied_ratio = 1.0f;
 
   std::mutex mix_mutex;
+  std::mutex host_mix_mutex;  // leaf lock under mix_mutex; callback must not re-enter
+  HostMixCallback host_mix_cb;
   std::array<f32, rex::apu::kAudioFrameSamples> planar{};
   std::array<f32, rex::apu::kAudioFrameSamples> out{};
   u32 out_samples = 0;
@@ -147,6 +149,15 @@ AudioSystem::~AudioSystem() {
 
 void AudioSystem::SetFocused(bool focused) {
   state_->focused = focused;
+}
+
+void AudioSystem::SetHostMixCallback(rex::apu::IAudioSystem::HostMixCallback cb) {
+  rex::apu::IAudioSystem::HostMixCallback old_cb;
+  {
+    std::lock_guard lock(state_->host_mix_mutex);
+    old_cb = std::move(state_->host_mix_cb);
+    state_->host_mix_cb = std::move(cb);
+  }
 }
 
 SpeakerMode AudioSystem::ResolveSpeakerMode() const {
@@ -482,6 +493,13 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       }
       for (u32 k = 0; k < rex::apu::kAudioFrameSamples; ++k) {
         s.planar[k] += taken[i].samples[k];
+      }
+    }
+
+    {
+      std::lock_guard host_lock(s.host_mix_mutex);
+      if (s.host_mix_cb) {
+        s.host_mix_cb(std::span<f32, rex::apu::kAudioFrameSamples>(s.planar));
       }
     }
 

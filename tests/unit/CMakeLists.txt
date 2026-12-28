@@ -7,6 +7,7 @@ add_executable(
   benchmark_pool.cpp
   crash_child_runner.cpp
   hid/xam_input_error_test.cpp
+  apu/audio_decode_test.cpp
   apu/audio_system_test.cpp
   apu/output_gain_test.cpp
   apu/speaker_watch_test.cpp
