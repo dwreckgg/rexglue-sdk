@@ -2832,7 +2832,7 @@ bool VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
     if (refreshed && graphics_system_) {
       graphics_system_->NotifySwapEarly();
     }
-    unlocked::MakePredicted({this, presenter, refreshed}, unlocked::PredictT());  // unlocked
+    unlocked::MakePredicted({this, presenter, refreshed, IsDraining()}, unlocked::PredictT());  // unlocked
   }  // unlocked
   return refreshed;
 }
@@ -5061,7 +5061,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   }
 
   // The fence check reclaims transient resources early and limits queued frames.
-  if (unlocked::Enabled()) unlocked::OnBeginSubmission(*this);  // unlocked
+  if (unlocked::Enabled()) {  // unlocked
+    unlocked::OnBeginSubmission(*this, IsDiscardingFrame() || IsDraining());
+  }  // unlocked
   u64 await_submission =
       is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
   CheckSubmissionFenceAndDeviceLoss(await_submission);

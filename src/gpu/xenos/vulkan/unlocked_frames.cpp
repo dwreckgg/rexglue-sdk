@@ -1971,6 +1971,24 @@ void ClearCarriedState(UnitState& s) {
   ClearStartSaveState(s);
 }
 
+// Zero-stall cross-tick invalidation used on rollback DrainGpu / discarded swap / draining IssueSwap.
+// Leaves s.scene_span untouched so BudgetGuard retains its learned stage cost across short rollbacks.
+void InvalidateRollbackState(UnitState& s) {
+  ClearCarriedState(s);
+  for (CaptureSlot& slot : s.caps) {
+    slot.swap = UINT32_MAX;
+  }
+  s.partners_swap[0] = UINT32_MAX;
+  s.partners_swap[1] = UINT32_MAX;
+  s.scene_prev = neutral::kSceneWordDefault;
+  s.in_fight = false;
+  s.current_gap = 0;
+  s.last_tick_presented_any = false;
+  s.last_tick_made = false;
+  s.last_tick_late_or_dropped = false;
+  neutral::SetStoodDown(true);
+}
+
 // Forward declarations for tick lifecycle helpers.
 void ResetTick(KeptTick& t, u32 swap, u64 first_frame);
 
@@ -4688,7 +4706,7 @@ void OnSwapEntry(VulkanCommandProcessor& cp) {
   CountHook();
   const u32 swap = neutral::NoteSwapEntry();
   if (!Enabled()) return;
-  ClearPendingPresents(true);
+  ClearPendingPresents(!cp.IsDraining());
   if (neutral::ShutdownRequested()) {
     WaitPassFencesAndResetInternal(&cp, true, false);
     g_finished = true;
@@ -4769,7 +4787,8 @@ PassResult MakePredicted(const Context& ctx, float t) {
     neutral::SetSceneAllows(true, swap);
   }
   const u64 now = neutral::ReadScene();
-  const bool gate = Latch().force_scene_on ? (swap >= 2u) : neutral::SceneGate(now, s.scene_prev);
+  const bool gate =
+      !ctx.draining && (Latch().force_scene_on ? (swap >= 2u) : neutral::SceneGate(now, s.scene_prev));
   s.scene_prev = now;
 
   StandDown reason = StandDown::kScene;
@@ -4817,6 +4836,10 @@ PassResult MakePredicted(const Context& ctx, float t) {
     }
   }
   CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
+  if (ctx.draining) {
+    ClearPendingPresents(false);
+    InvalidateRollbackState(s);
+  }
   return {reason, made ? s.unit_seq_next : 0};
 }
 
@@ -4900,12 +4923,12 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_
   }
 }
 
-void OnBeginSubmission(VulkanCommandProcessor& cp) {
+void OnBeginSubmission(VulkanCommandProcessor& cp, bool skip_tick) {
   if (!Enabled() || g_finished) return;
   CountHook();
   UnitState& s = St();
   s.cp = &cp;
-  if (s.pending.active) {
+  if (!skip_tick && s.pending.active) {
     DrainDuePresents(cp);
   }
   const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
@@ -4915,7 +4938,7 @@ void OnBeginSubmission(VulkanCommandProcessor& cp) {
   if (!s.obj.retired_buffers.empty()) {
     s.obj.ReclaimRetiredBuffers(dev, cp.GetCompletedSubmission(), ArePassFencesComplete(dev));
   }
-  if (!s.tick_started) {
+  if (!skip_tick && !s.tick_started) {
     StartTick(cp);
   }
 }
@@ -5334,16 +5357,23 @@ void NoteDescriptorPoolReset() {
 }
 
 void OnDrainGpu(VulkanCommandProcessor& cp) {
+  (void)cp;
   if (!Enabled() || g_finished) return;
   CountHook();
   UnitState& s = St();
-  WaitPassFencesAndResetInternal(&cp, true, false);
-  s.obj.DestroyPatchedConstDescriptors(CpAccess::Device(cp));
-  for (CaptureSlot& slot : s.caps) {
-    slot.swap = UINT32_MAX;
+  ClearPendingPresents(false);
+  if (s.tick_kept) {
+    if (!s.hold.pass_hold || s.pass_first_frame == 0) {
+      s.pass_first_frame = s.tick.first_frame;
+    } else if (s.tick.first_frame != 0 && s.tick.first_frame < s.pass_first_frame) {
+      s.pass_first_frame = s.tick.first_frame;
+    }
+    s.hold.AbortKeptTick();
+    ResetTick(s.tick, s.closed_through, 0);
   }
-  s.partners_swap[0] = UINT32_MAX;
-  s.partners_swap[1] = UINT32_MAX;
+  s.tick_started = false;
+  s.tick_kept = false;
+  InvalidateRollbackState(s);
 }
 
 }  // namespace rex::gpu::vulkan::unlocked
