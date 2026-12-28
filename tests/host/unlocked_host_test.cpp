@@ -1149,6 +1149,22 @@ void TestSceneGate() {
     CHECK(read());
   }
   {
+    CASE("scene.mark_discontinuity");
+    w = PackScene(true, 10);
+    prev = w;  // swap 10 allowed
+    w = SceneWrite(w, true, 11);
+    w = SceneMarkDiscontinuity(w);  // mid-frame discontinuity on frame 11
+    CHECK(!SceneAllows(w));
+    CHECK((SceneReadClear(w) >> 1) == 11u);  // frame stamp preserved
+    // Even if frame 12 writes allows=true before GPU reads, kSceneFalseSeen stays sticky:
+    w = SceneWrite(w, true, 12);
+    CHECK(!read());  // blocked on jump frame
+    write(true, 13);
+    CHECK(!read());  // prev carried kSceneFalseSeen
+    write(true, 14);
+    CHECK(read());   // resumes cleanly after two clean reads
+  }
+  {
     // pass_rules.h CarryAllowed (fix round 1, B3b m1, V70), kept beside the scene cases: carry only when the tick is not
     // malformed, not mixed and had no cache clear. Each input alone true gives false. NOT: a rule that ignores
     // malformed; one that ignores mixed; one that ignores cache_clear (the round-0 condition at UF 1404).
@@ -1410,6 +1426,25 @@ void TestHoldMachine() {
     n.EndHold(false, 0);
     CHECK(!n.HoldReclaim(true, 2));
     CHECK(n.held_in_tick == 0);
+  }
+  {
+    CASE("hold.abort_kept_tick");
+    HoldMachine m;
+    // Open kept tick aborted while its start-save fence is still in flight:
+    m.release_once = true;  // e.g. StartKeptTick just ended an earlier hold
+    m.AbortKeptTick();
+    CHECK(m.pass_hold);
+    CHECK(!m.release_once);
+    CHECK(!m.ForceRelease());
+    CHECK(m.HoldReclaim(false, 0));  // still held while fence incomplete
+    CHECK(!m.EndIfComplete([] { return false; }, false, 0));
+    CHECK(m.HoldReclaim(false, 0));
+    // Fence finishes on a subsequent opening: releases exactly once.
+    CHECK(m.EndIfComplete([] { return true; }, false, 0));
+    CHECK(!m.pass_hold);
+    CHECK(m.ForceRelease());
+    CHECK(!m.HoldReclaim(false, 0));  // consumes the one forced release
+    CHECK(!m.ForceRelease());
   }
 }
 

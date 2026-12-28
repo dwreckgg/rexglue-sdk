@@ -166,6 +166,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   void BeginDrainReleaseWait();
   void EndDrainReleaseWait();
+  bool IsDraining() const { return drain_release_wait_.load(std::memory_order_acquire) != 0; }
 
   void NoteGuestSwapRecorded() { discard_tracker_.NoteSwapRecorded(); }
   void BeginDiscard() {
