@@ -1992,6 +1992,24 @@ void InvalidateRollbackState(UnitState& s) {
 // Forward declarations for tick lifecycle helpers.
 void ResetTick(KeptTick& t, u32 swap, u64 first_frame);
 
+// Zero-stall rollback drain/abort: cancels pending presents, aborts any open kept tick via AbortKeptTick()
+// (clearing release_once), resets the open tick, and invalidates cross-tick state without stalling on fences.
+void AbortOnDrain(UnitState& s) {
+  ClearPendingPresents(false);
+  if (s.tick_kept) {
+    if (!s.hold.pass_hold || s.pass_first_frame == 0) {
+      s.pass_first_frame = s.tick.first_frame;
+    } else if (s.tick.first_frame != 0 && s.tick.first_frame < s.pass_first_frame) {
+      s.pass_first_frame = s.tick.first_frame;
+    }
+    s.hold.AbortKeptTick();
+    ResetTick(s.tick, s.closed_through, 0);
+  }
+  s.tick_started = false;
+  s.tick_kept = false;
+  InvalidateRollbackState(s);
+}
+
 void WaitPassFencesAndResetInternal(VulkanCommandProcessor* cp, bool clear_active_tick,
                                     bool exiting) {
   UnitState& s = St();
@@ -4352,14 +4370,17 @@ void DrainDuePresents(VulkanCommandProcessor& cp) {
 }
 
 StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
-  UnitState& s = St();
-  PassObjects& o = s.obj;
-  ClearPendingPresents(false);
-
   if (!ctx.cp) {
     return StandDown::kPassFailed;
   }
   VulkanCommandProcessor& cp = *ctx.cp;
+  if (cp.IsDraining()) {
+    return StandDown::kScene;
+  }
+  UnitState& s = St();
+  PassObjects& o = s.obj;
+  ClearPendingPresents(false);
+
   const gpu::vulkan::VulkanDevice* vulkan_device = CpAccess::Device(cp);
   if (!vulkan_device) {
     return StandDown::kPassFailed;
@@ -4841,10 +4862,10 @@ PassResult MakePredicted(const Context& ctx, float t) {
       ++s.counts.standdown[r];
     }
   }
-  CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
   if (ctx.draining || (ctx.cp && ctx.cp->IsDraining())) {
-    ClearPendingPresents(false);
-    InvalidateRollbackState(s);
+    AbortOnDrain(s);
+  } else {
+    CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
   }
   return {reason, made ? s.unit_seq_next : 0};
 }
@@ -5369,20 +5390,7 @@ void OnDrainGpu(VulkanCommandProcessor& cp) {
   (void)cp;
   if (!Enabled() || g_finished) return;
   CountHook();
-  UnitState& s = St();
-  ClearPendingPresents(false);
-  if (s.tick_kept) {
-    if (!s.hold.pass_hold || s.pass_first_frame == 0) {
-      s.pass_first_frame = s.tick.first_frame;
-    } else if (s.tick.first_frame != 0 && s.tick.first_frame < s.pass_first_frame) {
-      s.pass_first_frame = s.tick.first_frame;
-    }
-    s.hold.AbortKeptTick();
-    ResetTick(s.tick, s.closed_through, 0);
-  }
-  s.tick_started = false;
-  s.tick_kept = false;
-  InvalidateRollbackState(s);
+  AbortOnDrain(St());
 }
 
 }  // namespace rex::gpu::vulkan::unlocked

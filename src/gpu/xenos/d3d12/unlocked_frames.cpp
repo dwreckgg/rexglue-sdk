@@ -4205,6 +4205,27 @@ void InvalidateRollbackState(UnitState& s) {
   neutral::SetStoodDown(true);
 }
 
+// Zero-stall rollback drain/abort: cancels pending presents, transfers any in-flight start-save GPU fence into
+// HoldMachine via AbortKeptTick() (clearing release_once so VRAM is never released early), resets the open tick,
+// and invalidates cross-tick prediction state without calling WaitPass.
+void AbortOnDrain(UnitState& s) {
+  ClearPendingPresents(false);
+  if (s.tick_kept) {
+    const uint64_t inflight = s.obj.marks.last_signal;
+    if (inflight > s.pass_fence) s.pass_fence = inflight;
+    if (!s.hold.pass_hold || s.pass_first_frame == 0) {
+      s.pass_first_frame = s.tick.first_frame;
+    } else if (s.tick.first_frame != 0 && s.tick.first_frame < s.pass_first_frame) {
+      s.pass_first_frame = s.tick.first_frame;
+    }
+    s.hold.AbortKeptTick();
+    ResetTick(s.tick, s.closed_through, 0);
+  }
+  s.tick_started = false;
+  s.tick_kept = false;
+  InvalidateRollbackState(s);
+}
+
 // Task 7: copy o.images[pass_idx] into the presenter's writable mailbox slot via RefreshPredictedGuestOutput.
 bool PresentPredicted(D3D12CommandProcessor& cp, uint32_t pass_idx) {
   UnitState& s = St();
@@ -4297,6 +4318,7 @@ void DrainDuePresents(D3D12CommandProcessor& cp) {
 
 // The pass for the closing tick `swap` (scene gate true): adaptive budget guard, stand-downs, prediction, then pass.
 StandDown Pass(const Context& ctx, uint32_t swap, float t) {
+  if (ctx.cp && ctx.cp->IsDraining()) return StandDown::kScene;
   UnitState& s = St();
   ClearPendingPresents();
   s.copy_map.clear();  // no copy is bound unless (5b) ran for this pass
@@ -4653,10 +4675,10 @@ PassResult MakePredicted(const Context& ctx, float t) {
   s.tick_pred = UnitState::TickPred{};
   // The hold covers everything the unit submitted for this tick (the pass, or the start save alone).
   const uint64_t fence_value = s.obj.marks.last_signal;
-  CloseTick(swap, fence_value);
   if (ctx.draining || (ctx.cp && ctx.cp->IsDraining())) {
-    ClearPendingPresents(false);
-    InvalidateRollbackState(s);
+    AbortOnDrain(s);
+  } else {
+    CloseTick(swap, fence_value);
   }
   if (Dev()) {
     dev::Row& row = dev::RowFor(swap);
@@ -5015,23 +5037,7 @@ void OnDrainGpu(D3D12CommandProcessor& cp) {
   (void)cp;
   if (!Enabled() || g_finished) return;
   CountHook();
-  UnitState& s = St();
-  ClearPendingPresents(false);
-  if (s.tick_kept) {
-    // Transfer any in-flight start-save GPU fence into HoldMachine without stalling so rollback loads stay CPU-only.
-    const uint64_t inflight = s.obj.marks.last_signal;
-    if (inflight > s.pass_fence) s.pass_fence = inflight;
-    if (!s.hold.pass_hold || s.pass_first_frame == 0) {
-      s.pass_first_frame = s.tick.first_frame;
-    } else if (s.tick.first_frame != 0 && s.tick.first_frame < s.pass_first_frame) {
-      s.pass_first_frame = s.tick.first_frame;
-    }
-    s.hold.AbortKeptTick();
-    ResetTick(s.tick, s.closed_through, 0);
-  }
-  s.tick_started = false;
-  s.tick_kept = false;
-  InvalidateRollbackState(s);
+  AbortOnDrain(St());
 }
 
 namespace {

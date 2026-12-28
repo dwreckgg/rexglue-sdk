@@ -2213,7 +2213,7 @@ void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool
 }
 
 void D3D12CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
-  if (!IsDraining() && unlocked::HasPendingPresents()) {  // unlocked: Task 7 multi-slot high-res pacing
+  if (unlocked::HasPendingPresents() && !IsDraining()) {  // unlocked: Task 7 multi-slot high-res pacing
     unlocked::WaitForRegisterWake(*this, register_wait_wake_event_->GetNativeHandle(), timeout);
     return;
   }
@@ -2222,7 +2222,7 @@ void D3D12CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeou
 
 void D3D12CommandProcessor::WaitForWork(std::chrono::milliseconds timeout) {
   // unlocked: at 240 the third slot can fall between the guest vblank and the game's first kick.
-  if (!IsDraining() && unlocked::HasPendingPresents()) {
+  if (unlocked::HasPendingPresents() && !IsDraining()) {
     unlocked::WaitForRegisterWake(*this, write_ptr_index_event_->GetNativeHandle(), timeout);
     return;
   }
