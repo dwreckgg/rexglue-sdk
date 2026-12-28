@@ -1032,3 +1032,65 @@ REX_TEST_CASE("SetHostMixCallback(nullptr) waits for in-flight callback before r
     CHECK(calls.load(std::memory_order_relaxed) == calls_after_clear);
   });
 }
+
+REX_TEST_CASE(
+    "host mix callback stays audible when guest stream is open and empty with follow_speed",
+    "[apu]") {
+  Run({{"apu.driver", "fake"}, {"apu.follow_speed", "true"}}, [](rex::apu::IAudioSystem& audio) {
+    auto* control = REX_INTERFACE(rex::netplay::IAudioTitleControl);
+    REQUIRE(control != nullptr);
+    REQUIRE(control->IsSpeedFollowEnabled());
+
+    std::atomic<int> host_calls{0};
+    audio.SetHostMixCallback(
+        [&host_calls](std::span<rex::f32, rex::apu::kAudioFrameSamples> planar) {
+          for (rex::u32 n = 0; n < rex::apu::kAudioChannelSamples; ++n) {
+            planar[n] += 0.25f;
+            planar[rex::apu::kAudioChannelSamples + n] += 0.25f;
+          }
+          host_calls.fetch_add(1, std::memory_order_relaxed);
+        });
+
+    // Open a guest stream, play one frame so gap_fade enters kSound, then let the queue go empty.
+    std::atomic<int> played{0};
+    auto stream = audio.OpenStream([&played] { played.fetch_add(1, std::memory_order_relaxed); });
+    REQUIRE(stream);
+    REQUIRE(audio.Submit(*stream, Constant(0.1f)));
+    REQUIRE(WaitFor([&] { return played.load(std::memory_order_relaxed) >= 1; }));
+
+    const int calls_at_empty = host_calls.load(std::memory_order_relaxed);
+    (void)g_device.Take();
+    REQUIRE(WaitFor([&] { return host_calls.load(std::memory_order_relaxed) >= calls_at_empty + 15; }));
+    REQUIRE(WaitFor([&] { return g_device.GetBlockCount() >= 10; }));
+
+    const auto blocks = g_device.Take();
+    bool saw_host_mix = false;
+    for (size_t i = blocks.size() / 2; i < blocks.size(); ++i) {
+      CHECK(Near(At(blocks[i], 6, 0, 100), 0.25f, 1e-4f));
+      CHECK(Near(At(blocks[i], 6, 1, 100), 0.25f, 1e-4f));
+      CHECK(Near(At(blocks[i], 6, 2, 100), 0.0f, 1e-6f));
+      saw_host_mix = true;
+    }
+    CHECK(saw_host_mix);
+
+    rex::u64 silence_fills = 0;
+    rex::u32 queue_depth = 99;
+    control->GetOutputStats(&silence_fills, &queue_depth);
+    CHECK(queue_depth == 0);
+    CHECK(silence_fills > 0);
+
+    rex::netplay::AudioSpeedStats speed{};
+    control->GetSpeedStats(&speed);
+    CHECK(speed.pops > 0);
+    CHECK(speed.silence == silence_fills);
+    CHECK(speed.silence == speed.pops - 1);
+    CHECK(speed.depth_hist[0] == speed.pops);
+    for (size_t i = 1; i < 65; ++i) {
+      CHECK(speed.depth_hist[i] == 0);
+    }
+    CHECK(speed.follow_pops == 0);
+
+    audio.SetHostMixCallback(nullptr);
+    audio.CloseStream(*stream);
+  });
+}

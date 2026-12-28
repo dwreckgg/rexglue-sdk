@@ -496,9 +496,11 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       }
     }
 
+    bool host_mix_active = false;
     {
       std::lock_guard host_lock(s.host_mix_mutex);
       if (s.host_mix_cb) {
+        host_mix_active = true;
         s.host_mix_cb(std::span<f32, rex::apu::kAudioFrameSamples>(s.planar));
       }
     }
@@ -578,7 +580,7 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       if (!any_taken) {
         s.out_silence_fills.fetch_add(1, std::memory_order_relaxed);
         s.out_queue_depth.store(0, std::memory_order_relaxed);
-        if (on) {
+        if (on && !host_mix_active) {
           // 2 ms ramp down from the last played frame; silence holds the follower's ratio.
           s.gap_fade.OnSilence(s.out.data(), rex::apu::kAudioChannelSamples, out_channels);
         }

@@ -455,9 +455,15 @@ Result<void> XmaStreamDecoder::DecodePacket(std::span<const u8> packet,
 }
 
 void XmaStreamDecoder::Flush() {
-  if (impl_ && impl_->ctx.codec_ctx) {
-    avcodec_flush_buffers(impl_->ctx.codec_ctx);
+  if (!impl_ || !impl_->ctx.codec_ctx) {
+    return;
   }
+  if (impl_->ctx.format.codec == XmaCodec::kXma1) {
+    // ff_xma1_decoder declares no .flush callback, so reopen to clear internal state.
+    Reset();
+    return;
+  }
+  avcodec_flush_buffers(impl_->ctx.codec_ctx);
 }
 
 void XmaStreamDecoder::Reset() {
