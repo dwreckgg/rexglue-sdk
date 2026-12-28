@@ -4313,10 +4313,10 @@ bool PresentPredicted(VulkanCommandProcessor& cp, u32 pass_idx) {
 
 void DrainDuePresents(VulkanCommandProcessor& cp) {
   UnitState& s = St();
-  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished) return;
+  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished || cp.IsDraining()) return;
   const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
   const neutral::PaceLimits limits{neutral::StampFrequency()};
-  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished && !cp.IsDraining()) {
     const u32 idx = s.pending.next_idx;
     const i64 now = neutral::StampNow();
     if (now < neutral::SlotTarget(s.pending.ref_qpc, idx, s.pending.count, limits)) break;
@@ -4416,6 +4416,9 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
     return neutral::StandDownFor(basic_block);
   }
 
+  if (cp.IsDraining()) {
+    return StandDown::kScene;
+  }
   // Ensure previous pass work is complete before overwriting pred_const_buf, descriptors, or
   // resetting pass fences, and harvest completed timestamps immediately before fence reuse.
   if (!pass_fences_harvested) {
@@ -4454,6 +4457,9 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
       PreparePredictedConstantsMultiPass(cp, swap, extra, t, s.pass_binds, pass_stride);
   if (pred_res != StandDown::kNone) {
     return pred_res;
+  }
+  if (cp.IsDraining()) {
+    return StandDown::kScene;
   }
 
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
@@ -4836,7 +4842,7 @@ PassResult MakePredicted(const Context& ctx, float t) {
     }
   }
   CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
-  if (ctx.draining) {
+  if (ctx.draining || (ctx.cp && ctx.cp->IsDraining())) {
     ClearPendingPresents(false);
     InvalidateRollbackState(s);
   }
@@ -4851,7 +4857,7 @@ bool HasPendingPresents() {
 
 void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_event,
                          std::chrono::milliseconds timeout) {
-  if (!Enabled() || g_finished) return;
+  if (!Enabled() || g_finished || cp.IsDraining()) return;
   CountHook();
   UnitState& s = St();
   if (!s.pending.active || !wake_event) {
@@ -4868,7 +4874,7 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_
   const i64 timeout_end_qpc =
       enter_qpc + (static_cast<i64>(std::max<i64>(0, timeout.count())) * qpc_freq) / 1000;
 
-  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished && !cp.IsDraining()) {
     const u32 idx = s.pending.next_idx;
     const i64 now = neutral::StampNow();
     if (now >= timeout_end_qpc) break;
@@ -4905,17 +4911,20 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_
     if (wr == rex::platform::WaitResult::kSuccess) {
       // The guest vblank or a kick woke the GPU thread: drain any due slots non-blockingly and
       // return immediately.
-      DrainDuePresents(cp);
+      if (!cp.IsDraining()) {
+        DrainDuePresents(cp);
+      }
       return;
     }
   }
 
+  if (cp.IsDraining()) return;
   if (s.pending.active && s.pending.next_idx >= s.pending.count) {
     ClearPendingPresents(true);
   }
 
   const i64 now = neutral::StampNow();
-  if (now < timeout_end_qpc && qpc_freq > 0) {
+  if (now < timeout_end_qpc && qpc_freq > 0 && !cp.IsDraining()) {
     const i64 rem_ms = ((timeout_end_qpc - now) * 1000 + qpc_freq - 1) / qpc_freq;
     if (rem_ms > 0) {
       rex::platform::Wait(wake_event, false, std::chrono::milliseconds(rem_ms));

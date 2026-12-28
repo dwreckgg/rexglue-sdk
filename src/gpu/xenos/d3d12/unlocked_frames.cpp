@@ -4262,9 +4262,9 @@ bool PresentPredicted(D3D12CommandProcessor& cp, uint32_t pass_idx) {
 // but 4.17 ms before Real Frame N+1's IssueSwap) present cleanly at exact cadence with zero vblank delay.
 void DrainDuePresents(D3D12CommandProcessor& cp) {
   UnitState& s = St();
-  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished) return;
+  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished || cp.IsDraining()) return;
   const neutral::PaceLimits limits{neutral::StampFrequency()};
-  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished && !cp.IsDraining()) {
     const uint32_t idx = s.pending.next_idx;
     const int64_t now = neutral::StampNow();
     // Fast path: avoid GetCompletedValue() COM call until this slot's target display time arrives.
@@ -4333,6 +4333,12 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
     s.copy_cmds.clear();
     s.ring_stage.clear();
     return pb;
+  }
+  if (ctx.cp && ctx.cp->IsDraining()) {
+    s.copy_map.clear();
+    s.copy_cmds.clear();
+    s.ring_stage.clear();
+    return StandDown::kScene;
   }
   char text[192];
   uint64_t pass_fences[neutral::kMaxExtraPasses] = {};
@@ -4648,7 +4654,7 @@ PassResult MakePredicted(const Context& ctx, float t) {
   // The hold covers everything the unit submitted for this tick (the pass, or the start save alone).
   const uint64_t fence_value = s.obj.marks.last_signal;
   CloseTick(swap, fence_value);
-  if (ctx.draining) {
+  if (ctx.draining || (ctx.cp && ctx.cp->IsDraining())) {
     ClearPendingPresents(false);
     InvalidateRollbackState(s);
   }
@@ -4687,6 +4693,7 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
                          std::chrono::milliseconds timeout) {
   UnitState& s = St();
   HANDLE wake_handle = static_cast<HANDLE>(wake_event_native_handle);
+  if (cp.IsDraining()) return;
   if (!s.pending.active || !wake_handle || g_finished) {
     if (wake_handle) WaitForSingleObjectEx(wake_handle, DWORD(timeout.count()), FALSE);
     return;
@@ -4697,7 +4704,7 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
   const int64_t timeout_end_qpc = enter_qpc + (int64_t(timeout.count()) * qpc_freq) / 1000;
   const int64_t poll_step_qpc = std::max<int64_t>(1, qpc_freq / 2000);  // 0.5 ms
   HANDLE timer = EnsureWaitTimer();
-  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished && !cp.IsDraining()) {
     const uint32_t idx = s.pending.next_idx;
     const int64_t now = neutral::StampNow();
     if (now >= timeout_end_qpc) break;
@@ -4759,7 +4766,7 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
         // The guest vblank or a kick woke the GPU thread: return immediately (zero added lag). Any remaining slot due
         // before Real Frame N+1's IssueSwap (e.g. 240 fps slot 2 at 12.50 ms) is drained non-blockingly during Tick
         // N+1, or waited for here again while the ring is empty.
-        DrainDuePresents(cp);
+        if (!cp.IsDraining()) DrainDuePresents(cp);
         return;
       }
       if (r == WAIT_TIMEOUT) {
@@ -4770,22 +4777,23 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
       HANDLE handles[2] = {wake_handle, fence_ev};
       const DWORD r = WaitForMultipleObjects(2, handles, FALSE, sleep_ms);
       if (r == WAIT_OBJECT_0) {
-        DrainDuePresents(cp);
+        if (!cp.IsDraining()) DrainDuePresents(cp);
         return;
       }
     } else {
       const DWORD sleep_ms = std::min<DWORD>(rem_ms, std::max<DWORD>(1u, DWORD((delta_qpc * 1000) / qpc_freq)));
       const DWORD r = WaitForSingleObjectEx(wake_handle, sleep_ms, FALSE);
       if (r == WAIT_OBJECT_0) {
-        DrainDuePresents(cp);
+        if (!cp.IsDraining()) DrainDuePresents(cp);
         return;
       }
     }
   }
+  if (cp.IsDraining()) return;
   if (s.pending.active && s.pending.next_idx >= s.pending.count) ClearPendingPresents(true);
   // Wait for whatever remains of the caller's original timeout on the wake event alone.
   const int64_t now = neutral::StampNow();
-  if (now < timeout_end_qpc) {
+  if (now < timeout_end_qpc && !cp.IsDraining()) {
     const int64_t rem_ms_i = ((timeout_end_qpc - now) * 1000 + qpc_freq - 1) / qpc_freq;
     if (rem_ms_i > 0) WaitForSingleObjectEx(wake_handle, DWORD(rem_ms_i), FALSE);
   }
