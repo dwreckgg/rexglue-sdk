@@ -863,6 +863,7 @@ REX_TEST_CASE("host mix callback sums into planar and obeys mute, unfocused, gai
       planar[n] += level;
       planar[rex::apu::kAudioChannelSamples + n] += level;
     }
+    return true;
   });
 
   // Sums into guest stream planar samples.
@@ -957,6 +958,7 @@ REX_TEST_CASE("host mix callback does not alter guest queue_depth or speed_follo
             planar[n] += 0.25f;
           }
           host_calls.fetch_add(1, std::memory_order_relaxed);
+          return true;
         });
 
     auto stream = audio.OpenStream([] {});
@@ -1006,6 +1008,7 @@ REX_TEST_CASE("SetHostMixCallback(nullptr) waits for in-flight callback before r
       calls.fetch_add(1, std::memory_order_relaxed);
       exited.store(true, std::memory_order_release);
       in_flight.store(false, std::memory_order_release);
+      return false;
     });
 
     REQUIRE(WaitFor([&] { return entered.load(std::memory_order_acquire); }));
@@ -1049,6 +1052,7 @@ REX_TEST_CASE(
             planar[rex::apu::kAudioChannelSamples + n] += 0.25f;
           }
           host_calls.fetch_add(1, std::memory_order_relaxed);
+          return true;
         });
 
     // Open a guest stream, play one frame so gap_fade enters kSound, then let the queue go empty.
@@ -1089,6 +1093,102 @@ REX_TEST_CASE(
       CHECK(speed.depth_hist[i] == 0);
     }
     CHECK(speed.follow_pops == 0);
+
+    audio.SetHostMixCallback(nullptr);
+    audio.CloseStream(*stream);
+  });
+}
+
+REX_TEST_CASE(
+    "host mix callback returning false keeps GapFade::OnSilence and true resets stale state",
+    "[apu]") {
+  Run({{"apu.driver", "fake"}, {"apu.follow_speed", "true"}}, [](rex::apu::IAudioSystem& audio) {
+    auto* control = REX_INTERFACE(rex::netplay::IAudioTitleControl);
+    REQUIRE(control != nullptr);
+    REQUIRE(control->IsSpeedFollowEnabled());
+
+    // mode 0: idle (always return false)
+    // mode 1: arm on next guest frame, then switch to active host mix (return true) on silence
+    // mode 2: stop mixing (return false)
+    std::atomic<int> mode{0};
+    std::atomic<bool> saw_guest_in_mode1{false};
+    std::atomic<bool> switched_to_host{false};
+    std::atomic<int> active_calls{0};
+    std::atomic<int> idle_calls_after_host{0};
+    audio.SetHostMixCallback(
+        [&](std::span<rex::f32, rex::apu::kAudioFrameSamples> planar) {
+          const int m = mode.load(std::memory_order_acquire);
+          if (m == 1) {
+            if (planar[0] > 0.0f) {
+              saw_guest_in_mode1.store(true, std::memory_order_release);
+              return false;
+            }
+            if (saw_guest_in_mode1.load(std::memory_order_acquire)) {
+              switched_to_host.store(true, std::memory_order_release);
+              for (rex::u32 n = 0; n < rex::apu::kAudioChannelSamples; ++n) {
+                planar[n] += 0.25f;
+                planar[rex::apu::kAudioChannelSamples + n] += 0.25f;
+              }
+              active_calls.fetch_add(1, std::memory_order_relaxed);
+              return true;
+            }
+          } else if (m == 2) {
+            idle_calls_after_host.fetch_add(1, std::memory_order_relaxed);
+          }
+          return false;
+        });
+
+    std::atomic<int> played{0};
+    auto stream = audio.OpenStream([&played] { played.fetch_add(1, std::memory_order_relaxed); });
+    REQUIRE(stream);
+
+    // Phase 1: callback returns false -> GapFade::OnSilence still runs just like no callback.
+    REQUIRE(audio.Submit(*stream, Constant(0.4f)));
+    REQUIRE(WaitFor([&] { return played.load(std::memory_order_relaxed) >= 1; }));
+    rex::u64 silence0 = 0;
+    rex::u32 depth0 = 0;
+    control->GetOutputStats(&silence0, &depth0);
+    REQUIRE(WaitFor([&] {
+      rex::u64 s = 0;
+      rex::u32 d = 0;
+      control->GetOutputStats(&s, &d);
+      return s >= silence0 + 5;
+    }));
+    rex::netplay::AudioSpeedStats speed_phase1{};
+    control->GetSpeedStats(&speed_phase1);
+    CHECK(speed_phase1.fades_out >= 1);
+    const auto phase1_blocks = g_device.Take();
+    REQUIRE(!phase1_blocks.empty());
+    CHECK(Peak(phase1_blocks.back(), 6, 0) == 0.0f);
+
+    // Phase 2: guest enters kSound (last_ = 0.4f), then callback returns true on the very next
+    // silent period -> host audio stays audible and GapFade::Reset() skips OnSilence.
+    mode.store(1, std::memory_order_release);
+    REQUIRE(audio.Submit(*stream, Constant(0.4f)));
+    REQUIRE(WaitFor([&] { return switched_to_host.load(std::memory_order_acquire); }));
+    (void)g_device.Take();
+    REQUIRE(WaitFor([&] { return active_calls.load(std::memory_order_relaxed) >= 10; }));
+    REQUIRE(WaitFor([&] { return g_device.GetBlockCount() >= 8; }));
+    const auto phase2_blocks = g_device.Take();
+    for (size_t i = phase2_blocks.size() / 2; i < phase2_blocks.size(); ++i) {
+      CHECK(Near(At(phase2_blocks[i], 6, 0, 100), 0.25f, 1e-4f));
+      CHECK(Near(At(phase2_blocks[i], 6, 1, 100), 0.25f, 1e-4f));
+    }
+    rex::netplay::AudioSpeedStats speed_phase2{};
+    control->GetSpeedStats(&speed_phase2);
+    CHECK(speed_phase2.fades_out == speed_phase1.fades_out);
+
+    // Phase 3: callback returns false again -> output returns to silence without emitting a stale
+    // guest fade-out ramp (confirming GapFade::Reset() cleared kSound and last_).
+    mode.store(2, std::memory_order_release);
+    (void)g_device.Take();
+    REQUIRE(WaitFor([&] { return idle_calls_after_host.load(std::memory_order_relaxed) >= 10; }));
+    REQUIRE(WaitFor([&] { return g_device.GetBlockCount() >= 8; }));
+    const auto phase3_blocks = g_device.Take();
+    CHECK(Peak(phase3_blocks.back(), 6, 0) == 0.0f);
+    rex::netplay::AudioSpeedStats speed_phase3{};
+    control->GetSpeedStats(&speed_phase3);
+    CHECK(speed_phase3.fades_out == speed_phase2.fades_out);
 
     audio.SetHostMixCallback(nullptr);
     audio.CloseStream(*stream);

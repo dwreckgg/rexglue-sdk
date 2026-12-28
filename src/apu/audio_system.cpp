@@ -500,8 +500,7 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
     {
       std::lock_guard host_lock(s.host_mix_mutex);
       if (s.host_mix_cb) {
-        host_mix_active = true;
-        s.host_mix_cb(std::span<f32, rex::apu::kAudioFrameSamples>(s.planar));
+        host_mix_active = s.host_mix_cb(std::span<f32, rex::apu::kAudioFrameSamples>(s.planar));
       }
     }
 
@@ -580,9 +579,14 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       if (!any_taken) {
         s.out_silence_fills.fetch_add(1, std::memory_order_relaxed);
         s.out_queue_depth.store(0, std::memory_order_relaxed);
-        if (on && !host_mix_active) {
-          // 2 ms ramp down from the last played frame; silence holds the follower's ratio.
-          s.gap_fade.OnSilence(s.out.data(), rex::apu::kAudioChannelSamples, out_channels);
+        if (on) {
+          if (host_mix_active) {
+            // Host audio is covering guest silence; clear stale guest edge samples.
+            s.gap_fade.Reset();
+          } else {
+            // 2 ms ramp down from the last played frame; silence holds the follower's ratio.
+            s.gap_fade.OnSilence(s.out.data(), rex::apu::kAudioChannelSamples, out_channels);
+          }
         }
         record_chunk(true, 0, fades_out0, fades_in0);
       } else {

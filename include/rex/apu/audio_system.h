@@ -78,9 +78,11 @@ REX_DECLARE_INTERFACE(IAudioSystem, 5)
    * Called on the mixing thread once per period immediately after guest streams are summed into
    * `planar` (6 sequential channels of kAudioChannelSamples floats, FL, FR, C, LFE, SL, SR) and
    * before mute, unfocused mute, gain, downmix, and limiter are applied.
+   * Return true only when host audio was actually mixed into `planar` for this period; returning
+   * false leaves silence gap-fading active as if no host mix callback were installed.
    * Must not block or call back into IAudioSystem (especially SetHostMixCallback).
    */
-  using HostMixCallback = std::function<void(std::span<f32, kAudioFrameSamples> planar)>;
+  using HostMixCallback = std::function<bool(std::span<f32, kAudioFrameSamples> planar)>;
 
   virtual AudioSettings& GetSettings() = 0;
 
