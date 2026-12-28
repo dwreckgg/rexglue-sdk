@@ -2182,7 +2182,7 @@ bool D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   if (unlocked::Enabled()) {  // unlocked
     // When the present thread presents (an overlay is up), it starts before the passes are recorded, not after them.
     if (refreshed && graphics_system_) graphics_system_->NotifySwapEarly();
-    unlocked::MakePredicted({this, presenter, refreshed}, unlocked::PredictT());
+    unlocked::MakePredicted({this, presenter, refreshed, IsDraining()}, unlocked::PredictT());
   }  // unlocked
   return refreshed;
 }
@@ -2194,6 +2194,9 @@ void D3D12CommandProcessor::PrefetchFrameUploads() {
 }
 
 void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool discarded) {
+  if (discarded && unlocked::Enabled()) {  // unlocked: rollback discarded swap
+    unlocked::OnDrainGpu(*this);
+  }  // unlocked
   if (!shared_memory_) {
     return;
   }
@@ -2224,6 +2227,32 @@ void D3D12CommandProcessor::WaitForWork(std::chrono::milliseconds timeout) {
     return;
   }
   CommandProcessor::WaitForWork(timeout);
+}
+
+bool D3D12CommandProcessor::AwaitHostQueueIdle() {
+  if (unlocked::Enabled()) {  // unlocked: zero-stall cancel of pending presents & open tick on rollback drain
+    unlocked::OnDrainGpu(*this);
+  }  // unlocked
+  static const bool kForceHostQueueDrain = []() {
+#if defined(_WIN32)
+    char* buf = nullptr;
+    size_t len = 0;
+    const bool set =
+        (_dupenv_s(&buf, &len, "DOA4_RB_DRAIN_HOST_QUEUE") == 0 && buf != nullptr && buf[0] == '1');
+    std::free(buf);
+    return set;
+#else
+    const char* e = std::getenv("DOA4_RB_DRAIN_HOST_QUEUE");
+    return e && e[0] == '1';
+#endif
+  }();
+  if (kForceHostQueueDrain) {
+    return AwaitAllQueueOperationsCompletion();
+  }
+  // All guest-RAM reads (UploadRanges memcpy) and writes (ZPD, occlusion, readbacks, extents)
+  // run synchronously on the CommandProcessor CPU thread while consuming the ring. Once
+  // DrainStep confirms the ring is empty, guest RAM is idle without stalling on GPU rasterization.
+  return true;
 }
 
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
@@ -3289,7 +3318,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     return false;
   }
 
-  if (unlocked::Enabled()) unlocked::OnBeginSubmission(*this);  // unlocked
+  if (unlocked::Enabled()) unlocked::OnBeginSubmission(*this, IsDiscardingFrame() || IsDraining());  // unlocked
   CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
                                         : 0);
   if (is_opening_frame) {

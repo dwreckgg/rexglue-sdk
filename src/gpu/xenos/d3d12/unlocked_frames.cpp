@@ -4184,6 +4184,27 @@ void ClearPendingPresents(bool notify_guard = true) {
   s.pending.dropped = 0;
 }
 
+// Zero-stall cross-tick invalidation used on rollback DrainGpu / discarded swap / draining IssueSwap.
+// Leaves s.scene_span untouched so BudgetGuard retains its learned stage cost across short rollbacks.
+void InvalidateRollbackState(UnitState& s) {
+  for (CaptureSlot& slot : s.caps) slot.swap = UINT32_MAX;
+  s.partners_swap[0] = UINT32_MAX;
+  s.partners_swap[1] = UINT32_MAX;
+  s.start_swap = UINT32_MAX;
+  s.carry_ranges_swap[0] = UINT32_MAX;
+  s.carry_ranges_swap[1] = UINT32_MAX;
+  s.carry_tex_swap[0] = UINT32_MAX;
+  s.carry_tex_swap[1] = UINT32_MAX;
+  s.prev_cleared_swap = UINT32_MAX;
+  s.prev_cleared_rts.clear();
+  s.released_pending.clear();
+  s.scene_prev = neutral::kSceneWordDefault;
+  s.in_fight = false;
+  s.current_gap = 0;
+  s.last_tick_presented_any = false;
+  neutral::SetStoodDown(true);
+}
+
 // Task 7: copy o.images[pass_idx] into the presenter's writable mailbox slot via RefreshPredictedGuestOutput.
 bool PresentPredicted(D3D12CommandProcessor& cp, uint32_t pass_idx) {
   UnitState& s = St();
@@ -4397,7 +4418,10 @@ void OnSwapEntry(D3D12CommandProcessor& cp) {
   CountHook();
   const uint32_t swap = neutral::NoteSwapEntry();
   UnitState& s = St();
-  if (Enabled()) ClearPendingPresents();  // Drop any unpresented slots strictly before Real Frame N+1 refreshes.
+  if (Enabled()) {
+    // Drop any unpresented slots strictly before Real Frame N+1 refreshes; suppress BudgetGuard penalty during drain.
+    ClearPendingPresents(!cp.IsDraining());
+  }
   if (!Dev()) {
     // B3a: rate > 60 exit line at the first swap after the shutdown start (the guest still runs then).
     if (neutral::ShutdownRequested()) {
@@ -4538,7 +4562,7 @@ PassResult MakePredicted(const Context& ctx, float t) {
   // The one read of this swap, before any other stand-down test: it clears the word's kSceneFalseSeen and returns the
   // word with it, so `now` and scene_prev (WantKeep's input) keep a false seen since the read before (fix round 1).
   const uint64_t now = neutral::ReadScene();
-  const bool gate = neutral::SceneGate(now, s.scene_prev);
+  const bool gate = !ctx.draining && neutral::SceneGate(now, s.scene_prev);
   s.scene_prev = now;
   // Fix round 1 (B-m1, s5check SDK-M2): a tick below DOA4_UF_FROM (WantKeep's predicate, the same swap number) is
   // counted before_from only: Pass is not called (on such a tick, never kept, it would only log "tick not kept"), and
@@ -4624,6 +4648,10 @@ PassResult MakePredicted(const Context& ctx, float t) {
   // The hold covers everything the unit submitted for this tick (the pass, or the start save alone).
   const uint64_t fence_value = s.obj.marks.last_signal;
   CloseTick(swap, fence_value);
+  if (ctx.draining) {
+    ClearPendingPresents(false);
+    InvalidateRollbackState(s);
+  }
   if (Dev()) {
     dev::Row& row = dev::RowFor(swap);
     row.have_pass_cpu = true;
@@ -4763,16 +4791,16 @@ void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_hand
   }
 }
 
-void OnBeginSubmission(D3D12CommandProcessor& cp) {
+void OnBeginSubmission(D3D12CommandProcessor& cp, bool skip_tick) {
   CountHook();
   const CaptureStamp stamp;  // B3c (5c)
   UnitState& s = St();
   s.cp = &cp;
-  if (s.pending.active) DrainDuePresents(cp);
+  if (!skip_tick && s.pending.active) DrainDuePresents(cp);
   s.openings.BeginOpening();
   // The hold of a closed kept tick ends when its pass is first seen complete at a BeginSubmission.
   if (s.hold.EndIfComplete([&] { return PassComplete(s.pass_fence); }, s.tick_kept, s.tick.lists)) s.pass_fence = 0;
-  if (!s.tick_started) StartTick(cp);
+  if (!skip_tick && !s.tick_started) StartTick(cp);
 }
 
 bool HoldReclaim() {
@@ -4973,6 +5001,29 @@ void NoteSamplerHeapReuse() {
     ++s.counts.sampler_reuse;
   }
   if (s.tick_kept) s.tick.sampler_reused = true;
+}
+
+void OnDrainGpu(D3D12CommandProcessor& cp) {
+  (void)cp;
+  if (!Enabled() || g_finished) return;
+  CountHook();
+  UnitState& s = St();
+  ClearPendingPresents(false);
+  if (s.tick_kept) {
+    // Transfer any in-flight start-save GPU fence into HoldMachine without stalling so rollback loads stay CPU-only.
+    const uint64_t inflight = s.obj.marks.last_signal;
+    if (inflight > s.pass_fence) s.pass_fence = inflight;
+    if (!s.hold.pass_hold || s.pass_first_frame == 0) {
+      s.pass_first_frame = s.tick.first_frame;
+    } else if (s.tick.first_frame != 0 && s.tick.first_frame < s.pass_first_frame) {
+      s.pass_first_frame = s.tick.first_frame;
+    }
+    s.hold.AbortKeptTick();
+    ResetTick(s.tick, s.closed_through, 0);
+  }
+  s.tick_started = false;
+  s.tick_kept = false;
+  InvalidateRollbackState(s);
 }
 
 namespace {
