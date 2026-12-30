@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <functional>
 #include <span>
 #include <string>
 
@@ -70,8 +71,18 @@ class REX_APU_API AudioSettings final : public SettingOwner {
  * A sample that is not finite becomes silence. With apu.peak_limit above 0, a stream whose peak
  * stays above it for two periods ramps to silence until a frame comes back under it.
  */
-REX_DECLARE_INTERFACE(IAudioSystem, 4)
+REX_DECLARE_INTERFACE(IAudioSystem, 5)
   static constexpr u32 kMaxStreams = 8;
+
+  /**
+   * Called on the mixing thread once per period immediately after guest streams are summed into
+   * `planar` (6 sequential channels of kAudioChannelSamples floats, FL, FR, C, LFE, SL, SR) and
+   * before mute, unfocused mute, gain, downmix, and limiter are applied.
+   * Return true only when host audio was actually mixed into `planar` for this period; returning
+   * false leaves silence gap-fading active as if no host mix callback were installed.
+   * Must not block or call back into IAudioSystem (especially SetHostMixCallback).
+   */
+  using HostMixCallback = std::function<bool(std::span<f32, kAudioFrameSamples> planar)>;
 
   virtual AudioSettings& GetSettings() = 0;
 
@@ -109,6 +120,12 @@ REX_DECLARE_INTERFACE(IAudioSystem, 4)
 
   /** Notifies the mix whether the window has focus. The UI system calls it. */
   virtual void SetFocused(bool focused) = 0;
+
+  /**
+   * Installs or clears the host mix callback. Passing nullptr waits until any in-flight invocation
+   * on the mixing thread completes before returning.
+   */
+  virtual void SetHostMixCallback(HostMixCallback cb) = 0;
 };
 
 }  // namespace rex::apu

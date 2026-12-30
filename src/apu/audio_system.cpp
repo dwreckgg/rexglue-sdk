@@ -112,6 +112,8 @@ struct AudioSystem::State {
   f32 applied_ratio = 1.0f;
 
   std::mutex mix_mutex;
+  std::mutex host_mix_mutex;  // leaf lock under mix_mutex; callback must not re-enter
+  HostMixCallback host_mix_cb;
   std::array<f32, rex::apu::kAudioFrameSamples> planar{};
   std::array<f32, rex::apu::kAudioFrameSamples> out{};
   u32 out_samples = 0;
@@ -147,6 +149,15 @@ AudioSystem::~AudioSystem() {
 
 void AudioSystem::SetFocused(bool focused) {
   state_->focused = focused;
+}
+
+void AudioSystem::SetHostMixCallback(rex::apu::IAudioSystem::HostMixCallback cb) {
+  rex::apu::IAudioSystem::HostMixCallback old_cb;
+  {
+    std::lock_guard lock(state_->host_mix_mutex);
+    old_cb = std::move(state_->host_mix_cb);
+    state_->host_mix_cb = std::move(cb);
+  }
 }
 
 SpeakerMode AudioSystem::ResolveSpeakerMode() const {
@@ -485,6 +496,14 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       }
     }
 
+    bool host_mix_active = false;
+    {
+      std::lock_guard host_lock(s.host_mix_mutex);
+      if (s.host_mix_cb) {
+        host_mix_active = s.host_mix_cb(std::span<f32, rex::apu::kAudioFrameSamples>(s.planar));
+      }
+    }
+
     const bool muted =
         settings_.mute.Get() || (settings_.mute_unfocused.Get() && !s.focused.load());
     const f32 master_target = muted ? 0.0f : static_cast<f32>(settings_.gain.Get());
@@ -561,8 +580,13 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
         s.out_silence_fills.fetch_add(1, std::memory_order_relaxed);
         s.out_queue_depth.store(0, std::memory_order_relaxed);
         if (on) {
-          // 2 ms ramp down from the last played frame; silence holds the follower's ratio.
-          s.gap_fade.OnSilence(s.out.data(), rex::apu::kAudioChannelSamples, out_channels);
+          if (host_mix_active) {
+            // Host audio is covering guest silence; clear stale guest edge samples.
+            s.gap_fade.Reset();
+          } else {
+            // 2 ms ramp down from the last played frame; silence holds the follower's ratio.
+            s.gap_fade.OnSilence(s.out.data(), rex::apu::kAudioChannelSamples, out_channels);
+          }
         }
         record_chunk(true, 0, fades_out0, fades_in0);
       } else {
