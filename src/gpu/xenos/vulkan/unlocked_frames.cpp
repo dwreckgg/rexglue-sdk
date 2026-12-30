@@ -1972,7 +1972,10 @@ void ClearCarriedState(UnitState& s) {
 }
 
 // Zero-stall cross-tick invalidation used on rollback DrainGpu / discarded swap / draining IssueSwap.
-// Leaves s.scene_span untouched so BudgetGuard retains its learned stage cost across short rollbacks.
+// Leaves s.scene_span untouched so BudgetGuard retains its learned stage cost across short rollbacks, and preserves
+// s.scene_prev so the first post-rollback live tick T is still kept/captured cleanly (while s.caps invalidation
+// guarantees T stands down as kNoPrevTick with zero cross-rollback extrapolation) and T+1 resumes unlocked prediction
+// immediately instead of paying a 3-frame scene-gate + no-prev penalty on every rollback.
 void InvalidateRollbackState(UnitState& s) {
   ClearCarriedState(s);
   for (CaptureSlot& slot : s.caps) {
@@ -1980,7 +1983,6 @@ void InvalidateRollbackState(UnitState& s) {
   }
   s.partners_swap[0] = UINT32_MAX;
   s.partners_swap[1] = UINT32_MAX;
-  s.scene_prev = neutral::kSceneWordDefault;
   s.in_fight = false;
   s.current_gap = 0;
   s.last_tick_presented_any = false;

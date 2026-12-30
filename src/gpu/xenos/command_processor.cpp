@@ -1230,9 +1230,8 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
     if (unlocked::Instrumented()) unlocked::ClaimWait(already_counted);
     OnSubmitSnapshotFrameBoundary(submit_snapshot_swap_ordinal_, true);
     ++counter_;
-    if (!already_counted) {
-      swap_count_.fetch_add(1, std::memory_order_release);
-    }
+    // Discarded rollback re-simulation frames never refresh guest output, so do not inflate swap_count_ (the
+    // presented-swap counter used by the FPS readout); discard_swaps_executed_ tracks discarded swaps separately.
     discard_swaps_executed_.fetch_add(1, std::memory_order_relaxed);
     discard_tracker_.CountFrame();
     return true;
