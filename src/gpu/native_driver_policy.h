@@ -29,10 +29,12 @@ constexpr bool UsesNullRegisterFallback(bool has_xenos) noexcept {
   return !has_xenos;
 }
 
-// Caps UI event wait latency when the main thread also drives TickMainThreadPresent().
+// Caps UI event wait latency when the main thread also drives TickMainThreadPresent() without
+// truncating 1 ms waits to 0 ms in SDL's MsgWaitForMultipleObjects loop; native drivers push a
+// registered SDL user event whenever a guest frame or capture needs immediate wake-up.
 constexpr uint32_t RunFrameWaitTimeoutMs(bool main_thread_present,
                                          uint32_t default_wait_ms) noexcept {
-  return main_thread_present && default_wait_ms > 1u ? 1u : default_wait_ms;
+  return main_thread_present && default_wait_ms > 16u ? 16u : default_wait_ms;
 }
 
 // Only spawn the dedicated present thread when a driver exists and does not require main-thread

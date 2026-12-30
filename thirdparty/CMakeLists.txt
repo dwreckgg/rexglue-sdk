@@ -225,13 +225,9 @@ if (APPLE)
   set(SDL_VULKAN ON)
 else ()
   set(SDL_METAL OFF)
-  # Linux picks X11 or Wayland at runtime, so the surface has to come from
-  # whichever driver SDL chose. Windows presenters go straight from the HWND.
-  if (UNIX)
-    set(SDL_VULKAN ON)
-  else ()
-    set(SDL_VULKAN OFF)
-  endif ()
+  # Enable SDL Vulkan surface/GPU support everywhere (runtime-loaded vulkan-1.dll on Windows;
+  # zero static import).
+  set(SDL_VULKAN ON)
 endif ()
 set(SDL_RENDER OFF)
 set(SDL_HAPTIC OFF)
