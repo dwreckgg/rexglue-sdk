@@ -157,10 +157,12 @@ CommandProcessor::CommandProcessor(XenosGraphicsDriverBase* graphics_system, con
       worker_running_(true),
       write_ptr_index_event_(rex::platform::Event::CreateAutoResetEvent(false)),
       register_wait_wake_event_(rex::platform::Event::CreateAutoResetEvent(false)),
-      write_ptr_index_(0) {
+      write_ptr_index_(0),
+      drain_wake_event_(rex::platform::Event::CreateManualResetEvent(false)) {
   plain_register_writes_ = !EnvEquals("DOA4_GX_PLAIN_REGISTERS", "0");
   REX_ASSERT(write_ptr_index_event_ != nullptr);
   REX_ASSERT(register_wait_wake_event_ != nullptr);
+  REX_ASSERT(drain_wake_event_ != nullptr);
 }
 
 CommandProcessor::~CommandProcessor() {
@@ -386,7 +388,13 @@ void CommandProcessor::QueueForNextPass(rex::MoveOnlyFunction<void()> fn) {
 }
 
 void CommandProcessor::BeginDrainReleaseWait() {
-  drain_release_wait_.fetch_add(1, std::memory_order_seq_cst);
+  {
+    std::lock_guard<std::mutex> lock(drain_wake_mutex_);
+    drain_release_wait_.fetch_add(1, std::memory_order_seq_cst);
+    if (drain_wake_event_) {
+      drain_wake_event_->Set();
+    }
+  }
   if (register_wait_wake_event_) {
     register_wait_wake_event_->Set();
   }
@@ -396,7 +404,10 @@ void CommandProcessor::BeginDrainReleaseWait() {
 }
 
 void CommandProcessor::EndDrainReleaseWait() {
-  drain_release_wait_.fetch_sub(1, std::memory_order_seq_cst);
+  std::lock_guard<std::mutex> lock(drain_wake_mutex_);
+  if (drain_release_wait_.fetch_sub(1, std::memory_order_seq_cst) == 1 && drain_wake_event_) {
+    drain_wake_event_->Reset();
+  }
 }
 
 void CommandProcessor::CallInThreadAndWait(rex::MoveOnlyFunction<void()> fn) {

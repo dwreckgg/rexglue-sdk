@@ -4455,6 +4455,7 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
       GpuHarvest(cp);
     }
   }
+  const i64 pass_cpu_start = neutral::StampNow();
 
   // Resize predicted output images safely: await BOTH pass_fences and present_fence first.
   const bool need_output_recreate = o.pred_out_width != s.swap_in.width ||
@@ -4500,6 +4501,11 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   // failure leaves GPU state completely untouched and can cleanly disarm the pass timestamp.
   bool pass_state_mutated = false;
   for (u32 pass_idx = 0; pass_idx < extra; ++pass_idx) {
+    if (cp.IsDraining()) {
+      if (pass_state_mutated) revert_staging_layouts();
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      return StandDown::kScene;
+    }
     const bool is_first = pass_idx == 0;
     const bool is_last = (pass_idx + 1u) == extra;
     VkCommandPool pool = o.pass_cmd_pools[pass_idx];
@@ -4556,6 +4562,11 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
 
   // Reset all `extra` pass fences upfront before submitting pass 0 so a fence reset error cannot
   // strand pass 0 in flight.
+  if (cp.IsDraining()) {
+    if (pass_state_mutated) revert_staging_layouts();
+    GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+    return StandDown::kScene;
+  }
   if (dfn.vkResetFences(device, extra, o.pass_fences.data()) != VK_SUCCESS) {
     if (pass_state_mutated) revert_staging_layouts();
     GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
@@ -4658,6 +4669,10 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   s.pass_extra_swap[swap & 15u] = swap;
   if (s.gpu_time_enabled) {
     s.guard.NoteSubmittedExtra(extra);
+    const i64 cpu_ticks = neutral::StampNow() - pass_cpu_start;
+    if (cpu_ticks > 0) {
+      s.guard.ObservePassCpu(StampMs(cpu_ticks), extra);
+    }
   }
 
   if (ctx.presenter && ctx.refreshed && s.last_real_refresh_qpc != 0) {
@@ -5393,7 +5408,11 @@ void OnDrainGpu(VulkanCommandProcessor& cp) {
   (void)cp;
   if (!Enabled() || g_finished) return;
   CountHook();
-  AbortOnDrain(St());
+  UnitState& s = St();
+  if (s.gpu_time_enabled && (s.in_fight || s.tick_kept || s.pending.active)) {
+    s.guard.NoteRollbackDrain(neutral::SwapsEntered(), Latch().target_extra);
+  }
+  AbortOnDrain(s);
 }
 
 }  // namespace rex::gpu::vulkan::unlocked

@@ -347,6 +347,7 @@ struct PassScratch {
   std::vector<uint8_t> heaps;
   std::vector<neutral::ScaledPiece> pieces;
   std::vector<neutral::ScaledPlaced> placed;  // fix round 1 (review M5): PlaceScaledRange's output, refilled in place
+  std::vector<D3D12_RESOURCE_STATES> rt_copy_states_saved;  // snapshot of o.rt_copies states for clean mid-record abort
 };
 
 // ---- B3b (4a): the pass's own objects (design 2, I4: never the base's allocators or lists) ----
@@ -1587,6 +1588,56 @@ bool WaitPass(uint64_t fence_value) {
   return false;
 }
 
+HANDLE EnsureFenceEvent();
+
+// Drain-interruptible variant of WaitPass for rollback-sensitive waits on the GPU command thread.
+// Returns true once the fence reaches `fence_value`. Returns false with `*out_drained = true` when a
+// rollback DrainGpu interrupted the wait before completion so the caller keeps hold state intact and
+// returns immediately instead of blocking DrainGpu for 3-5 ms on prior-tick predicted passes.
+bool WaitPassOrDrain(uint64_t fence_value, D3D12CommandProcessor& cp, bool* out_drained) {
+  if (out_drained) *out_drained = false;
+  UnitState& s = St();
+  ID3D12Fence* fence = s.pass_fence_object;
+  if (fence_value == 0 || !fence) return true;
+  if (fence->GetCompletedValue() >= fence_value) return true;
+  if (cp.IsDraining()) {
+    if (out_drained) *out_drained = true;
+    return false;
+  }
+  HANDLE drain_ev = static_cast<HANDLE>(cp.DrainWakeNativeHandle());
+  HANDLE fence_ev = drain_ev ? EnsureFenceEvent() : nullptr;
+  if (!drain_ev || !fence_ev) {
+    return WaitPass(fence_value);
+  }
+  ResetEvent(fence_ev);
+  const HRESULT hr = fence->SetEventOnCompletion(fence_value, fence_ev);
+  if (FAILED(hr)) {
+    if (!s.wait_failed_logged) {
+      s.wait_failed_logged = true;
+      REXGPU_INFO("unlocked: pass wait failed hr 0x{:08x}", static_cast<uint32_t>(hr));
+    }
+    return false;
+  }
+  HANDLE handles[2] = {drain_ev, fence_ev};
+  while (true) {
+    if (fence->GetCompletedValue() >= fence_value) return true;
+    if (cp.IsDraining()) {
+      if (out_drained) *out_drained = true;
+      return false;
+    }
+    const DWORD r = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    if (r == WAIT_OBJECT_0) {
+      if (fence->GetCompletedValue() >= fence_value) return true;
+      if (out_drained) *out_drained = true;
+      return false;
+    }
+    if (r != WAIT_OBJECT_0 + 1) {
+      return fence->GetCompletedValue() >= fence_value;
+    }
+    if (fence->GetCompletedValue() >= fence_value) return true;
+  }
+}
+
 // Whether the tick numbered `swap` is kept: rate 120, from DOA4_UF_FROM on, and the scene word's allows was read true
 // at the tick before (a pass at this tick needs allows at this tick and the one before, scene.h SceneGate). The word is
 // read as SceneGate reads it (fix round 1, review A I1): SceneAllows, so a read carrying kSceneFalseSeen (a false since
@@ -1645,6 +1696,10 @@ void StartTick(D3D12CommandProcessor& cp) {
   const uint32_t swap = s.closed_through + 1;  // UINT32_MAX + 1 = 0: the first tick
   s.tick_kept = WantKeep(swap);
   if (!s.tick_kept) return;
+  if (cp.IsDraining()) {
+    s.tick_kept = false;
+    return;
+  }
   // Reset budget guard if resolution scale changed; skip keeping/capturing entirely when scale is not offered (4x+).
   uint32_t sx = 1, sy = 1;
   CpAccess::Scale(cp, sx, sy);
@@ -1661,14 +1716,16 @@ void StartTick(D3D12CommandProcessor& cp) {
   s.fight_tick_ring[swap & 15u] = swap;
   // The hold's decisions are HoldMachine::StartKeptTick's: the fence is asked only while holding, the wait only when
   // the pass is not complete.
+  bool wait_drained = false;
   const neutral::HoldStart held = s.hold.StartKeptTick(
       [&] { return PassComplete(s.pass_fence); },
       [&] {
         const int64_t wait_start = neutral::StampNow();
-        const bool reached = WaitPass(s.pass_fence);
+        const bool reached = WaitPassOrDrain(s.pass_fence, cp, &wait_drained);
         const int64_t wait_ticks = neutral::StampNow() - wait_start;
-        ++s.counts.hold_waits;  // a wait was attempted, also when it failed
         if (Dev()) s.capture_ticks -= wait_ticks;  // B3c (5c): the hold wait is not capture time
+        if (wait_drained) return false;
+        ++s.counts.hold_waits;  // a wait was attempted, also when it failed
         if (reached && !GuardDisabled()) {
           s.guard.NoteHoldWait(StampMs(wait_ticks));
         }
@@ -1682,7 +1739,7 @@ void StartTick(D3D12CommandProcessor& cp) {
     // Fix round 1 (A-M5, s5check SDK-m4): the hold stays (no end), no pass_done stamp, and this tick is not kept (no
     // pass on top of an unknown GPU state): its MakePredicted stands down not_kept; the next kept tick finds no carried
     // start save, and its StartTick tries the wait again while the hold stays.
-    ++s.counts.wait_failed;
+    if (!wait_drained) ++s.counts.wait_failed;
     s.tick_kept = false;
     return;
   }
@@ -1703,6 +1760,10 @@ void StartTick(D3D12CommandProcessor& cp) {
     s.tick.draws.reserve(kCaptureReserve);
   }
   s.released_pending.clear();
+  if (cp.IsDraining()) {
+    s.tick_kept = false;
+    return;
+  }
   // Batch 4: skip GPU start-save copies on ticks where the adaptive budget guard already predicts no headroom.
   if (GuardDisabled() || s.guard.WantStartSave(Latch().target_extra)) {
     s.start_skipped_guard_swap = UINT32_MAX;
@@ -3005,8 +3066,10 @@ void TakeStartSave(D3D12CommandProcessor& cp, uint32_t swap) {
 // predicted frame with rewind between passes, restore once), executes them back to back and signals the unit's fence
 // once; never waits (except on shot swaps).
 neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_count,
-                              uint64_t out_fences[neutral::kMaxExtraPasses], char* text, size_t text_size) {
+                              uint64_t out_fences[neutral::kMaxExtraPasses], char* text, size_t text_size,
+                              bool* out_drained = nullptr) {
   using neutral::PassBlock;
+  if (out_drained) *out_drained = false;
   UnitState& s = St();
   KeptTick& t = s.tick;
   PassScratch& sc = s.scratch;
@@ -3015,10 +3078,25 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   if (extra_count == 0) extra_count = 1;
   if (extra_count > neutral::kMaxExtraPasses) extra_count = neutral::kMaxExtraPasses;
   for (uint32_t i = 0; i < neutral::kMaxExtraPasses; ++i) out_fences[i] = 0;
+  bool rt_states_snapshotted = false;
+  auto restore_rt_copy_states = [&]() {
+    if (!rt_states_snapshotted) return;
+    const size_t n = std::min(o.rt_copies.size(), sc.rt_copy_states_saved.size());
+    for (size_t i = 0; i < n; ++i) o.rt_copies[i].state = sc.rt_copy_states_saved[i];
+    rt_states_snapshotted = false;
+  };
   auto block = [&](PassBlock b, const char* what) {
+    restore_rt_copy_states();
     UnitDisarm(GpuPart::kPass);  // B3d (M1): a stand-down after the begin stamp frees its pair (no-op before it)
     std::snprintf(text, text_size, "%s", what);
     return b;
+  };
+  auto abort_for_drain = [&]() {
+    restore_rt_copy_states();
+    UnitDisarm(GpuPart::kPass);
+    if (out_drained) *out_drained = true;
+    text[0] = 0;
+    return PassBlock::kNone;
   };
   // The swap tail (brief rev 2 B1) and the swap pass's inputs.
   if (!(t.swap_tail_set && t.swap_tail_list + 1 == t.lists)) return block(PassBlock::kNoSwapTail, "no pass: no swap tail");
@@ -3351,7 +3429,9 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   // Ensure any deferred present CopyResource reading o.images[i] from the previous tick finished before overwriting.
   for (uint32_t i = 0; i < extra_count; ++i) {
     if (o.present_fences[i] > 0 && !PassComplete(o.present_fences[i])) {
-      if (!WaitPass(o.present_fences[i])) {
+      bool drained = false;
+      if (!WaitPassOrDrain(o.present_fences[i], cp, &drained)) {
+        if (drained) return abort_for_drain();
         return block(PassBlock::kObjects, "no pass: present copy in flight");
       }
     }
@@ -3452,7 +3532,15 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
       PushTransition(sc.to, x.resource, x.state_sub, to_target ? st : target, to_target ? target : st);
     }
   };
+  if (cp.IsDraining()) return abort_for_drain();
   if (FAILED(o.allocator->Reset())) return block(PassBlock::kObjects, "no pass: allocator reset");
+  {
+    const size_t cap = sc.rt_copy_states_saved.capacity();
+    sc.rt_copy_states_saved.resize(o.rt_copies.size());
+    Grew(sc.rt_copy_states_saved, cap);
+    for (size_t i = 0; i < o.rt_copies.size(); ++i) sc.rt_copy_states_saved[i] = o.rt_copies[i].state;
+    rt_states_snapshotted = true;
+  }
   neutral::CopyTally& tally = s.tally;
   tally.Reset();
   auto copy_whole = [](ID3D12GraphicsCommandList* l, const WholeItem& w, bool restore) {
@@ -3627,6 +3715,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   uint32_t batch_end[neutral::kMaxExtraPasses] = {};
   ID3D12GraphicsCommandList* post = nullptr;
   for (uint32_t pass_idx = 0; pass_idx < extra_count; ++pass_idx) {
+    if (cp.IsDraining()) return abort_for_drain();
     if (pass_idx > 0) {
       // Rewind between bracketed passes (S_end -> S_start, then rewind ranges/scaled/textures).
       ID3D12GraphicsCommandList* mid = PassList(list_cursor++);
@@ -3808,6 +3897,7 @@ neutral::PassBlock RecordPass(const Context& ctx, uint32_t swap, uint32_t extra_
   const uint32_t count = list_cursor;
   if (count > 64) return block(PassBlock::kObjects, "no pass: too many lists");
   for (uint32_t i = 0; i < count; ++i) lists[i] = o.lists[i].Get();
+  if (cp.IsDraining()) return abort_for_drain();
   uint32_t batch_begin = 0;
   uint64_t final_pass_value = 0;
   for (uint32_t pass_idx = 0; pass_idx < extra_count; ++pass_idx) {
@@ -4246,7 +4336,7 @@ bool PresentPredicted(D3D12CommandProcessor& cp, uint32_t pass_idx) {
             static_cast<gpu::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context).GetResourceUAVCapable();
         if (!dst) return false;
         if (o.present_fences[pass_idx] > 0 && !PassComplete(o.present_fences[pass_idx])) {
-          if (!WaitPass(o.present_fences[pass_idx])) return false;
+          if (!WaitPassOrDrain(o.present_fences[pass_idx], cp, nullptr)) return false;
         }
         if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc, nullptr))) return false;
         D3D12_RESOURCE_BARRIER b[2] = {};
@@ -4351,6 +4441,7 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
     LogBlock(b, swap, text);
     return neutral::StandDownFor(b);
   }
+  const int64_t cpu_start = neutral::StampNow();
   const StandDown pb = Predict(ctx, swap, extra, t);
   if (pb != StandDown::kNone) {
     s.copy_map.clear();
@@ -4366,10 +4457,23 @@ StandDown Pass(const Context& ctx, uint32_t swap, float t) {
   }
   char text[192];
   uint64_t pass_fences[neutral::kMaxExtraPasses] = {};
-  const neutral::PassBlock rb = RecordPass(ctx, swap, extra, pass_fences, text, sizeof(text));
+  bool record_drained = false;
+  const neutral::PassBlock rb = RecordPass(ctx, swap, extra, pass_fences, text, sizeof(text), &record_drained);
+  if (record_drained) {
+    s.copy_map.clear();
+    s.copy_cmds.clear();
+    s.ring_stage.clear();
+    return StandDown::kScene;
+  }
   if (rb != neutral::PassBlock::kNone) {
     LogBlock(rb, swap, text);
     return neutral::StandDownFor(rb);
+  }
+  if (!GuardDisabled()) {
+    const int64_t cpu_ticks = neutral::StampNow() - cpu_start - (Dev() ? s.shot_wait_ticks : 0);
+    if (cpu_ticks > 0) {
+      s.guard.ObservePassCpu(StampMs(cpu_ticks), extra);
+    }
   }
   if (!DryMode() && ctx.presenter && ctx.refreshed && s.last_real_refresh_qpc != 0) {
     s.pending.active = true;
@@ -5040,7 +5144,11 @@ void OnDrainGpu(D3D12CommandProcessor& cp) {
   (void)cp;
   if (!Enabled() || g_finished) return;
   CountHook();
-  AbortOnDrain(St());
+  UnitState& s = St();
+  if (!GuardDisabled() && (s.in_fight || s.tick_kept || s.pending.active)) {
+    s.guard.NoteRollbackDrain(neutral::SwapsEntered(), Latch().target_extra);
+  }
+  AbortOnDrain(s);
 }
 
 namespace {
@@ -5153,9 +5261,11 @@ void Finish(D3D12CommandProcessor& cp) {
         char copied[256];
         neutral::CopyTallyText(s.copied, copied, sizeof(copied));
         dev::Log("copied total passes %llu %s", u(s.copied_passes), copied);
-        dev::Log("budget_guard enabled=%d real_est=%.3f pass_est=%.3f start_est=%.3f skips=%llu wait_bumps=%llu",
-                 GuardDisabled() ? 0 : 1, s.guard.real_est_ms(), s.guard.pass_est_ms(), s.guard.start_est_ms(),
-                 u(s.guard.skips()), u(s.guard.hold_wait_bumps()));
+        dev::Log("budget_guard enabled=%d real_est=%.3f pass_est=%.3f pass_cpu=%.3f start_est=%.3f skips=%llu "
+                 "wait_bumps=%llu rb_bumps=%llu",
+                 GuardDisabled() ? 0 : 1, s.guard.real_est_ms(), s.guard.pass_est_ms(), s.guard.pass_cpu_est_ms(),
+                 s.guard.start_est_ms(), u(s.guard.skips()), u(s.guard.hold_wait_bumps()),
+                 u(s.guard.rollback_bumps()));
       }
       if (l.sw.saveconfig) dev::SaveConfigAtExit([](const std::filesystem::path& p) { (void)REX_SETTINGS().Save(p); });
     }

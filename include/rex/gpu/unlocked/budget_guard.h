@@ -31,6 +31,12 @@ struct BudgetConfig {
   uint32_t late_cooldown_ticks = 30;          // initial ticks to stand down after sustained single-pass SlotLatest misses (0.5 s)
   uint32_t late_cooldown_max_ticks = 240;     // maximum exponential cooldown ticks (4 s) for repeated single-pass late probes
   uint32_t probe_interval = 60;               // re-probe once per 60 skipped ticks if real frame has room
+  double multi_cpu_limit_ms = 2.5;            // sustained multi-pass CPU recording above this steps down max_extra_cap_
+  uint32_t multi_cpu_streak_threshold = 4;    // consecutive heavy multi-pass CPU ticks before stepping down
+  uint32_t rollback_window_swaps = 30;        // swap window (~0.5 s at 60 Hz) for online rollback drain churn
+  uint32_t rollback_stepdown_count = 3;       // rollback drains in window to step down multi-pass cap (3->2->1)
+  uint32_t rollback_storm_count = 8;          // rollback drains in window at cap 1 to trigger brief cooldown
+  uint32_t rollback_cooldown_ticks = 20;      // ticks (~0.33 s) to stand down during an extreme rollback storm
 };
 
 class BudgetGuard {
@@ -40,8 +46,10 @@ class BudgetGuard {
   void Reset() {
     have_real_ = false;
     have_pass_ = false;
+    have_pass_cpu_ = false;
     real_est_ms_ = 0.0;
     pass_est_ms_ = 0.0;
+    pass_cpu_est_ms_ = 0.0;
     start_est_ms_ = 0.0;
     replay_est_ms_ = 0.0;
     skipped_streak_ = 0;
@@ -54,7 +62,9 @@ class BudgetGuard {
     multi_steady_ticks_ = 0;
     multi_unproven_ = false;
     consecutive_late_ticks_ = 0;
+    consecutive_heavy_cpu_ticks_ = 0;
     ClearMisses();
+    ClearRollbackDrains();
     late_backoff_level_ = 0;
   }
 
@@ -121,6 +131,64 @@ class BudgetGuard {
       start_est_ms_ += as * (start_save_ms - start_est_ms_);
     }
     skipped_streak_ = 0;
+  }
+
+  // Observe CPU time spent recording a predicted pass batch (Predict + RecordPass on the GPU command thread).
+  // Catches fast-GPU / mid-CPU pairs where GPU timestamps look cheap while multi-pass CPU recording steals
+  // 3-5 ms per tick from the command thread, delaying DrainGpu and real-frame submission online. Never drops
+  // below 1 extra pass (120 fps).
+  void ObservePassCpu(double pass_cpu_ms, uint32_t extra_count = 1) {
+    if (!(pass_cpu_ms >= 0.0) || !std::isfinite(pass_cpu_ms)) return;
+    if (!have_pass_cpu_) {
+      pass_cpu_est_ms_ = pass_cpu_ms;
+      have_pass_cpu_ = true;
+    } else {
+      const double a = pass_cpu_ms > pass_cpu_est_ms_ ? cfg_.rise_alpha : cfg_.fall_alpha;
+      pass_cpu_est_ms_ += a * (pass_cpu_ms - pass_cpu_est_ms_);
+    }
+    const uint32_t count = extra_count == 0 ? 1u : extra_count;
+    if (count <= 1u || count > max_extra_cap_) {
+      consecutive_heavy_cpu_ticks_ = 0;
+      return;
+    }
+    if (pass_cpu_ms > cfg_.multi_cpu_limit_ms) {
+      ++consecutive_heavy_cpu_ticks_;
+      const bool unproven_over = multi_unproven_ && count == max_extra_cap_;
+      if (unproven_over || consecutive_heavy_cpu_ticks_ >= cfg_.multi_cpu_streak_threshold) {
+        StepDownMulti(count);
+        consecutive_heavy_cpu_ticks_ = 0;
+      }
+    } else {
+      consecutive_heavy_cpu_ticks_ = 0;
+    }
+  }
+
+  // Record an online rollback DrainGpu abort at swap `current_swap`. Isolated drains (1-2 in 0.5 s) are ignored;
+  // sustained churn steps multi-pass cap down (3->2->1) so less work sits on the GPU/command thread when drains
+  // fire, and an extreme rollback storm at cap 1 triggers a brief cooldown before cleanly resuming.
+  void NoteRollbackDrain(uint32_t current_swap, uint32_t target_extra = 3) {
+    if (target_extra == 0) return;
+    rb_swaps_[rb_next_] = current_swap;
+    rb_next_ = (rb_next_ + 1u) % kRollbackRing;
+    if (rb_count_ < kRollbackRing) ++rb_count_;
+    uint32_t recent = 0;
+    for (uint32_t i = 0; i < rb_count_; ++i) {
+      if ((current_swap - rb_swaps_[i]) <= cfg_.rollback_window_swaps) ++recent;
+    }
+    const uint32_t effective_cap = std::min(max_extra_cap_, target_extra);
+    if (effective_cap > 1u) {
+      if (recent >= cfg_.rollback_stepdown_count) {
+        ++rollback_bumps_;
+        StepDownMulti(effective_cap);
+        ClearRollbackDrains();
+      }
+    } else {
+      if (recent >= cfg_.rollback_storm_count) {
+        ++rollback_bumps_;
+        cooldown_ = std::max(cooldown_, cfg_.rollback_cooldown_ticks);
+        ClearRollbackDrains();
+      }
+    }
   }
 
   // Backpressure when the next kept tick had to wait on the previous pass's fence, which delays a real frame. With a
@@ -238,6 +306,7 @@ class BudgetGuard {
   bool have_pass() const { return have_pass_; }
   double real_est_ms() const { return real_est_ms_; }
   double pass_est_ms() const { return pass_est_ms_; }
+  double pass_cpu_est_ms() const { return pass_cpu_est_ms_; }
   double start_est_ms() const { return start_est_ms_; }
   uint32_t cooldown() const { return cooldown_; }
   uint32_t max_extra_cap() const { return max_extra_cap_; }
@@ -245,6 +314,7 @@ class BudgetGuard {
   uint64_t skips() const { return skips_; }
   uint64_t hold_wait_bumps() const { return hold_wait_bumps_; }
   uint64_t late_bumps() const { return late_bumps_; }
+  uint64_t rollback_bumps() const { return rollback_bumps_; }
 
  private:
   // One report about a tick with `count` passes, `missed` of its pictures not shown. Returns whether the guard stepped
@@ -294,14 +364,23 @@ class BudgetGuard {
     miss_next_ = 0;
   }
 
+  void ClearRollbackDrains() {
+    rb_swaps_.fill(0);
+    rb_count_ = 0;
+    rb_next_ = 0;
+  }
+
   static constexpr uint32_t kMissWindow = 16;  // reports about multi-pass ticks, about a quarter of a second
   static constexpr uint32_t kAllMissed = 6;    // the share of a tick with every picture missed; a third and a half are whole
+  static constexpr uint32_t kRollbackRing = 16;
 
   BudgetConfig cfg_;
   bool have_real_ = false;
   bool have_pass_ = false;
+  bool have_pass_cpu_ = false;
   double real_est_ms_ = 0.0;
   double pass_est_ms_ = 0.0;
+  double pass_cpu_est_ms_ = 0.0;
   double start_est_ms_ = 0.0;
   double replay_est_ms_ = 0.0;
   uint32_t skipped_streak_ = 0;
@@ -314,13 +393,18 @@ class BudgetGuard {
   uint32_t multi_steady_ticks_ = 0;      // ticks at that count or more without a step down, since the last level change
   bool multi_unproven_ = false;          // the cap was raised and no picture shown at it has confirmed it yet
   uint32_t consecutive_late_ticks_ = 0;
+  uint32_t consecutive_heavy_cpu_ticks_ = 0;
   std::array<uint8_t, kMissWindow> misses_{};  // the share missed per report, a ring
   uint32_t miss_sum_ = 0;
   uint32_t miss_next_ = 0;
+  std::array<uint32_t, kRollbackRing> rb_swaps_{};  // recent swap numbers where rollback DrainGpu aborted unlocked work
+  uint32_t rb_count_ = 0;
+  uint32_t rb_next_ = 0;
   uint32_t late_backoff_level_ = 0;
   uint64_t skips_ = 0;
   uint64_t hold_wait_bumps_ = 0;
   uint64_t late_bumps_ = 0;
+  uint64_t rollback_bumps_ = 0;
 };
 
 }  // namespace rex::gpu::unlocked
