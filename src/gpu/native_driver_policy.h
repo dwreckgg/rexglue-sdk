@@ -46,13 +46,13 @@ constexpr bool ShouldSpawnPresentThread(bool has_driver,
 
 // Returns the App::OnRun() post-frame sleep in milliseconds:
 // - 1 ms for Xenos / non-main-thread drivers (preserves original behavior)
-// - 0 ms when main-thread present actually presented a frame (avoids OS timer jitter)
-// - 5 ms (kSkipDelay) when main-thread present was skipped (e.g. minimized window)
+// - 0 ms for main-thread present drivers: RunFrameWaitTimeoutMs caps SDL_WaitEventTimeout at 16 ms
+//   so idle/minimized loops already sleep in the OS event wait without busy-spinning, while
+//   sleeping 5 ms on a skipped wake (e.g. a mouse/keyboard event arriving between 60 Hz guest
+//   frames) would sleep past WakeUiLoop() and add 5-15 ms of presentation latency/jitter.
 constexpr uint32_t OnRunSleepMs(bool main_thread_present, bool presented) noexcept {
-  if (!main_thread_present) {
-    return 1u;
-  }
-  return presented ? 0u : 5u;
+  (void)presented;
+  return main_thread_present ? 0u : 1u;
 }
 
 }  // namespace rex::gpu::native_policy
