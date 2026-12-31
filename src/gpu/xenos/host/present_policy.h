@@ -59,6 +59,32 @@ constexpr bool IsPaintConnectionVsyncStale(bool connected_vsync, bool requested_
   return connected_vsync != requested_vsync;
 }
 
+/** Maximum frame latency requested on waitable DXGI swap chains (1 = lowest flip-queue depth). */
+inline constexpr u32 kWaitableSwapChainMaxLatency = 1;
+
+/**
+ * Returns the WaitForSingleObjectEx timeout (ms) for DXGI's frame-latency waitable object before
+ * acquiring the next back buffer.
+ * - At 60 Hz (or when display VSync is active), waits up to 100 ms so DXGI/DWM cannot accumulate
+ *   2-3 queued frames in windowed mode.
+ * - At unlocked rates (120 / 240 / 0) without display VSync, uses a 0 ms non-blocking drain so
+ *   predicted sub-frames never stall the GPU command thread on a 60 Hz windowed desktop.
+ */
+constexpr u32 ChooseFrameLatencyWaitMs(bool vsync, i32 active_rate) {
+  return (vsync || active_rate == 60) ? 100u : 0u;
+}
+
+/** DXGI swap chain flags that must match between CreateSwapChainForHwnd and ResizeBuffers. */
+struct SwapChainLatencyFlags {
+  bool allow_tearing = false;
+  bool waitable_object = false;
+};
+
+constexpr SwapChainLatencyFlags ChooseSwapChainLatencyFlags(bool allow_tearing,
+                                                            bool waitable_supported) {
+  return {allow_tearing, waitable_supported};
+}
+
 /** What decides whether the thread that makes the guest output presents it too. */
 struct PresentRoute {
   bool switched_on = true;

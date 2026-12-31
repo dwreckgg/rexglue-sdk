@@ -215,3 +215,20 @@ REX_TEST_CASE("The pacer waits out the interval when no guest frame arrives", "[
   CHECK_FALSE(pacer.Wait(start, false));
   CHECK(std::chrono::steady_clock::now() - start >= 40ms);
 }
+
+REX_TEST_CASE("Waitable swap chain latency policy bounds 60 Hz queue without blocking unlocked rates",
+              "[gpu][present]") {
+  STATIC_REQUIRE(kWaitableSwapChainMaxLatency == 1u);
+  CHECK(ChooseFrameLatencyWaitMs(false, 60) > 0u);
+  CHECK(ChooseFrameLatencyWaitMs(true, 60) > 0u);
+  for (const rex::i32 rate : {120, 240, 0}) {
+    CHECK(ChooseFrameLatencyWaitMs(false, rate) == 0u);
+    CHECK(ChooseFrameLatencyWaitMs(true, rate) > 0u);
+  }
+  const SwapChainLatencyFlags both = ChooseSwapChainLatencyFlags(true, true);
+  CHECK(both.allow_tearing);
+  CHECK(both.waitable_object);
+  const SwapChainLatencyFlags fallback = ChooseSwapChainLatencyFlags(true, false);
+  CHECK(fallback.allow_tearing);
+  CHECK_FALSE(fallback.waitable_object);
+}

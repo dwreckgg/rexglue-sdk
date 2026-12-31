@@ -162,6 +162,12 @@ class D3D12Presenter final : public Presenter {
 
   struct PaintContext : public rex::NonCopyable {
     explicit PaintContext() = default;
+    ~PaintContext() {
+      if (frame_latency_waitable_object != nullptr) {
+        CloseHandle(frame_latency_waitable_object);
+        frame_latency_waitable_object = nullptr;
+      }
+    }
 
     static constexpr u32 kSwapChainBufferCount = 3;
 
@@ -209,6 +215,8 @@ class D3D12Presenter final : public Presenter {
     u32 swap_chain_width = 0;
     u32 swap_chain_height = 0;
     bool swap_chain_allows_tearing = false;
+    bool swap_chain_has_frame_latency_waitable_object = false;
+    HANDLE frame_latency_waitable_object = nullptr;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kSwapChainBufferCount> swap_chain_buffers;
   };
