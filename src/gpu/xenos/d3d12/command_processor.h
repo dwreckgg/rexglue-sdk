@@ -430,7 +430,8 @@ class D3D12CommandProcessor : public CommandProcessor {
     u32 current_index = 0;
     u64 last_used_frame = 0;
   };
-  void EvictOldReadbackBuffers(std::unordered_map<u64, ReadbackBuffer>& buffer_map) const;
+  void ReleaseReadbackResourceDeferred(ID3D12Resource* resource, u64 last_used_submission);
+  void EvictOldReadbackBuffers(std::unordered_map<u64, ReadbackBuffer>& buffer_map);
 
   bool InitializeOcclusionQueryResources();
   void ShutdownOcclusionQueryResources();

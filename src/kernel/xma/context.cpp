@@ -561,18 +561,43 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   const u32 packet_to_skip = skip_count + 1;
   const u32 next_packet_index = packet_index + packet_to_skip;
 
+  auto advance_to_next_packet = [&]() {
+    const u32 next_input_offset = GetNextPacketReadOffset(
+        current_input_buffer, next_packet_index, current_input_packet_count);
+    if (next_input_offset == kBitsPerPacketHeader) {
+      SwapInputBuffer(data);
+    } else {
+      data->input_buffer_read_offset = next_input_offset;
+    }
+  };
+
   bool split_frame = false;
   if (packet_info.current_frame_size == 0) {
     // Only a frame starting with fewer than kBitsPerFrameHeader bits left in this packet has its
     // 15-bit header split across the packet boundary. If >= 15 bits remain, GetPacketInfo hit an
-    // end-of-stream marker (0x7FFF) or zero/invalid header inside this packet, so consume the
-    // buffer immediately rather than stalling on a missing next packet.
-    if (kBitsPerPacket - relative_offset >= kBitsPerFrameHeader) {
-      SwapInputBuffer(data);
+    // end-of-packet marker (0x7FFF) or zero/invalid header inside this packet, so advance to the
+    // next packet in this buffer (swapping buffers only after the last packet).
+    const u32 remaining_bits = kBitsPerPacket - relative_offset;
+    if (remaining_bits >= kBitsPerFrameHeader) {
+      advance_to_next_packet();
       return;
     }
     const u8* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
     if (!next_packet) {
+      // Check whether the leftover 1..14 bits could ever be the prefix of a valid 15-bit frame
+      // size (16..kMaxFrameSizeInBits). Split end markers (0x7FFF prefix -> min_size >= 16384) or
+      // trailing zero padding (>= 11 zero bits -> max_size <= 15) cannot form a valid frame, so
+      // swap immediately rather than stalling forever at a truncated stream end.
+      memory::BitStream tail_stream(packet, kBitsPerPacket);
+      tail_stream.SetOffset(relative_offset);
+      const u64 prefix = tail_stream.Peek(remaining_bits);
+      const u32 missing_bits = kBitsPerFrameHeader - remaining_bits;
+      const u64 min_frame_size = prefix << missing_bits;
+      const u64 max_frame_size = min_frame_size | ((UINT64_C(1) << missing_bits) - 1);
+      if (max_frame_size < kBitsPerFrameHeader + 1 || min_frame_size > kMaxFrameSizeInBits) {
+        SwapInputBuffer(data);
+        return;
+      }
       // Wait for the other streaming buffer to become valid rather than prematurely
       // swapping and dropping the split-header frame at a chunk boundary.
       data->error_status = 4;
@@ -588,7 +613,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
 
     u64 frame_size = combined.Peek(kBitsPerFrameHeader);
     if (frame_size == 0 || frame_size == xma::kMaxFrameLength) {
-      SwapInputBuffer(data);
+      advance_to_next_packet();
       return;
     }
     packet_info.current_frame_size = static_cast<u32>(frame_size);

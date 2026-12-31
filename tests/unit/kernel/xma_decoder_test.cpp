@@ -824,3 +824,111 @@ REX_TEST_CASE(
     CHECK(padded.error_status == 0);
   }
 }
+
+REX_TEST_CASE(
+    "XMAContext::Work swaps immediately on impossible trailing split-header prefix and advances "
+    "past in-packet end markers in multi-packet buffers",
+    "[kernel][xma]") {
+  rex::test::KernelFixture fixture;
+  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  const rex::u32 ctx_addr = AllocPhysicalZero(memory, 64);
+  const rex::u32 buf_addr = AllocPhysicalZero(memory, 2 * rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 out_addr = AllocPhysicalZero(memory, 4096);
+  const rex::u32 buf_phys = memory->GetPhysicalAddress(buf_addr);
+  const rex::u32 out_phys = memory->GetPhysicalAddress(out_addr);
+  REQUIRE(buf_phys != UINT32_MAX);
+  REQUIRE(out_phys != UINT32_MAX);
+
+  auto write_bits = [](rex::u8* buf, rex::u32 bit_offset, rex::u32 value, rex::u32 width) {
+    for (rex::u32 i = 0; i < width; ++i) {
+      const rex::u32 pos = bit_offset + i;
+      const rex::u8 bit = static_cast<rex::u8>((value >> (width - 1 - i)) & 1u);
+      if (bit) {
+        buf[pos >> 3] |= static_cast<rex::u8>(1u << (7u - (pos & 7u)));
+      } else {
+        buf[pos >> 3] &= static_cast<rex::u8>(~(1u << (7u - (pos & 7u))));
+      }
+    }
+  };
+
+  auto* pkt0 = memory->TranslateVirtual<rex::u8*>(buf_addr);
+  auto* pkt1 = pkt0 + rex::kernel::XMAContext::kBytesPerPacket;
+
+  auto ctx = std::make_unique<TestXMAContext>();
+  REQUIRE(ctx->Setup(0, memory, ctx_addr) == 0);
+  ctx->SetAllocated(true);
+
+  // Case 1 (L2): 1-packet buffer ending with 8 all-ones bits (partial 0x7FFF marker, no next
+  // buffer valid) must swap buffer 0 out immediately instead of stalling with error_status == 4.
+  std::memset(pkt0, 0, rex::kernel::XMAContext::kBytesPerPacket);
+  pkt0[0] = 0x08;
+  write_bits(pkt0, 32, 8172, 15);
+  write_bits(pkt0, 32 + 8172 - 1, 1, 1);
+  write_bits(pkt0, 8204, 8172, 15);
+  write_bits(pkt0, 8204 + 8172 - 1, 1, 1);
+  write_bits(pkt0, 16376, 0xFF, 8);
+  {
+    rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+    init.input_buffer_0_ptr = buf_phys;
+    init.input_buffer_0_packet_count = 1;
+    init.input_buffer_0_valid = 1;
+    init.input_buffer_1_valid = 0;
+    init.input_buffer_read_offset = 16376;
+    init.output_buffer_ptr = out_phys;
+    init.output_buffer_block_count = 16;
+    init.output_buffer_read_offset = 0;
+    init.output_buffer_write_offset = 0;
+    init.output_buffer_valid = 1;
+    init.subframe_decode_count = 1;
+    init.sample_rate = 3;
+    init.is_stereo = 0;
+    init.current_buffer = 0;
+    init.error_status = 0;
+    init.Store(memory->TranslateVirtual(ctx_addr));
+  }
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+  {
+    const rex::kernel::XMA_CONTEXT_DATA after(memory->TranslateVirtual(ctx_addr));
+    CHECK(after.input_buffer_0_valid == 0);
+    CHECK(after.current_buffer == 1);
+    CHECK(after.error_status == 0);
+  }
+
+  // Case 2 (L3): 2-packet buffer where packet 0 hits an in-packet 0x7FFF marker must advance to
+  // packet 1 and decode packet 1's frame instead of swapping buffer 0 out and dropping packet 1.
+  std::memset(pkt0, 0, 2 * rex::kernel::XMAContext::kBytesPerPacket);
+  pkt0[0] = 0x08;
+  write_bits(pkt0, 32, 0x7FFF, 15);
+  pkt1[0] = 0x18;  // seq=1, first_frame_offset = 32
+  write_bits(pkt1, 32, 512, 15);
+  write_bits(pkt1, 32 + 512 - 1, 0, 1);  // last frame in packet 1
+  {
+    rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+    init.input_buffer_0_ptr = buf_phys;
+    init.input_buffer_0_packet_count = 2;
+    init.input_buffer_0_valid = 1;
+    init.input_buffer_1_valid = 0;
+    init.input_buffer_read_offset = 32;
+    init.output_buffer_ptr = out_phys;
+    init.output_buffer_block_count = 16;
+    init.output_buffer_read_offset = 0;
+    init.output_buffer_write_offset = 0;
+    init.output_buffer_valid = 1;
+    init.subframe_decode_count = 1;
+    init.sample_rate = 3;
+    init.is_stereo = 0;
+    init.current_buffer = 0;
+    init.error_status = 0;
+    init.Store(memory->TranslateVirtual(ctx_addr));
+  }
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+  {
+    const rex::kernel::XMA_CONTEXT_DATA after(memory->TranslateVirtual(ctx_addr));
+    CHECK(after.output_buffer_write_offset == 4);
+    CHECK(after.input_buffer_0_valid == 0);
+    CHECK(after.current_buffer == 1);
+    CHECK(after.error_status == 0);
+  }
+}

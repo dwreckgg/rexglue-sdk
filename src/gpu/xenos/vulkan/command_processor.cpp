@@ -4614,6 +4614,8 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
     deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->GetBuffer(),
                                              readback.buffers[write_index], 1, &readback_region);
   }
+  readback.submission_written[write_index] = GetCurrentSubmission();
+  readback.written_size[write_index] = written_length;
 
   PushBufferMemoryBarrier(readback.buffers[write_index], 0, written_length,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -4669,17 +4671,24 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
   const u64 eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
                                        ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
                                        : 0;
+  const u64 completed_submission = GetCompletedSubmission();
   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
-  for (auto it = buffer_map.begin(); it != buffer_map.end();) {
-    ReadbackBuffer& readback = it->second;
-    bool evict =
-        buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
-    if (!evict) {
-      ++it;
-      continue;
+
+  auto is_gpu_completed = [this, completed_submission](const ReadbackBuffer& readback) -> bool {
+    if (readback.last_used_frame > frame_completed_) {
+      return false;
     }
+    for (u32 i = 0; i < 2; ++i) {
+      if (readback.buffers[i] != VK_NULL_HANDLE &&
+          readback.submission_written[i] > completed_submission) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto destroy_entry = [&](ReadbackBuffer& readback) {
     for (u32 i = 0; i < 2; ++i) {
       if (readback.mapped_data[i] && readback.memories[i] != VK_NULL_HANDLE) {
         dfn.vkUnmapMemory(device, readback.memories[i]);
@@ -4698,7 +4707,42 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
       readback.submission_written[i] = 0;
       readback.written_size[i] = 0;
     }
-    it = buffer_map.erase(it);
+  };
+
+  for (auto it = buffer_map.begin(); it != buffer_map.end();) {
+    ReadbackBuffer& readback = it->second;
+    if (readback.last_used_frame < eviction_frame_floor && is_gpu_completed(readback)) {
+      destroy_entry(readback);
+      it = buffer_map.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (buffer_map.size() <= kMaxReadbackBuffers) {
+    return;
+  }
+  std::vector<std::pair<u64, u64>> evictable;
+  evictable.reserve(buffer_map.size());
+  for (const auto& [key, readback] : buffer_map) {
+    if (is_gpu_completed(readback)) {
+      evictable.emplace_back(readback.last_used_frame, key);
+    }
+  }
+  const size_t excess = buffer_map.size() - kMaxReadbackBuffers;
+  const size_t to_evict = std::min(excess, evictable.size());
+  if (to_evict == 0) {
+    return;
+  }
+  if (to_evict < evictable.size()) {
+    std::nth_element(evictable.begin(),
+                     evictable.begin() + static_cast<ptrdiff_t>(to_evict), evictable.end());
+  }
+  for (size_t i = 0; i < to_evict; ++i) {
+    auto it = buffer_map.find(evictable[i].second);
+    if (it != buffer_map.end()) {
+      destroy_entry(it->second);
+      buffer_map.erase(it);
+    }
   }
 }
 
