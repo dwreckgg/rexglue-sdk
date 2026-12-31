@@ -106,6 +106,39 @@ REX_TEST_CASE("XmaStreamDecoder::Flush resets kXma1 skip_packets state", "[apu][
   CHECK_FALSE(decoder.DecodePacket(pkt_bad, out));
 }
 
+REX_TEST_CASE("XmaStreamDecoder::DrainEof drains safely on unopened and open kXma1 streams",
+              "[apu][decode]") {
+  rex::apu::XmaStreamDecoder decoder;
+  std::vector<f32> out;
+  // Unopened decoder is a safe no-op.
+  decoder.DrainEof(out);
+  CHECK(out.empty());
+
+  rex::apu::XmaFormat fmt;
+  fmt.codec = rex::apu::XmaCodec::kXma1;
+  fmt.sample_rate = 48000;
+  fmt.channels = 2;
+  fmt.block_size = 2048;
+  REQUIRE(decoder.Open(fmt));
+
+  // FFmpeg xma1 outputs one 512-frame IMDCT tail flush on first EOF drain, then nothing on a
+  // repeated drain; Reset() cleanly reopens for subsequent packets.
+  decoder.DrainEof(out);
+  CHECK(out.size() == 512u * 2u);
+  for (const f32 sample : out) {
+    CHECK(std::isfinite(sample));
+  }
+
+  const size_t after_first = out.size();
+  decoder.DrainEof(out);
+  CHECK(out.size() == after_first);
+
+  decoder.Reset();
+  out.clear();
+  decoder.DrainEof(out);
+  CHECK(out.size() == 512u * 2u);
+}
+
 REX_TEST_CASE("Mp3StreamDecoder::Open succeeds and rejects truncated garbage without crashing",
               "[apu][decode]") {
   rex::apu::Mp3StreamDecoder decoder;

@@ -328,8 +328,10 @@ PacketFrame XMAContext::GetPacketInfo(u8* packet, u32 frame_offset) {
     packet_info.current_frame_size = first_frame_offset - frame_offset;
   }
 
+  bool has_split_header_frame = false;
   while (true) {
     if (stream.GetBitsRemaining() < kBitsPerFrameHeader) {
+      has_split_header_frame = stream.GetBitsRemaining() > 0;
       break;
     }
 
@@ -364,13 +366,13 @@ PacketFrame XMAContext::GetPacketInfo(u8* packet, u32 frame_offset) {
       }
       packet_info.frame_count = xma2_frame_count;
     }
-  } else if (packet_info.current_frame_size == 0 &&
-             stream.GetBitsRemaining() < kBitsPerFrameHeader &&
-             stream.GetOffsetBits() == frame_offset) {
-    // XMA1 packet where the 15-bit frame header itself spans into the next packet:
-    // mark it as the last frame in this packet so Decode() reads from both packets
-    // and advances to the next packet instead of wrapping back into this packet.
-    packet_info.current_frame = packet_info.frame_count;
+  } else if (has_split_header_frame) {
+    // XMA1 packet where a trailing frame's 15-bit header spans into the next packet:
+    // count it so the preceding frame advances to its offset and the split-header frame
+    // itself is treated as the last frame in this packet instead of wrapping back.
+    if (packet_info.current_frame_size == 0 && stream.GetOffsetBits() == frame_offset) {
+      packet_info.current_frame = packet_info.frame_count;
+    }
     packet_info.frame_count++;
   }
   return packet_info;
@@ -519,6 +521,13 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   const u32 current_input_size = GetCurrentInputBufferSize(data);
   const u32 current_input_packet_count = current_input_size / kBytesPerPacket;
 
+  if (data->input_buffer_read_offset >= size_t{current_input_size} * 8) {
+    REXAPU_ERROR("XMAContext {}: Input read offset {} is at or past the end of the input buffer",
+                 GetID(), static_cast<u32>(data->input_buffer_read_offset));
+    SwapInputBuffer(data);
+    return;
+  }
+
   const i16 packet_index = GetPacketNumber(current_input_size, data->input_buffer_read_offset);
 
   if (packet_index == -1) {
@@ -554,9 +563,19 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
 
   bool split_frame = false;
   if (packet_info.current_frame_size == 0) {
+    // Only a frame starting with fewer than kBitsPerFrameHeader bits left in this packet has its
+    // 15-bit header split across the packet boundary. If >= 15 bits remain, GetPacketInfo hit an
+    // end-of-stream marker (0x7FFF) or zero/invalid header inside this packet, so consume the
+    // buffer immediately rather than stalling on a missing next packet.
+    if (kBitsPerPacket - relative_offset >= kBitsPerFrameHeader) {
+      SwapInputBuffer(data);
+      return;
+    }
     const u8* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
     if (!next_packet) {
-      SwapInputBuffer(data);
+      // Wait for the other streaming buffer to become valid rather than prematurely
+      // swapping and dropping the split-header frame at a chunk boundary.
+      data->error_status = 4;
       return;
     }
     std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
@@ -568,8 +587,8 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     combined.SetOffset(relative_offset - kBitsPerPacketHeader);
 
     u64 frame_size = combined.Peek(kBitsPerFrameHeader);
-    if (frame_size == xma::kMaxFrameLength) {
-      data->error_status = 4;
+    if (frame_size == 0 || frame_size == xma::kMaxFrameLength) {
+      SwapInputBuffer(data);
       return;
     }
     packet_info.current_frame_size = static_cast<u32>(frame_size);
@@ -618,6 +637,12 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   const u32 padding_start =
       static_cast<u8>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size));
 
+  // We now have all input bits needed for this frame; clear any transient insufficient-input
+  // stall status from an earlier kick so Work() resumes filling the full output ring buffer.
+  if (data->error_status == 4) {
+    data->error_status = 0;
+  }
+
   PrepareDecoder(data->sample_rate, static_cast<bool>(data->is_stereo));
   PreparePacket(packet_info.current_frame_size, padding_start);
   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
@@ -657,12 +682,17 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   if (next_input_offset == kBitsPerPacketHeader) {
     SwapInputBuffer(data);
     if (data->IsAnyInputBufferValid()) {
-      next_input_offset = xma::GetPacketFrameOffset(
-          GetAddressSpace()->TranslatePhysical(data->GetCurrentInputBufferAddress()));
+      u8* const next_buf =
+          GetAddressSpace()->TranslatePhysical(data->GetCurrentInputBufferAddress());
+      next_input_offset = xma::GetPacketFrameOffset(next_buf);
 
       if (next_input_offset > kMaxFrameSizeInBits) {
-        SwapInputBuffer(data);
-        return;
+        const u32 next_buf_packets = GetCurrentInputBufferSize(data) / kBytesPerPacket;
+        next_input_offset = GetNextPacketReadOffset(next_buf, 1, next_buf_packets);
+        if (next_input_offset == kBitsPerPacketHeader) {
+          SwapInputBuffer(data);
+          return;
+        }
       }
     }
   }

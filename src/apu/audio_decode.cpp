@@ -454,6 +454,13 @@ Result<void> XmaStreamDecoder::DecodePacket(std::span<const u8> packet,
   return impl_->ctx.DecodePacket(packet, out_interleaved);
 }
 
+void XmaStreamDecoder::DrainEof(std::vector<f32>& out_interleaved) {
+  if (!impl_) {
+    return;
+  }
+  impl_->ctx.DrainEof(out_interleaved);
+}
+
 void XmaStreamDecoder::Flush() {
   if (!impl_ || !impl_->ctx.codec_ctx) {
     return;

@@ -63,6 +63,12 @@ class REX_APU_API XmaStreamDecoder {
   [[nodiscard]] Result<void> DecodePacket(std::span<const u8> packet,
                                           std::vector<f32>& out_interleaved);
 
+  /**
+   * Drains delayed tail samples at end-of-stream and appends interleaved f32 samples to
+   * out_interleaved. Call Reset() or Open() before feeding new packets afterward.
+   */
+  void DrainEof(std::vector<f32>& out_interleaved);
+
   /** Flushes buffered decoder state (for seeking or stream discontinuities). */
   void Flush();
 

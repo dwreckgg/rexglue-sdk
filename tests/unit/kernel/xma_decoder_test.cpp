@@ -672,3 +672,155 @@ REX_TEST_CASE("XMAContext::Work advances past an XMA1 frame whose 15-bit header 
   CHECK(after.current_buffer == 1);
   CHECK(after.error_status == 0);
 }
+
+REX_TEST_CASE(
+    "XMAContext::Work visits a trailing split-header XMA1 frame from the preceding frame and "
+    "recovers from transient buffer-boundary stalls",
+    "[kernel][xma]") {
+  rex::test::KernelFixture fixture;
+  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  const rex::u32 ctx_addr = AllocPhysicalZero(memory, 64);
+  const rex::u32 buf0_addr = AllocPhysicalZero(memory, rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 buf1_addr = AllocPhysicalZero(memory, 2 * rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 out_addr = AllocPhysicalZero(memory, 4096);
+  const rex::u32 buf0_phys = memory->GetPhysicalAddress(buf0_addr);
+  const rex::u32 buf1_phys = memory->GetPhysicalAddress(buf1_addr);
+  const rex::u32 out_phys = memory->GetPhysicalAddress(out_addr);
+  REQUIRE(buf0_phys != UINT32_MAX);
+  REQUIRE(buf1_phys != UINT32_MAX);
+  REQUIRE(out_phys != UINT32_MAX);
+
+  auto write_bits = [](rex::u8* buf, rex::u32 bit_offset, rex::u32 value, rex::u32 width) {
+    for (rex::u32 i = 0; i < width; ++i) {
+      const rex::u32 pos = bit_offset + i;
+      const rex::u8 bit = static_cast<rex::u8>((value >> (width - 1 - i)) & 1u);
+      if (bit) {
+        buf[pos >> 3] |= static_cast<rex::u8>(1u << (7u - (pos & 7u)));
+      } else {
+        buf[pos >> 3] &= static_cast<rex::u8>(~(1u << (7u - (pos & 7u))));
+      }
+    }
+  };
+
+  auto* pkt0 = memory->TranslateVirtual<rex::u8*>(buf0_addr);
+  auto* buf1_pkt0 = memory->TranslateVirtual<rex::u8*>(buf1_addr);
+  auto* buf1_pkt1 = buf1_pkt0 + rex::kernel::XMAContext::kBytesPerPacket;
+
+  // Buffer 0 (1 packet): Frame 0 + Frame 1 + trailing split-header Frame 2 at bit 16376.
+  pkt0[0] = 0x08;
+  pkt0[1] = 0x00;
+  pkt0[2] = 0x00;
+  pkt0[3] = 0x00;
+  write_bits(pkt0, 32, 8172, 15);
+  write_bits(pkt0, 32 + 8172 - 1, 1, 1);
+  write_bits(pkt0, 8204, 8172, 15);
+  write_bits(pkt0, 8204 + 8172 - 1, 1, 1);
+  // Frame 2 size = 128 bits (8 bits in buf0 pkt0, 120 bits in buf1 pkt0).
+  write_bits(pkt0, 16376, 128 >> 7, 8);
+
+  // Buffer 1 (2 packets):
+  // Packet 0 is a continuation packet (offset > kMaxFrameSizeInBits) carrying the tail of Frame 2;
+  // Packet 1 starts a normal frame (0x7FFF end marker) to verify continuation-pkt0 swap handling.
+  const rex::u32 cont_off = 16384;  // > kMaxFrameSizeInBits (no new frame starts in buf1_pkt0)
+  buf1_pkt0[0] = static_cast<rex::u8>(0x18 | ((cont_off >> 13) & 0x03));
+  buf1_pkt0[1] = static_cast<rex::u8>((cont_off >> 5) & 0xFF);
+  buf1_pkt0[2] = static_cast<rex::u8>((cont_off & 0x1F) << 3);
+  buf1_pkt0[3] = 0x00;
+  write_bits(buf1_pkt0, 32, 128 & 0x7F, 7);
+
+  buf1_pkt1[0] = 0x28;  // seq=2, offset=0 (first_frame_offset = 32)
+  buf1_pkt1[1] = 0x00;
+  buf1_pkt1[2] = 0x00;
+  buf1_pkt1[3] = 0x00;
+  write_bits(buf1_pkt1, 32, 0x7FFF, 15);
+
+  auto ctx = std::make_unique<TestXMAContext>();
+  REQUIRE(ctx->Setup(0, memory, ctx_addr) == 0);
+  ctx->SetAllocated(true);
+
+  // Step 1: Start on Frame 1 (bit 8204) with ONLY Buffer 0 valid.
+  // Decode must advance to Frame 2 at bit 16376 and stall (error_status == 4) with Buffer 0 STILL
+  // valid rather than dropping Frame 2.
+  {
+    rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+    init.input_buffer_0_ptr = buf0_phys;
+    init.input_buffer_0_packet_count = 1;
+    init.input_buffer_0_valid = 1;
+    init.input_buffer_1_ptr = buf1_phys;
+    init.input_buffer_1_packet_count = 2;
+    init.input_buffer_1_valid = 0;
+    init.input_buffer_read_offset = 8204;
+    init.output_buffer_ptr = out_phys;
+    init.output_buffer_block_count = 16;
+    init.output_buffer_read_offset = 0;
+    init.output_buffer_write_offset = 0;
+    init.output_buffer_valid = 1;
+    init.subframe_decode_count = 1;
+    init.sample_rate = 3;
+    init.is_stereo = 0;
+    init.current_buffer = 0;
+    init.error_status = 0;
+    init.Store(memory->TranslateVirtual(ctx_addr));
+  }
+
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+  {
+    const rex::kernel::XMA_CONTEXT_DATA stalled(memory->TranslateVirtual(ctx_addr));
+    CHECK(stalled.input_buffer_read_offset == 16376);
+    CHECK(stalled.input_buffer_0_valid == 1);
+    CHECK(stalled.current_buffer == 0);
+    CHECK(stalled.error_status == 4);
+    CHECK(stalled.output_buffer_write_offset == 4);
+  }
+
+  // Step 2: Mark Buffer 1 valid and kick again. Decode must clear sticky error_status == 4,
+  // decode the split-header Frame 2 across buf0/buf1 (producing 4 more output blocks), swap to
+  // Buffer 1, skip continuation packet 0 onto packet 1, hit 0x7FFF, and finish cleanly with
+  // error_status == 0.
+  {
+    rex::kernel::XMA_CONTEXT_DATA resume(memory->TranslateVirtual(ctx_addr));
+    resume.input_buffer_1_valid = 1;
+    resume.Store(memory->TranslateVirtual(ctx_addr));
+  }
+
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+  {
+    const rex::kernel::XMA_CONTEXT_DATA done(memory->TranslateVirtual(ctx_addr));
+    CHECK(done.output_buffer_write_offset == 8);
+    CHECK(done.input_buffer_0_valid == 0);
+    CHECK(done.input_buffer_1_valid == 0);
+    CHECK(done.error_status == 0);
+  }
+
+  // Step 3: With Frame 1's more-frames bit = 0, trailing bits are padding, not a split-header frame.
+  write_bits(pkt0, 8204 + 8172 - 1, 0, 1);
+  {
+    rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+    init.input_buffer_0_ptr = buf0_phys;
+    init.input_buffer_0_packet_count = 1;
+    init.input_buffer_0_valid = 1;
+    init.input_buffer_1_valid = 0;
+    init.input_buffer_read_offset = 8204;
+    init.output_buffer_ptr = out_phys;
+    init.output_buffer_block_count = 16;
+    init.output_buffer_read_offset = 0;
+    init.output_buffer_write_offset = 0;
+    init.output_buffer_valid = 1;
+    init.subframe_decode_count = 1;
+    init.sample_rate = 3;
+    init.is_stereo = 0;
+    init.current_buffer = 0;
+    init.error_status = 0;
+    init.Store(memory->TranslateVirtual(ctx_addr));
+  }
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+  {
+    const rex::kernel::XMA_CONTEXT_DATA padded(memory->TranslateVirtual(ctx_addr));
+    CHECK(padded.input_buffer_0_valid == 0);
+    CHECK(padded.current_buffer == 1);
+    CHECK(padded.error_status == 0);
+  }
+}
