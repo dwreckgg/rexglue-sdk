@@ -59,6 +59,7 @@ u32 GetPageCount(u32 value, u32 page_size, u32 page_size_shift) {
 }
 
 static std::atomic<kernel::GuestAddressSpace*> g_active_memory{nullptr};
+static std::atomic<u64> g_guest_access_revoke_epoch{1u};
 
 namespace {
 
@@ -560,7 +561,16 @@ int GuestAddressSpace::MapViews(u8* mapping_base) {
   return 0;
 }
 
+u64 GuestAddressSpace::access_revoke_epoch() const noexcept {
+  return g_guest_access_revoke_epoch.load(std::memory_order_acquire);
+}
+
+void GuestAddressSpace::BumpAccessRevokeEpoch() noexcept {
+  g_guest_access_revoke_epoch.fetch_add(1u, std::memory_order_acq_rel);
+}
+
 void GuestAddressSpace::UnmapViews() {
+  BumpAccessRevokeEpoch();
   for (size_t n = 0; n < rex::CountOf(views_.all_views); n++) {
     if (views_.all_views[n]) {
       size_t length = kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1;
@@ -1247,6 +1257,9 @@ void BaseHeap::PlotProfile() const {
 }
 
 void BaseHeap::Dispose() {
+  if (memory_) {
+    memory_->BumpAccessRevokeEpoch();
+  }
   for (u32 page_number = 0; page_number < page_table_.size(); ++page_number) {
     auto& page_entry = page_table_[page_number];
     if (page_entry.state) {
@@ -1365,6 +1378,10 @@ bool BaseHeap::AllocFixedLocked(u32 base_address, u32 size, u32 alignment, u32 a
       DeferLog(rex::log::Level::kWarn, "BaseHeap::AllocFixed over the title memory budget");
       return false;
     }
+  }
+
+  if ((protect & kernel::kMemoryProtectRead) == 0) {
+    memory_->BumpAccessRevokeEpoch();
   }
 
   if (allocation_type == kernel::kMemoryAllocationReserve) {
@@ -1593,6 +1610,7 @@ bool BaseHeap::DecommitLocked(u32 address, u32 size) {
   end_page_number = std::min(static_cast<u32>(page_table_.size()) - 1, end_page_number);
 
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  memory_->BumpAccessRevokeEpoch();
 
   // Mapped memory cannot be decommitted.
 
@@ -1648,6 +1666,8 @@ bool BaseHeap::ReleaseLocked(u32 base_address, u32* out_region_size) {
   if (out_region_size) {
     *out_region_size = (base_page_entry.region_page_count << page_size_shift_);
   }
+
+  memory_->BumpAccessRevokeEpoch();
 
   // Releasing from the host is not needed because the mapping reserves the range.
   if (page_size_ == rex::memory::GetPageSize() ||
@@ -1726,6 +1746,8 @@ bool BaseHeap::ReleaseRangeLocked(u32 address, u32 size, u32* out_address, u32* 
     DeferLog(rex::log::Level::kError, "BaseHeap::ReleaseRange: Attempt to free 0!");
     return false;
   }
+
+  memory_->BumpAccessRevokeEpoch();
 
   const u32 range_bytes = (last_page - first_page + 1) << page_size_shift_;
   if (page_size_ == rex::memory::GetPageSize() ||
@@ -1841,6 +1863,10 @@ bool BaseHeap::ProtectLocked(u32 address, u32 size, u32 protect, u32* old_protec
   u32 end_page_number;
   if (!CheckProtectRangeLocked(address, size, &start_page_number, &end_page_number)) {
     return false;
+  }
+
+  if ((protect & kernel::kMemoryProtectRead) == 0) {
+    memory_->BumpAccessRevokeEpoch();
   }
 
   // Guest pages smaller than host pages are reconciled after the page table update.

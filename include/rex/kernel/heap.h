@@ -814,6 +814,13 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
 
   bool IsAddressMapped(u32 address) const override { return LookupHeap(address) != nullptr; }
 
+  /**
+   * Monotonic process-wide epoch bumped before any operation that revokes or lowers read access
+   * to guest memory pages (decommit, release, release range, non-readable protect, dispose, unmap).
+   * Always >= 1.
+   */
+  [[nodiscard]] u64 access_revoke_epoch() const noexcept;
+
   const BaseHeap* LookupHeap(u32 address) const;
 
   BaseHeap* LookupHeap(u32 address) {
@@ -892,6 +899,7 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
 #endif
   int MapViews(u8* mapping_base);
   void UnmapViews();
+  void BumpAccessRevokeEpoch() noexcept;
   bool ReserveMMIOBlocks() const;
 
   bool AccessViolationCallback(void* host_address, bool is_write);
