@@ -166,6 +166,10 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   void BeginDrainReleaseWait();
   void EndDrainReleaseWait();
+  bool IsDraining() const { return drain_release_wait_.load(std::memory_order_acquire) != 0; }
+  void* DrainWakeNativeHandle() const {
+    return drain_wake_event_ ? drain_wake_event_->GetNativeHandle() : nullptr;
+  }
 
   void NoteGuestSwapRecorded() { discard_tracker_.NoteSwapRecorded(); }
   void BeginDiscard() {
@@ -387,6 +391,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    */
   virtual void OnSubmitSnapshotFrameBoundary([[maybe_unused]] u32 swap_ordinal,
                                              [[maybe_unused]] bool discarded = false) {}
+  bool IsDiscardingFrame();
   void ExecuteIndirectBuffer(u32 ptr, u32 length);
   bool ExecutePacket(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, u32 packet);
@@ -555,13 +560,14 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   bool PeekFollowingXeSwap(memory::RingBuffer peek, u32* out_fetch, u32* out_frontbuffer_ptr,
                            u32* out_width, u32* out_height, u32* out_lag_swap_index) const;
   bool IsWaitBeforeXeSwap(memory::RingBuffer peek) const;
-  bool IsDiscardingFrame();
 
   cp_discard::DiscardTracker discard_tracker_;
   cp_discard::DiscardTracker::LocalCache discard_cache_;
   cp_drain::PreSwapScratchGuard preswap_scratch_guard_;
   std::atomic<u64> discard_swaps_executed_{0};
   std::atomic<u32> drain_release_wait_{0};
+  std::mutex drain_wake_mutex_;
+  std::unique_ptr<rex::platform::Event> drain_wake_event_;
 
   std::atomic<ReadbackResolveMode> cached_readback_resolve_mode_{ReadbackResolveMode::kDisabled};
   std::atomic<bool> cached_readback_resolve_non_default_{false};

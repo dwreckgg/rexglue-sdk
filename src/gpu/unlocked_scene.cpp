@@ -66,6 +66,8 @@ void SetSceneAllows(bool allows, uint32_t game_frame) {
   }
 }
 
+void MarkSceneDiscontinuity() { g_scene.fetch_or(kSceneFalseSeen, std::memory_order_relaxed); }
+
 uint64_t ReadScene() { return g_scene.fetch_and(~kSceneFalseSeen, std::memory_order_relaxed); }
 
 bool Instrumented() { return Latch().on; }

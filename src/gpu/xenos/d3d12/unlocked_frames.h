@@ -84,6 +84,7 @@ struct Context {
   D3D12CommandProcessor* cp = nullptr;
   gpu::Presenter* presenter = nullptr;
   bool refreshed = false;
+  bool draining = false;
 };
 
 struct PassResult {
@@ -103,8 +104,8 @@ bool HasPendingPresents();
 void WaitForRegisterWake(D3D12CommandProcessor& cp, void* wake_event_native_handle,
                          std::chrono::milliseconds timeout);
 
-// BeginSubmission, before CheckSubmissionFence (Enabled).
-void OnBeginSubmission(D3D12CommandProcessor& cp);
+// BeginSubmission, before CheckSubmissionFence (Enabled). skip_tick is true during rollback discard/drain.
+void OnBeginSubmission(D3D12CommandProcessor& cp, bool skip_tick = false);
 
 // CheckSubmissionFence, before the release block (Enabled).
 bool HoldReclaim();
@@ -138,6 +139,10 @@ void NoteReadbackReleased(ID3D12Resource* resource);
 
 // The bindless sampler heap overflow reuse (Enabled; ruling Q6): voids an in-flight pass.
 void NoteSamplerHeapReuse();
+
+// Rollback GPU drain / discarded swap (Enabled): zero-stall cancellation of pending predicted presents, safe
+// transfer of any open kept tick's start-save fence into HoldMachine, and cross-tick capture invalidation.
+void OnDrainGpu(D3D12CommandProcessor& cp);
 
 }  // namespace unlocked
 }  // namespace rex::gpu::d3d12

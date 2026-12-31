@@ -48,6 +48,10 @@ constexpr uint64_t SceneWrite(uint64_t old, bool allows, uint32_t frame) {
   return PackScene(allows, frame) | (old & kSceneFalseSeen) | (allows ? 0 : kSceneFalseSeen);
 }
 
+// Mid-frame discontinuity marker: sets kSceneFalseSeen on an already-published scene word without disturbing its frame
+// stamp or allows bit, guaranteeing SceneAllows(ReadScene()) == false for the current frame's swap.
+constexpr uint64_t SceneMarkDiscontinuity(uint64_t word) { return word | kSceneFalseSeen; }
+
 // The GPU thread's read leaves this word behind: kSceneFalseSeen cleared (the read itself returns the word with it).
 constexpr uint64_t SceneReadClear(uint64_t word) { return word & ~kSceneFalseSeen; }
 
@@ -89,6 +93,9 @@ class SceneSpan {
 // The game's thread: applies SceneWrite(current word, allows, game_frame) by a compare-exchange loop (Task 8 wires the
 // game; DOA4_UF_FORCE=scene_on in Task 4).
 REX_GPU_UNLOCKED_API void SetSceneAllows(bool allows, uint32_t game_frame);
+// The game's thread: atomically sets kSceneFalseSeen on the current scene word (e.g. mid-frame spectator chunk jump)
+// so this frame's swap stands down without waiting for the next frame head.
+REX_GPU_UNLOCKED_API void MarkSceneDiscontinuity();
 // The GPU command thread: one relaxed fetch_and that clears kSceneFalseSeen and returns the word as it was (the bit
 // included, so SceneGate and WantKeep see it).
 REX_GPU_UNLOCKED_API uint64_t ReadScene();

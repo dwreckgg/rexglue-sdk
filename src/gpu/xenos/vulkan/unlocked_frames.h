@@ -91,6 +91,7 @@ struct Context {
   VulkanCommandProcessor* cp = nullptr;
   gpu::Presenter* presenter = nullptr;
   bool refreshed = false;
+  bool draining = false;
 };
 
 struct PassResult {
@@ -106,7 +107,7 @@ bool HasPendingPresents();
 void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_event,
                          std::chrono::milliseconds timeout);
 
-void OnBeginSubmission(VulkanCommandProcessor& cp);
+void OnBeginSubmission(VulkanCommandProcessor& cp, bool skip_tick = false);
 bool HoldReclaim();
 bool ForceRelease();
 u64 ReclaimFrame(u64 frame_completed);

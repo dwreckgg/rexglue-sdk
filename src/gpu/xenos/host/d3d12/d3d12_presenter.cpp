@@ -17,6 +17,7 @@
 
 #include <rex/assert.h>
 #include <rex/chrono.h>
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include <rex/pace_stats.h>
@@ -77,10 +78,19 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
          paint_context_.swap_chain_buffers) {
       swap_chain_buffer_ref.Reset();
     }
+    const SwapChainLatencyFlags resize_flags = ChooseSwapChainLatencyFlags(
+        paint_context_.swap_chain_allows_tearing,
+        paint_context_.swap_chain_has_frame_latency_waitable_object);
+    UINT dxgi_resize_flags = 0;
+    if (resize_flags.allow_tearing) {
+      dxgi_resize_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    if (resize_flags.waitable_object) {
+      dxgi_resize_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
     bool swap_chain_resized = SUCCEEDED(paint_context_.swap_chain->ResizeBuffers(
         0, static_cast<UINT>(new_swap_chain_width), static_cast<UINT>(new_swap_chain_height),
-        DXGI_FORMAT_UNKNOWN,
-        paint_context_.swap_chain_allows_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0));
+        DXGI_FORMAT_UNKNOWN, dxgi_resize_flags));
     if (swap_chain_resized) {
       for (u32 i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
         if (FAILED(paint_context_.swap_chain->GetBuffer(
@@ -118,9 +128,14 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
             : DXGI_SCALING_STRETCH;
     swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     swap_chain_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    const SwapChainLatencyFlags create_flags = ChooseSwapChainLatencyFlags(
+        provider_.GetSettings().allow_tearing.Get() && dxgi_supports_tearing_, true);
     swap_chain_desc.Flags = 0;
-    if (provider_.GetSettings().allow_tearing.Get() && dxgi_supports_tearing_) {
+    if (create_flags.allow_tearing) {
       swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    if (create_flags.waitable_object) {
+      swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     }
     IDXGIFactory2* dxgi_factory = provider_.GetDXGIFactory();
     ID3D12CommandQueue* direct_queue = provider_.GetDirectQueue();
@@ -130,8 +145,15 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
       case gpu::Surface::kTypeIndexWin32HWND: {
         HWND surface_hwnd =
             static_cast<HWND>(static_cast<const gpu::NativeSurface&>(new_surface).GetHWND());
-        if (FAILED(dxgi_factory->CreateSwapChainForHwnd(
-                direct_queue, surface_hwnd, &swap_chain_desc, nullptr, nullptr, &swap_chain_1))) {
+        HRESULT create_hr = dxgi_factory->CreateSwapChainForHwnd(
+            direct_queue, surface_hwnd, &swap_chain_desc, nullptr, nullptr, &swap_chain_1);
+        if (FAILED(create_hr) &&
+            (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
+          swap_chain_desc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+          create_hr = dxgi_factory->CreateSwapChainForHwnd(
+              direct_queue, surface_hwnd, &swap_chain_desc, nullptr, nullptr, &swap_chain_1);
+        }
+        if (FAILED(create_hr)) {
           REXUI_FAIL(SurfacePaintConnectResult::kFailure,
                      "D3D12Presenter: Failed to create a swap chain for the HWND");
         }
@@ -155,6 +177,13 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
     paint_context_.swap_chain_height = new_swap_chain_height;
     paint_context_.swap_chain_allows_tearing =
         (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+    paint_context_.swap_chain_has_frame_latency_waitable_object =
+        (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+    if (paint_context_.swap_chain_has_frame_latency_waitable_object) {
+      (void)paint_context_.swap_chain->SetMaximumFrameLatency(kWaitableSwapChainMaxLatency);
+      paint_context_.frame_latency_waitable_object =
+          paint_context_.swap_chain->GetFrameLatencyWaitableObject();
+    }
     for (u32 i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
       if (FAILED(paint_context_.swap_chain->GetBuffer(
               i, IID_PPV_ARGS(&paint_context_.swap_chain_buffers[i])))) {
@@ -258,13 +287,23 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
   for (Microsoft::WRL::ComPtr<ID3D12Resource>& swap_chain_buffer_ref : swap_chain_buffers) {
     swap_chain_buffer_ref.Reset();
   }
+  if (frame_latency_waitable_object != nullptr) {
+    CloseHandle(frame_latency_waitable_object);
+    frame_latency_waitable_object = nullptr;
+  }
   swap_chain.Reset();
   swap_chain_allows_tearing = false;
+  swap_chain_has_frame_latency_waitable_object = false;
   swap_chain_height = 0;
   swap_chain_width = 0;
 }
 
 Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_drawers) {
+  if (paint_context_.frame_latency_waitable_object != nullptr) {
+    const u32 wait_ms =
+        ChooseFrameLatencyWaitMs(GetPaintConnectionVsync(), unlocked::ActiveRate());
+    WaitForSingleObjectEx(paint_context_.frame_latency_waitable_object, wait_ms, FALSE);
+  }
   UINT64 current_paint_submission = paint_context_.paint_submission_tracker.GetCurrentSubmission();
   UINT64 command_allocator_count = static_cast<UINT64>(paint_context_.command_allocators.size());
   if (current_paint_submission >= command_allocator_count) {

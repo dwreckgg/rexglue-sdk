@@ -2182,7 +2182,7 @@ bool D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   if (unlocked::Enabled()) {  // unlocked
     // When the present thread presents (an overlay is up), it starts before the passes are recorded, not after them.
     if (refreshed && graphics_system_) graphics_system_->NotifySwapEarly();
-    unlocked::MakePredicted({this, presenter, refreshed}, unlocked::PredictT());
+    unlocked::MakePredicted({this, presenter, refreshed, IsDraining()}, unlocked::PredictT());
   }  // unlocked
   return refreshed;
 }
@@ -2194,6 +2194,9 @@ void D3D12CommandProcessor::PrefetchFrameUploads() {
 }
 
 void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool discarded) {
+  if (discarded && unlocked::Enabled()) {  // unlocked: rollback discarded swap
+    unlocked::OnDrainGpu(*this);
+  }  // unlocked
   if (!shared_memory_) {
     return;
   }
@@ -2210,7 +2213,7 @@ void D3D12CommandProcessor::OnSubmitSnapshotFrameBoundary(u32 swap_ordinal, bool
 }
 
 void D3D12CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeout) {
-  if (unlocked::HasPendingPresents()) {  // unlocked: Task 7 multi-slot high-res pacing
+  if (unlocked::HasPendingPresents() && !IsDraining()) {  // unlocked: Task 7 multi-slot high-res pacing
     unlocked::WaitForRegisterWake(*this, register_wait_wake_event_->GetNativeHandle(), timeout);
     return;
   }
@@ -2219,11 +2222,37 @@ void D3D12CommandProcessor::WaitForRegisterWake(std::chrono::milliseconds timeou
 
 void D3D12CommandProcessor::WaitForWork(std::chrono::milliseconds timeout) {
   // unlocked: at 240 the third slot can fall between the guest vblank and the game's first kick.
-  if (unlocked::HasPendingPresents()) {
+  if (unlocked::HasPendingPresents() && !IsDraining()) {
     unlocked::WaitForRegisterWake(*this, write_ptr_index_event_->GetNativeHandle(), timeout);
     return;
   }
   CommandProcessor::WaitForWork(timeout);
+}
+
+bool D3D12CommandProcessor::AwaitHostQueueIdle() {
+  if (unlocked::Enabled()) {  // unlocked: zero-stall cancel of pending presents & open tick on rollback drain
+    unlocked::OnDrainGpu(*this);
+  }  // unlocked
+  static const bool kForceHostQueueDrain = []() {
+#if defined(_WIN32)
+    char* buf = nullptr;
+    size_t len = 0;
+    const bool set =
+        (_dupenv_s(&buf, &len, "DOA4_RB_DRAIN_HOST_QUEUE") == 0 && buf != nullptr && buf[0] == '1');
+    std::free(buf);
+    return set;
+#else
+    const char* e = std::getenv("DOA4_RB_DRAIN_HOST_QUEUE");
+    return e && e[0] == '1';
+#endif
+  }();
+  if (kForceHostQueueDrain) {
+    return AwaitAllQueueOperationsCompletion();
+  }
+  // All guest-RAM reads (UploadRanges memcpy) and writes (ZPD, occlusion, readbacks, extents)
+  // run synchronously on the CommandProcessor CPU thread while consuming the ring. Once
+  // DrainStep confirms the ring is empty, guest RAM is idle without stalling on GPU rasterization.
+  return true;
 }
 
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
@@ -2932,8 +2961,9 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
         rb.buffers[write_index]->Unmap(0, nullptr);
         rb.mapped_data[write_index] = nullptr;
       }
-      if (unlocked::Enabled()) unlocked::NoteReadbackReleased(rb.buffers[write_index]);  // unlocked
-      rb.buffers[write_index]->Release();
+      const u64 last_sub = rb.submission_written[write_index] ? rb.submission_written[write_index]
+                                                              : submission_current_;
+      ReleaseReadbackResourceDeferred(rb.buffers[write_index], last_sub);
     }
     rb.buffers[write_index] = buffer;
     rb.sizes[write_index] = size;
@@ -2973,11 +3003,22 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
       return true;
     }
 
-    u32 scaled_length = static_cast<u32>(texture_cache_->GetCurrentScaledResolveRangeLength());
-    u64 scaled_address = texture_cache_->GetCurrentScaledResolveRangeStart();
-    if (!scaled_length) {
+    u64 current_scaled_length = texture_cache_->GetCurrentScaledResolveRangeLength();
+    u64 current_scaled_address = texture_cache_->GetCurrentScaledResolveRangeStart();
+    if (!current_scaled_length) {
       return true;
     }
+    const u64 scale_area = static_cast<u64>(texture_cache_->GetDrawResolutionScaleX()) *
+                           static_cast<u64>(texture_cache_->GetDrawResolutionScaleY());
+    const u64 scaled_address = static_cast<u64>(written_address) * scale_area;
+    const u64 scaled_length_64 = static_cast<u64>(written_length) * scale_area;
+    if (!scaled_length_64 || scaled_address < current_scaled_address ||
+        scaled_address - current_scaled_address > current_scaled_length ||
+        scaled_length_64 > current_scaled_length - (scaled_address - current_scaled_address) ||
+        scaled_length_64 > static_cast<u64>(UINT32_MAX - D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT)) {
+      return true;
+    }
+    const u32 scaled_length = static_cast<u32>(scaled_length_64);
 
     u32 downscale_buffer_size = AlignReadbackBufferSize(written_length);
     if (downscale_buffer_size > resolve_downscale_buffer_size_) {
@@ -3016,6 +3057,13 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
       return true;
     }
     u64 source_offset = scaled_address - scaled_buffer_base;
+    u32 aligned_scaled_length =
+        rex::RoundUpPow2(scaled_length, static_cast<u32>(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT));
+    const u64 scaled_buffer_size = scaled_resolve_buffer->GetDesc().Width;
+    if (source_offset >= scaled_buffer_size ||
+        aligned_scaled_length > scaled_buffer_size - source_offset) {
+      return true;
+    }
 
     gpu::d3d12::objects::DescriptorCPUGPUHandlePair downscale_descriptors[2];
     if (!RequestOneUseSingleViewDescriptors(2, downscale_descriptors)) {
@@ -3024,8 +3072,6 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
 
     const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
     ID3D12Device* device = provider.GetDevice();
-    u32 aligned_scaled_length =
-        rex::RoundUpPow2(scaled_length, static_cast<u32>(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT));
     gpu::d3d12::objects::CreateBufferRawSRV(device, downscale_descriptors[0].first,
                                             scaled_resolve_buffer, aligned_scaled_length,
                                             source_offset);
@@ -3078,6 +3124,8 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
     deferred_command_list_.D3DCopyBufferRegion(rb.buffers[write_index], 0, shared_memory_buffer,
                                                written_address, written_length);
   }
+  rb.submission_written[write_index] = submission_current_;
+  rb.written_size[write_index] = written_length;
 
   ReadbackResolveMode readback_mode =
       GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
@@ -3125,9 +3173,9 @@ void D3D12CommandProcessor::CheckSubmissionFence(u64 await_submission) {
     if (queue_operations_done_since_submission_signal_) {
       UINT64 fence_value = ++queue_operations_since_submission_fence_last_;
       ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
-      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value) &&
-                    SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
-                        fence_value, fence_completion_event_)))) {
+      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value)) &&
+          SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
+              fence_value, fence_completion_event_))) {
         REX_PERF_INC("command_buffer_stalls");
         {
           rex::savestate::WaitScope ss_wait(true);
@@ -3289,7 +3337,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     return false;
   }
 
-  if (unlocked::Enabled()) unlocked::OnBeginSubmission(*this);  // unlocked
+  if (unlocked::Enabled()) unlocked::OnBeginSubmission(*this, IsDiscardingFrame() || IsDraining());  // unlocked
   CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
                                         : 0);
   if (is_opening_frame) {
@@ -4749,29 +4797,40 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
   return true;
 }
 
+void D3D12CommandProcessor::ReleaseReadbackResourceDeferred(ID3D12Resource* resource,
+                                                            u64 last_used_submission) {
+  if (!resource) {
+    return;
+  }
+  if (unlocked::Enabled()) unlocked::NoteReadbackReleased(resource);  // unlocked
+  if (last_used_submission <= submission_completed_) {
+    resource->Release();
+    return;
+  }
+  const u64 delete_after =
+      resources_for_deletion_.empty()
+          ? last_used_submission
+          : std::max(last_used_submission, resources_for_deletion_.back().first);
+  resources_for_deletion_.emplace_back(delete_after, resource);
+}
+
 void D3D12CommandProcessor::EvictOldReadbackBuffers(
-    std::unordered_map<u64, ReadbackBuffer>& buffer_map) const {
+    std::unordered_map<u64, ReadbackBuffer>& buffer_map) {
   if (buffer_map.empty()) {
     return;
   }
-  const u64 eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
-                                       ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
-                                       : 0;
-  for (auto it = buffer_map.begin(); it != buffer_map.end();) {
-    ReadbackBuffer& readback = it->second;
-    bool evict =
-        buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
-    if (!evict) {
-      ++it;
-      continue;
-    }
+  auto release_entry = [this](ReadbackBuffer& readback) {
     for (u32 i = 0; i < 2; ++i) {
       if (readback.buffers[i]) {
         if (readback.mapped_data[i]) {
           readback.buffers[i]->Unmap(0, nullptr);
         }
-        if (unlocked::Enabled()) unlocked::NoteReadbackReleased(readback.buffers[i]);  // unlocked
-        readback.buffers[i]->Release();
+        const u64 last_sub = readback.submission_written[i]
+                                 ? readback.submission_written[i]
+                                 : (readback.last_used_frame > frame_completed_
+                                        ? submission_current_
+                                        : submission_completed_);
+        ReleaseReadbackResourceDeferred(readback.buffers[i], last_sub);
       }
       readback.buffers[i] = nullptr;
       readback.mapped_data[i] = nullptr;
@@ -4779,7 +4838,34 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
       readback.submission_written[i] = 0;
       readback.written_size[i] = 0;
     }
-    it = buffer_map.erase(it);
+  };
+  const u64 eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
+                                       ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
+                                       : 0;
+  for (auto it = buffer_map.begin(); it != buffer_map.end();) {
+    if (it->second.last_used_frame < eviction_frame_floor) {
+      release_entry(it->second);
+      it = buffer_map.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (buffer_map.size() <= kMaxReadbackBuffers) {
+    return;
+  }
+  std::vector<std::pair<u64, u64>> by_age;
+  by_age.reserve(buffer_map.size());
+  for (const auto& [key, readback] : buffer_map) {
+    by_age.emplace_back(readback.last_used_frame, key);
+  }
+  const size_t to_evict = buffer_map.size() - kMaxReadbackBuffers;
+  std::nth_element(by_age.begin(), by_age.begin() + static_cast<ptrdiff_t>(to_evict), by_age.end());
+  for (size_t i = 0; i < to_evict; ++i) {
+    auto it = buffer_map.find(by_age[i].second);
+    if (it != buffer_map.end()) {
+      release_entry(it->second);
+      buffer_map.erase(it);
+    }
   }
 }
 
@@ -4800,8 +4886,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(u32 size) {
       REXGPU_FAIL(nullptr, "Failed to create a {} MB readback buffer", size >> 20);
     }
     if (readback_buffer_ != nullptr) {
-      if (unlocked::Enabled()) unlocked::NoteReadbackReleased(readback_buffer_);  // unlocked
-      readback_buffer_->Release();
+      ReleaseReadbackResourceDeferred(readback_buffer_, submission_current_);
     }
     readback_buffer_ = buffer;
     readback_buffer_size_ = size;

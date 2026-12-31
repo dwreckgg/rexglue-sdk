@@ -1971,8 +1971,46 @@ void ClearCarriedState(UnitState& s) {
   ClearStartSaveState(s);
 }
 
+// Zero-stall cross-tick invalidation used on rollback DrainGpu / discarded swap / draining IssueSwap.
+// Leaves s.scene_span untouched so BudgetGuard retains its learned stage cost across short rollbacks, and preserves
+// s.scene_prev so the first post-rollback live tick T is still kept/captured cleanly (while s.caps invalidation
+// guarantees T stands down as kNoPrevTick with zero cross-rollback extrapolation) and T+1 resumes unlocked prediction
+// immediately instead of paying a 3-frame scene-gate + no-prev penalty on every rollback.
+void InvalidateRollbackState(UnitState& s) {
+  ClearCarriedState(s);
+  for (CaptureSlot& slot : s.caps) {
+    slot.swap = UINT32_MAX;
+  }
+  s.partners_swap[0] = UINT32_MAX;
+  s.partners_swap[1] = UINT32_MAX;
+  s.in_fight = false;
+  s.current_gap = 0;
+  s.last_tick_presented_any = false;
+  s.last_tick_made = false;
+  s.last_tick_late_or_dropped = false;
+  neutral::SetStoodDown(true);
+}
+
 // Forward declarations for tick lifecycle helpers.
 void ResetTick(KeptTick& t, u32 swap, u64 first_frame);
+
+// Zero-stall rollback drain/abort: cancels pending presents, aborts any open kept tick via AbortKeptTick()
+// (clearing release_once), resets the open tick, and invalidates cross-tick state without stalling on fences.
+void AbortOnDrain(UnitState& s) {
+  ClearPendingPresents(false);
+  if (s.tick_kept) {
+    if (!s.hold.pass_hold || s.pass_first_frame == 0) {
+      s.pass_first_frame = s.tick.first_frame;
+    } else if (s.tick.first_frame != 0 && s.tick.first_frame < s.pass_first_frame) {
+      s.pass_first_frame = s.tick.first_frame;
+    }
+    s.hold.AbortKeptTick();
+    ResetTick(s.tick, s.closed_through, 0);
+  }
+  s.tick_started = false;
+  s.tick_kept = false;
+  InvalidateRollbackState(s);
+}
 
 void WaitPassFencesAndResetInternal(VulkanCommandProcessor* cp, bool clear_active_tick,
                                     bool exiting) {
@@ -4295,10 +4333,10 @@ bool PresentPredicted(VulkanCommandProcessor& cp, u32 pass_idx) {
 
 void DrainDuePresents(VulkanCommandProcessor& cp) {
   UnitState& s = St();
-  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished) return;
+  if (!s.pending.active || s.pending.next_idx >= s.pending.count || g_finished || cp.IsDraining()) return;
   const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
   const neutral::PaceLimits limits{neutral::StampFrequency()};
-  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished && !cp.IsDraining()) {
     const u32 idx = s.pending.next_idx;
     const i64 now = neutral::StampNow();
     if (now < neutral::SlotTarget(s.pending.ref_qpc, idx, s.pending.count, limits)) break;
@@ -4334,14 +4372,17 @@ void DrainDuePresents(VulkanCommandProcessor& cp) {
 }
 
 StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
-  UnitState& s = St();
-  PassObjects& o = s.obj;
-  ClearPendingPresents(false);
-
   if (!ctx.cp) {
     return StandDown::kPassFailed;
   }
   VulkanCommandProcessor& cp = *ctx.cp;
+  if (cp.IsDraining()) {
+    return StandDown::kScene;
+  }
+  UnitState& s = St();
+  PassObjects& o = s.obj;
+  ClearPendingPresents(false);
+
   const gpu::vulkan::VulkanDevice* vulkan_device = CpAccess::Device(cp);
   if (!vulkan_device) {
     return StandDown::kPassFailed;
@@ -4398,6 +4439,9 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
     return neutral::StandDownFor(basic_block);
   }
 
+  if (cp.IsDraining()) {
+    return StandDown::kScene;
+  }
   // Ensure previous pass work is complete before overwriting pred_const_buf, descriptors, or
   // resetting pass fences, and harvest completed timestamps immediately before fence reuse.
   if (!pass_fences_harvested) {
@@ -4411,6 +4455,7 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
       GpuHarvest(cp);
     }
   }
+  const i64 pass_cpu_start = neutral::StampNow();
 
   // Resize predicted output images safely: await BOTH pass_fences and present_fence first.
   const bool need_output_recreate = o.pred_out_width != s.swap_in.width ||
@@ -4437,6 +4482,9 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   if (pred_res != StandDown::kNone) {
     return pred_res;
   }
+  if (cp.IsDraining()) {
+    return StandDown::kScene;
+  }
 
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
@@ -4453,6 +4501,11 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   // failure leaves GPU state completely untouched and can cleanly disarm the pass timestamp.
   bool pass_state_mutated = false;
   for (u32 pass_idx = 0; pass_idx < extra; ++pass_idx) {
+    if (cp.IsDraining()) {
+      if (pass_state_mutated) revert_staging_layouts();
+      GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+      return StandDown::kScene;
+    }
     const bool is_first = pass_idx == 0;
     const bool is_last = (pass_idx + 1u) == extra;
     VkCommandPool pool = o.pass_cmd_pools[pass_idx];
@@ -4509,6 +4562,11 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
 
   // Reset all `extra` pass fences upfront before submitting pass 0 so a fence reset error cannot
   // strand pass 0 in flight.
+  if (cp.IsDraining()) {
+    if (pass_state_mutated) revert_staging_layouts();
+    GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
+    return StandDown::kScene;
+  }
   if (dfn.vkResetFences(device, extra, o.pass_fences.data()) != VK_SUCCESS) {
     if (pass_state_mutated) revert_staging_layouts();
     GpuUnitDisarm(neutral::gpu::UnitPart::kPass);
@@ -4611,6 +4669,10 @@ StandDown RunPredictedPass(const Context& ctx, u32 swap, float t) {
   s.pass_extra_swap[swap & 15u] = swap;
   if (s.gpu_time_enabled) {
     s.guard.NoteSubmittedExtra(extra);
+    const i64 cpu_ticks = neutral::StampNow() - pass_cpu_start;
+    if (cpu_ticks > 0) {
+      s.guard.ObservePassCpu(StampMs(cpu_ticks), extra);
+    }
   }
 
   if (ctx.presenter && ctx.refreshed && s.last_real_refresh_qpc != 0) {
@@ -4688,7 +4750,7 @@ void OnSwapEntry(VulkanCommandProcessor& cp) {
   CountHook();
   const u32 swap = neutral::NoteSwapEntry();
   if (!Enabled()) return;
-  ClearPendingPresents(true);
+  ClearPendingPresents(!cp.IsDraining());
   if (neutral::ShutdownRequested()) {
     WaitPassFencesAndResetInternal(&cp, true, false);
     g_finished = true;
@@ -4769,7 +4831,8 @@ PassResult MakePredicted(const Context& ctx, float t) {
     neutral::SetSceneAllows(true, swap);
   }
   const u64 now = neutral::ReadScene();
-  const bool gate = Latch().force_scene_on ? (swap >= 2u) : neutral::SceneGate(now, s.scene_prev);
+  const bool gate =
+      !ctx.draining && (Latch().force_scene_on ? (swap >= 2u) : neutral::SceneGate(now, s.scene_prev));
   s.scene_prev = now;
 
   StandDown reason = StandDown::kScene;
@@ -4816,7 +4879,12 @@ PassResult MakePredicted(const Context& ctx, float t) {
       ++s.counts.standdown[r];
     }
   }
-  CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
+  if (ctx.draining || (ctx.cp && ctx.cp->IsDraining())) {
+    s.closed_through = swap;
+    AbortOnDrain(s);
+  } else {
+    CloseTick(ctx.cp ? ctx.cp : s.cp, swap);
+  }
   return {reason, made ? s.unit_seq_next : 0};
 }
 
@@ -4828,7 +4896,7 @@ bool HasPendingPresents() {
 
 void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_event,
                          std::chrono::milliseconds timeout) {
-  if (!Enabled() || g_finished) return;
+  if (!Enabled() || g_finished || cp.IsDraining()) return;
   CountHook();
   UnitState& s = St();
   if (!s.pending.active || !wake_event) {
@@ -4845,7 +4913,7 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_
   const i64 timeout_end_qpc =
       enter_qpc + (static_cast<i64>(std::max<i64>(0, timeout.count())) * qpc_freq) / 1000;
 
-  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished) {
+  while (s.pending.active && s.pending.next_idx < s.pending.count && !g_finished && !cp.IsDraining()) {
     const u32 idx = s.pending.next_idx;
     const i64 now = neutral::StampNow();
     if (now >= timeout_end_qpc) break;
@@ -4882,17 +4950,20 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_
     if (wr == rex::platform::WaitResult::kSuccess) {
       // The guest vblank or a kick woke the GPU thread: drain any due slots non-blockingly and
       // return immediately.
-      DrainDuePresents(cp);
+      if (!cp.IsDraining()) {
+        DrainDuePresents(cp);
+      }
       return;
     }
   }
 
+  if (cp.IsDraining()) return;
   if (s.pending.active && s.pending.next_idx >= s.pending.count) {
     ClearPendingPresents(true);
   }
 
   const i64 now = neutral::StampNow();
-  if (now < timeout_end_qpc && qpc_freq > 0) {
+  if (now < timeout_end_qpc && qpc_freq > 0 && !cp.IsDraining()) {
     const i64 rem_ms = ((timeout_end_qpc - now) * 1000 + qpc_freq - 1) / qpc_freq;
     if (rem_ms > 0) {
       rex::platform::Wait(wake_event, false, std::chrono::milliseconds(rem_ms));
@@ -4900,12 +4971,12 @@ void WaitForRegisterWake(VulkanCommandProcessor& cp, rex::platform::Event* wake_
   }
 }
 
-void OnBeginSubmission(VulkanCommandProcessor& cp) {
+void OnBeginSubmission(VulkanCommandProcessor& cp, bool skip_tick) {
   if (!Enabled() || g_finished) return;
   CountHook();
   UnitState& s = St();
   s.cp = &cp;
-  if (s.pending.active) {
+  if (!skip_tick && s.pending.active) {
     DrainDuePresents(cp);
   }
   const gpu::vulkan::VulkanDevice* dev = CpAccess::Device(cp);
@@ -4915,7 +4986,7 @@ void OnBeginSubmission(VulkanCommandProcessor& cp) {
   if (!s.obj.retired_buffers.empty()) {
     s.obj.ReclaimRetiredBuffers(dev, cp.GetCompletedSubmission(), ArePassFencesComplete(dev));
   }
-  if (!s.tick_started) {
+  if (!skip_tick && !s.tick_started) {
     StartTick(cp);
   }
 }
@@ -5334,16 +5405,14 @@ void NoteDescriptorPoolReset() {
 }
 
 void OnDrainGpu(VulkanCommandProcessor& cp) {
+  (void)cp;
   if (!Enabled() || g_finished) return;
   CountHook();
   UnitState& s = St();
-  WaitPassFencesAndResetInternal(&cp, true, false);
-  s.obj.DestroyPatchedConstDescriptors(CpAccess::Device(cp));
-  for (CaptureSlot& slot : s.caps) {
-    slot.swap = UINT32_MAX;
+  if (s.gpu_time_enabled && (s.in_fight || s.tick_kept || s.pending.active)) {
+    s.guard.NoteRollbackDrain(neutral::SwapsEntered(), Latch().target_extra);
   }
-  s.partners_swap[0] = UINT32_MAX;
-  s.partners_swap[1] = UINT32_MAX;
+  AbortOnDrain(s);
 }
 
 }  // namespace rex::gpu::vulkan::unlocked

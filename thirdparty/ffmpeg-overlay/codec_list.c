@@ -11,6 +11,12 @@ static const AVCodec* const codec_list[] = {
 #if CONFIG_WMAV2_DECODER
     &ff_wmav2_decoder,
 #endif
+#if CONFIG_XMA1_DECODER
+    &ff_xma1_decoder,
+#endif
+#if CONFIG_XMA2_DECODER
+    &ff_xma2_decoder,
+#endif
 #if CONFIG_XMAFRAMES_DECODER
     &ff_xmaframes_decoder,
 #endif

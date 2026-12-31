@@ -73,6 +73,13 @@ struct HoldMachine {
   // CloseTick of a kept tick: its pass's hold starts.
   void BeginHold() { pass_hold = true; }
 
+  // An open kept tick is aborted before CloseTick (e.g. rollback DrainGpu / discarded swap). Keeps any in-flight GPU
+  // work from that tick (such as TakeStartSave) protected until its fence completes, without premature release.
+  void AbortKeptTick() {
+    pass_hold = true;
+    release_once = false;
+  }
+
   // PassInFlight: a hold whose pass is not complete; the fence is asked only while holding.
   template <typename Complete>
   bool InFlight(Complete&& complete) const {

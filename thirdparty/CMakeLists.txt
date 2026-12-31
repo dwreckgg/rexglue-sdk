@@ -411,6 +411,10 @@ set(FFMPEG_OVERLAY_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-overlay")
 set(FFMPEG_OVERLAY_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg-overlay")
 file(MAKE_DIRECTORY "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec")
 configure_file(
+  "${FFMPEG_OVERLAY_SRC_DIR}/config.h" "${FFMPEG_OVERLAY_BUILD_DIR}/config.h"
+  COPYONLY
+)
+configure_file(
   "${FFMPEG_OVERLAY_SRC_DIR}/codec_list.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec/codec_list.c"
   COPYONLY
 )

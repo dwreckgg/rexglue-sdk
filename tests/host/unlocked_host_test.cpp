@@ -1149,6 +1149,22 @@ void TestSceneGate() {
     CHECK(read());
   }
   {
+    CASE("scene.mark_discontinuity");
+    w = PackScene(true, 10);
+    prev = w;  // swap 10 allowed
+    w = SceneWrite(w, true, 11);
+    w = SceneMarkDiscontinuity(w);  // mid-frame discontinuity on frame 11
+    CHECK(!SceneAllows(w));
+    CHECK((SceneReadClear(w) >> 1) == 11u);  // frame stamp preserved
+    // Even if frame 12 writes allows=true before GPU reads, kSceneFalseSeen stays sticky:
+    w = SceneWrite(w, true, 12);
+    CHECK(!read());  // blocked on jump frame
+    write(true, 13);
+    CHECK(!read());  // prev carried kSceneFalseSeen
+    write(true, 14);
+    CHECK(read());   // resumes cleanly after two clean reads
+  }
+  {
     // pass_rules.h CarryAllowed (fix round 1, B3b m1, V70), kept beside the scene cases: carry only when the tick is not
     // malformed, not mixed and had no cache clear. Each input alone true gives false. NOT: a rule that ignores
     // malformed; one that ignores mixed; one that ignores cache_clear (the round-0 condition at UF 1404).
@@ -1410,6 +1426,25 @@ void TestHoldMachine() {
     n.EndHold(false, 0);
     CHECK(!n.HoldReclaim(true, 2));
     CHECK(n.held_in_tick == 0);
+  }
+  {
+    CASE("hold.abort_kept_tick");
+    HoldMachine m;
+    // Open kept tick aborted while its start-save fence is still in flight:
+    m.release_once = true;  // e.g. StartKeptTick just ended an earlier hold
+    m.AbortKeptTick();
+    CHECK(m.pass_hold);
+    CHECK(!m.release_once);
+    CHECK(!m.ForceRelease());
+    CHECK(m.HoldReclaim(false, 0));  // still held while fence incomplete
+    CHECK(!m.EndIfComplete([] { return false; }, false, 0));
+    CHECK(m.HoldReclaim(false, 0));
+    // Fence finishes on a subsequent opening: releases exactly once.
+    CHECK(m.EndIfComplete([] { return true; }, false, 0));
+    CHECK(!m.pass_hold);
+    CHECK(m.ForceRelease());
+    CHECK(!m.HoldReclaim(false, 0));  // consumes the one forced release
+    CHECK(!m.ForceRelease());
   }
 }
 
@@ -3336,6 +3371,111 @@ void TestVkPassHelpers() {
   }
 }
 
+void TestGuardRollbackAndCpuBudget() {
+  CASE("rollback_churn.isolated_drains_keep_240fps");
+  {
+    // A fast GPU (real 2 ms, pass 2 ms) running 240 fps with only 1-2 isolated rollbacks in a 0.5 s window
+    // keeps max_extra_cap == 3 and zero cooldown (clean online & offline untouched).
+    BudgetGuard g;
+    g.ObserveReal(2.0);
+    g.ObservePass(5.0, 0.2, 3);
+    g.NoteSubmittedExtra(3);
+    g.NoteRollbackDrain(100);
+    g.NoteRollbackDrain(115);
+    CHECK(g.max_extra_cap() == 3u);
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.rollback_bumps() == 0u);
+    CHECK(g.AllowedExtraPasses(3) == 3u);
+  }
+  CASE("rollback_churn.sustained_drains_step_down_and_recover");
+  {
+    // 3+ rollback drains within 30 fight swaps (~6+ rollbacks/sec, like Jeff's 079.log Matches 2-8)
+    // step multi-pass cap down 3 -> 2 -> 1 (240 -> 180 -> 120 fps) to cut CPU/GPU drain stalls 2-3x,
+    // and smoothly recover back up after clean steady ticks.
+    BudgetGuard g;
+    g.ObserveReal(2.0);
+    g.ObservePass(4.0, 0.1, 3);
+    g.NoteSubmittedExtra(3);
+    g.NoteRollbackDrain(100);
+    g.NoteRollbackDrain(108);
+    CHECK(g.max_extra_cap() == 3u);
+    g.NoteRollbackDrain(116);  // 3rd drain within 30 swaps -> step 3 -> 2
+    CHECK(g.max_extra_cap() == 2u);
+    CHECK(g.rollback_bumps() == 1u);
+    CHECK(g.AllowedExtraPasses(3) == 2u);
+
+    // Continued rollback churn at cap 2 steps down 2 -> 1 (120 fps).
+    g.NoteSubmittedExtra(2);
+    g.NoteRollbackDrain(122);
+    g.NoteRollbackDrain(130);
+    g.NoteRollbackDrain(136);
+    CHECK(g.max_extra_cap() == 1u);
+    CHECK(g.rollback_bumps() == 2u);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+
+    // Quiet play recovers cap back toward 3.
+    for (int i = 0; i < 600; ++i) g.NoteSubmittedExtra(g.AllowedExtraPasses(3));
+    CHECK(g.max_extra_cap() >= 2u);
+  }
+  CASE("rollback_churn.storm_triggers_brief_cooldown_then_recovers");
+  {
+    // Extreme rollback storm (>= 8 drains in 30 swaps, like rb=20-39/s in 079.log M1/M6/M8) at cap 1
+    // triggers a brief cooldown so the GPU command thread stays clear for DrainGpu, then resumes cleanly.
+    BudgetGuard g;
+    g.ObserveReal(2.0);
+    g.ObservePass(2.0, 0.1, 1);
+    g.NoteSubmittedExtra(3);
+    for (uint32_t i = 0; i < 6; ++i) g.NoteRollbackDrain(200 + i * 2);
+    CHECK(g.max_extra_cap() == 1u);
+    // Storm continues at cap 1: 8 drains inside 30 swaps triggers cooldown.
+    for (uint32_t i = 0; i < 8; ++i) g.NoteRollbackDrain(220 + i * 2);
+    CHECK(g.cooldown() > 0u);
+    CHECK(g.AllowedExtraPasses(3) == 0u);
+    const uint32_t cd = g.cooldown();
+    for (uint32_t i = 0; i < cd; ++i) g.NoteSkipped();
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+  }
+  CASE("rollback_churn.scene_enter_clears_history");
+  {
+    BudgetGuard g;
+    g.NoteRollbackDrain(10);
+    g.NoteRollbackDrain(15);
+    g.OnSceneEnter();
+    g.NoteRollbackDrain(20);
+    CHECK(g.max_extra_cap() == 3u);
+    CHECK(g.rollback_bumps() == 0u);
+  }
+  CASE("pass_cpu.heavy_multipass_cpu_steps_down_even_on_fast_gpu");
+  {
+    // Ryzen 5800XT + RTX 5080 scenario (079.log): GPU finishes 3 passes fast (2 ms real, 4 ms GPU),
+    // but CPU RecordPass takes 4.0 ms (> 2.5 ms multi-pass CPU limit), leaving the GPU command thread
+    // trailing behind the guest CPU. BudgetGuard steps 3 -> 2 -> 1 without ever dropping below 1 pass (120 fps).
+    BudgetGuard g;
+    g.ObserveReal(2.0);
+    g.ObservePass(4.0, 0.1, 3);
+    for (int i = 0; i < 12; ++i) {
+      const uint32_t extra = g.AllowedExtraPasses(3);
+      g.NoteSubmittedExtra(extra);
+      g.ObservePassCpu(extra == 3 ? 4.0 : (extra == 2 ? 2.8 : 1.3), extra);
+    }
+    CHECK(g.max_extra_cap() == 1u);
+    CHECK(g.AllowedExtraPasses(3) == 1u);
+    CHECK(g.pass_cpu_est_ms() > 0.0);
+
+    // Fast CPU (0.8 ms for 3 passes) stays at 3 passes with zero step-downs.
+    BudgetGuard fast;
+    fast.ObserveReal(2.0);
+    fast.ObservePass(4.0, 0.1, 3);
+    for (int i = 0; i < 30; ++i) {
+      fast.NoteSubmittedExtra(3);
+      fast.ObservePassCpu(0.8, 3);
+    }
+    CHECK(fast.max_extra_cap() == 3u);
+    CHECK(fast.AllowedExtraPasses(3) == 3u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3370,6 +3510,7 @@ int main() {
   TestGuardLatePatterns();
   TestSceneSpan();
   TestVkPassHelpers();
+  TestGuardRollbackAndCpuBudget();
   (void)FromBits;
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
